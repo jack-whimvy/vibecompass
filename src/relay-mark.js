@@ -346,7 +346,7 @@ async function fingerprintCheckout(dir, label, env, depth = 0, admitted = null) 
     entries.push(`untracked\t${relative}\t${blocked ?? await hashFile(path.join(physical, relative))}`);
   }
   entries.sort();
-  return { head: headSha, entries, untracked: untrackedFiles.length, submodules, repositories, fingerprint: sha256Hex(entries.join('\n')) };
+  return { head: headSha, entries, tracked: splitNul(index.stdout).length, staged: staged.bytes > 0, untracked: untrackedFiles.length, submodules, repositories, fingerprint: sha256Hex(entries.join('\n')) };
 }
 
 /**
@@ -492,7 +492,7 @@ export async function fingerprintWork({ rootDir, laneDir, worktrees = {}, paths 
     const checkout = await fingerprintCheckout(dir, `Lane worktree ${repoId}`, env);
     for (const repository of checkout.repositories) repositories.add(repository);
     for (const entry of checkout.entries) entries.push(`worktree\t${repoId}\t${entry}`);
-    covers.worktrees.push({ repo: repoId, path: dir, head: checkout.head, untracked: checkout.untracked, ...(checkout.submodules > 0 ? { submodules: checkout.submodules } : {}) });
+    covers.worktrees.push({ repo: repoId, path: dir, head: checkout.head, tracked: checkout.tracked, staged: checkout.staged, untracked: checkout.untracked, ...(checkout.submodules > 0 ? { submodules: checkout.submodules } : {}) });
   }
 
   const seen = new Set();

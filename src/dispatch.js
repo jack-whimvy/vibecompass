@@ -679,7 +679,7 @@ function dispatchChoices(kind, commands, { reviewerNamed }) {
   }
 }
 
-export function renderDispatchStop({ runId, laneId, kind, reason, last = '', denials = [], reported = [], wip = null, choices = [], conversationId = null, note = null }) {
+export function renderDispatchStop({ runId, laneId, kind, reason, last = '', denials = [], reported = [], wip = null, choices = [], conversationId = null, note = null, laneClosed = false }) {
   const lines = [`Run ${runId} on lane ${laneId} stopped: ${reason}`];
   if (note) lines.push(`Note: ${note}`);
   if (last) {
@@ -695,7 +695,7 @@ export function renderDispatchStop({ runId, laneId, kind, reason, last = '', den
     lines.push(`Refused and reported while the run went on (${reported.length}):`);
     for (const denial of reported) lines.push(`- ${describeDenial(denial)}`);
   }
-  if (kind !== 'closed') {
+  if (!laneClosed && kind !== 'closed') {
     lines.push('Open findings:');
     lines.push(...openFindingLines(wip));
   }
@@ -703,7 +703,7 @@ export function renderDispatchStop({ runId, laneId, kind, reason, last = '', den
     lines.push('Choices:');
     for (const choice of choices) lines.push(`- ${choice}`);
   }
-  if (conversationId && kind !== 'closed') {
+  if (conversationId && !laneClosed && kind !== 'closed') {
     lines.push(`Look in, only while no turn runs, and close the window before the next go: claude --resume ${conversationId}`);
   }
   return lines.join('\n');
@@ -771,9 +771,9 @@ export async function runDispatchedRun({ rootDir, laneId, runId, token, lockHome
       }
     }
     const outcome = await ownerTextTurn(ctx);
-    reported = outcome.reported ?? [];
     if (outcome.stop) {
       stop = outcome.stop;
+      reported = outcome.reported ?? [];
     } else {
       stop = await relayAfterTurn(ctx, outcome);
     }
@@ -792,8 +792,9 @@ async function finishRun(ctx, stop, reported) {
   const run = ctx.getRun();
   const unfinished = dispatchTurnUnfinished(run);
   const wip = await readWip(rootDir, laneId);
-  const closed = stop.kind === 'closed' ? stop.details.closed ?? null : null;
-  const reportedAll = [...(run.reported_denials ?? []), ...reported];
+  // A lane its close go's turn closed, whatever the stop: no choice continues it.
+  const closed = stop.details.closed ?? null;
+  const reportedAll = [...(run.reported_denials ?? []), ...reported, ...(stop.details.reported ?? [])];
   const text = renderDispatchStop({
     runId,
     laneId,
@@ -803,9 +804,10 @@ async function finishRun(ctx, stop, reported) {
     denials: stop.details.denials ?? [],
     reported: reportedAll,
     wip,
-    choices: stop.details.choices ?? dispatchChoices(stop.kind, ctx.commands, { reviewerNamed: Boolean(ctx.go.options.reviewer) }),
+    choices: closed ? [] : stop.details.choices ?? dispatchChoices(stop.kind, ctx.commands, { reviewerNamed: Boolean(ctx.go.options.reviewer) }),
     conversationId: ctx.conversationId,
     note: closed?.note ?? null,
+    laneClosed: Boolean(closed),
   });
   const record = { at, kind: stop.kind, reason: stop.reason, text };
   await ctx.save({ step: 'stopped', stops: [...(run.stops ?? []), record], reported_denials: reportedAll, ended: unfinished ? null : { at, kind: stop.kind } }).catch((error) => ctx.log(`the stop couldn't be recorded: ${error.message}`));
@@ -1013,7 +1015,53 @@ async function waitingFindings(rootDir, laneId) {
   }
 }
 
-/** The relay's loop after a marking turn (D-425 item 8); built with the relay's in-process caller. */
-async function relayAfterTurn(_ctx, outcome) {
-  return new DispatchStop('ready', `the builder marked round ${shortRound(outcome.mark.round_id)} ready for review; the relay's loop inside a dispatched run is not built yet.`);
+/**
+ * The relay's loop after a turn that marked a round (D-425 item 8): in this
+ * process, as the holder of the run's locks (the dispatch lock, the
+ * conversation lock, and the lane's relay.lock, taken here if the first turn
+ * just opened the lane), with the go's reviewer, model, mode, and ceiling.
+ * The go stands for the conversation-closed confirmation.
+ */
+async function relayAfterTurn(ctx, outcome) {
+  const { rootDir, laneId, go } = ctx;
+  if (!ctx.locks.lane) {
+    try {
+      ctx.locks.lane = await acquireLaneLock({ laneDir: laneDirOf(rootDir, laneId), laneId, runId: ctx.runId, token: ctx.token, table: ctx.table, rootDir });
+    } catch (error) {
+      throw new DispatchStop('refused', `lane ${laneId}'s relay lock couldn't be taken after the builder opened it: ${error.message}`);
+    }
+  }
+  await ctx.save({ step: 'relay' });
+  const reported = [];
+  const { runReviewRelay } = await import('./review-relay.js');
+  const result = await runReviewRelay({
+    rootDir,
+    sessionId: laneId,
+    cwd: ctx.toolingRoot,
+    reviewer: go.options.reviewer,
+    reviewerModel: go.options.reviewer_model ?? undefined,
+    builderMode: go.options.mode,
+    reviewerTimeout: go.options.reviewer_timeout_minutes ?? undefined,
+    builderTimeout: go.options.relay_builder_timeout_minutes ?? undefined,
+    conversationClosed: true,
+  }, {
+    io: { stdout: process.stdout, stderr: process.stderr },
+    env: ctx.env,
+    platform: 'darwin',
+    table: ctx.table,
+    userInfo: ctx.userInfo,
+    confirm: null,
+    dispatch: {
+      runId: ctx.runId,
+      goId: go.id,
+      conversationId: ctx.conversationId,
+      mode: go.options.mode,
+      ceiling: go.ceiling,
+      laneLock: ctx.locks.lane,
+      conversationLock: ctx.locks.conversation,
+      report: (denials) => reported.push(...denials),
+    },
+  });
+  const details = result.details ?? {};
+  return new DispatchStop(result.kind, `the relay stopped: ${result.reason}`, { last: details.last ?? '', denials: details.denials ?? [], reported: [...(outcome.reported ?? []), ...reported] });
 }

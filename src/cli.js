@@ -581,6 +581,9 @@ export async function runCli(argv, io = createDefaultIo(), runtime = {}) {
     const result = await closeProjectSession({
       ...parsed.options,
       ...(runtime.cwd ? { cwd: runtime.cwd } : {}),
+      // A dispatched close go's turn is known by its marker (D-425 item 11).
+      env: runtime.env ?? process.env,
+      ...(runtime.relayProcessTable ? { relayProcessTable: runtime.relayProcessTable } : {}),
     });
     io.stdout.write(`Closed session ${result.sessionDate}-${result.sessionNumber}\n`);
     io.stdout.write(`Wrote ${result.sessionFilePath}\n`);
@@ -1943,7 +1946,7 @@ function parseDispatchArgs(argv) {
     answer: ['rootDir', 'sessionId', 'text', 'close', 'mode', 'reviewer', 'reviewerModel', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
     wait: ['rootDir', 'runId', 'timeout'],
     recover: ['rootDir', 'sessionId'],
-    'ask-rules': [],
+    'ask-rules': ['rootDir'],
   }[action];
   for (const key of Object.keys(parsed)) {
     if (key === 'action' || (key === 'allow' && parsed.allow.length === 0)) continue;
@@ -2011,14 +2014,20 @@ function parseReadyForReviewArgs(argv) {
 // D-419 item 4: the mark, its fingerprints, and what the work covered.
 function renderReadyMarkText(context, result) {
   const { mark } = result;
+  // The mark reads these and writes only ready.json (D-425 item 13): the
+  // lines say what was fingerprinted, never that anything was changed.
+  const plural = (count, word) => `${count} ${word}${count === 1 ? '' : 's'}`;
   const lines = [
     `Marked lane ${context.sessionId} ready for review (round ${shortRound(mark.round_id)}).`,
-    `- Handoff: ${mark.fingerprints.handoff.slice(0, 12)} (${mark.covers.handoff})`,
-    `- Record: ${mark.fingerprints.record.slice(0, 12)} (${mark.covers.record})`,
+    'Fingerprints of what the mark read (it changed none of these):',
+    `- Handoff: ${mark.fingerprints.handoff.slice(0, 12)}, read from ${mark.covers.handoff}`,
+    `- Review log: ${mark.fingerprints.record.slice(0, 12)}, read from ${mark.covers.record}`,
     `- Work: ${mark.fingerprints.work.slice(0, 12)}`,
   ];
   for (const worktree of mark.covers.worktrees) {
-    lines.push(`  - worktree ${worktree.repo} at ${worktree.head.slice(0, 12)}: staged and working changes, ${worktree.untracked} untracked file${worktree.untracked === 1 ? '' : 's'}${worktree.submodules ? `, ${worktree.submodules} checked-out submodule${worktree.submodules === 1 ? '' : 's'}` : ''}`);
+    const staged = worktree.staged === undefined ? 'its staged diff' : worktree.staged ? 'a staged diff' : 'nothing staged';
+    const tracked = worktree.tracked === undefined ? 'its tracked files' : plural(worktree.tracked, 'tracked file');
+    lines.push(`  - worktree ${worktree.repo} at ${worktree.head.slice(0, 12)}: ${staged}; ${tracked} read as they are in the working tree; ${plural(worktree.untracked, 'untracked file')}${worktree.submodules ? `; ${plural(worktree.submodules, 'checked-out submodule')}` : ''}`);
   }
   for (const item of mark.covers.paths) {
     if (item.kind === 'directory') {

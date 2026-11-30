@@ -516,7 +516,7 @@ export async function releaseConversationLock(lock) {
  * else is left alone, and so is a lock whose record names another
  * conversation, lane, or root.
  */
-export async function removeConversationLockForLane({ state, rootDir, laneId, userInfo, table = createProcessTable(), beforeRemove = null }) {
+export async function removeConversationLockForLane({ state, rootDir, laneId, userInfo, table = createProcessTable(), beforeRemove = null, exceptRunId = null }) {
   const conversationId = state?.builder?.conversation_id;
   if (!state?.conversation_lock || !isConversationId(conversationId)) return null;
   const expected = conversationLockPath(conversationId, userInfo);
@@ -526,6 +526,8 @@ export async function removeConversationLockForLane({ state, rootDir, laneId, us
   // can't replace the lock between the check and the removal.
   return withTakeoverMutex(path.dirname(expected), table, async () => {
     const existing = await readLockRecord(expected);
+    // A live dispatched run's own lock stays with it until the run ends.
+    if (exceptRunId && existing.record?.run_id === exceptRunId) return null;
     if (existing.record
       && existing.record.conversation_id === conversationId
       && existing.record.lane === laneId
@@ -572,13 +574,15 @@ export async function readRelayView(laneDir, { table = createProcessTable() } = 
  * has no end state. Null when the lane has no relay state or nothing is
  * unfinished, so a lane that never ran the relay closes as before.
  */
-export async function inspectRelayForClose({ laneDir, laneId, table = createProcessTable() }) {
+export async function inspectRelayForClose({ laneDir, laneId, table = createProcessTable(), allowRunId = null }) {
   const recover = relayCommand({ laneId, rootDir: path.resolve(laneDir, '..', '..', '..') }, ['--recover']);
   const lock = await readLockRecord(path.join(laneDir, RELAY_LOCK_FILE));
   if (lock.unreadable) {
     return `close-session is refused: ${path.join(laneDir, RELAY_LOCK_FILE)} can't be read, so a relay may hold lane ${laneId}. If no relay is running, move it aside and close again.`;
   }
-  if (lock.record && (await lockHolderAlive(table, lock.record))) {
+  // The live turn of a dispatched run's close go may close the lane its run
+  // holds (D-425 item 11); the caller checked that turn.
+  if (lock.record && !(allowRunId && lock.record.run_id === allowRunId) && (await lockHolderAlive(table, lock.record))) {
     return `close-session is refused: a review relay is running on lane ${laneId} (process ${lock.record.pid}, run ${lock.record.run_id}). Let it stop, or stop it with Ctrl-C, then close.`; // D-419 item 10
   }
   let state;

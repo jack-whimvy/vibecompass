@@ -518,3 +518,31 @@ export function renderGoLines({ record, relayRuns = [], formatTime }) {
   entries.sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
   return entries.map((entry) => `Go: ${formatTime(new Date(entry.at))} — ${entry.line}`);
 }
+
+/**
+ * A lane's dispatched run as the stage reads it (D-425 item 11): whether a
+ * live run holds the lane, its step and running turn, a run left unsettled,
+ * and its last stop. Null for a lane never dispatched.
+ */
+export async function readDispatchView(rootDir, laneId, { table } = {}) {
+  let record;
+  try {
+    record = await readDispatchRecord(rootDir, laneId);
+  } catch {
+    return { live: false, runId: null, step: null, turnKind: null, unsettled: 'the dispatch record can\'t be read', lastStop: null };
+  }
+  if (!record) return null;
+  const run = latestRun(record);
+  if (!run) return null;
+  const lock = await dispatchLockState(rootDir, laneId, table);
+  const live = Boolean(lock.live && lock.record?.run_id === run.id);
+  const stop = run.stops?.at(-1) ?? null;
+  return {
+    live,
+    runId: run.id,
+    step: run.step ?? null,
+    turnKind: run.turn && !run.turn.ended ? run.turn.kind : null,
+    unsettled: !live && !run.ended ? `dispatched run ${run.id} stopped without recording its end; run dispatch recover` : null,
+    lastStop: stop ? { at: stop.at, kind: stop.kind, reason: stop.reason } : null,
+  };
+}

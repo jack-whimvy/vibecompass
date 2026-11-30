@@ -406,8 +406,9 @@ export function evaluateReviewRecord(wipContent, { settings, role = 'builder', l
 /**
  * D-394 item 9: the note's `## Review` section body.
  */
-export function renderReviewSection(evaluation, reviewNotes = []) {
-  const lines = [`- Check: ${evaluation.checkLine}`, `- Passes: ${evaluation.passesLine}`];
+export function renderReviewSection(evaluation, reviewNotes = [], goLines = []) {
+  // A dispatched lane's gos follow the passes, each naming its run.
+  const lines = [`- Check: ${evaluation.checkLine}`, `- Passes: ${evaluation.passesLine}`, ...goLines.map((line) => `- ${line}`)];
   const { parsed } = evaluation;
   if (parsed.ok) {
     for (const finding of parsed.findings) {

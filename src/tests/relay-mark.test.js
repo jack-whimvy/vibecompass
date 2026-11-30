@@ -56,7 +56,10 @@ test('a worktree lane marks, and marking again with nothing changed keeps the ro
   const first = await mark(ws, lane);
   assert.equal(first.code, 0);
   assert.match(first.stdout(), /Marked lane wt-lane ready for review \(round [0-9a-f]{12}\)\./);
-  assert.match(first.stdout(), /worktree app at [0-9a-f]{12}: staged and working changes, 0 untracked files/);
+  // A clean worktree isn't called changed, and the lane's two files read as reads.
+  assert.match(first.stdout(), /Fingerprints of what the mark read \(it changed none of these\):\n- Handoff: [0-9a-f]{12}, read from handoff\.md › Builder → Reviewer\n- Review log: [0-9a-f]{12}, read from wip\.md › Review log\n/);
+  assert.match(first.stdout(), /worktree app at [0-9a-f]{12}: nothing staged; 2 tracked files read as they are in the working tree; 0 untracked files/);
+  assert.doesNotMatch(first.stdout(), /changes/);
   assert.match(first.stdout(), /No builder conversation recorded \(CLAUDE_CODE_SESSION_ID is not set\): the relay runs one pass\./);
   assert.equal(first.mark.lane, 'wt-lane');
   assert.equal(first.mark.builder, null);
@@ -64,6 +67,11 @@ test('a worktree lane marks, and marking again with nothing changed keeps the ro
   // Writing the mark never changes the mark.
   const second = await mark(ws, lane);
   assert.equal(second.mark.round_id, first.mark.round_id);
+  // A staged change is named as one.
+  const { writeFile: write } = await import('node:fs/promises');
+  await write(path.join(lane.worktreeDir, 'README.md'), 'staged edit\n', 'utf8');
+  git(lane.worktreeDir, ['add', 'README.md']);
+  assert.match((await mark(ws, lane)).stdout(), /worktree app at [0-9a-f]{12}: a staged diff; 2 tracked files read/);
   assert.equal((await compare(ws, lane)).current, true);
 });
 
@@ -460,7 +468,7 @@ test('a checked-out submodule\'s edits and untracked files change the work, ever
   const projectRepos = [{ id: 'app' }];
   const first = await mark(ws, lane);
   assert.equal(first.code, 0, first.stderr());
-  assert.match(first.stdout(), /0 untracked files, 1 checked-out submodule/);
+  assert.match(first.stdout(), /0 untracked files; 1 checked-out submodule/);
   const sub = path.join(lane.worktreeDir, 'vendor', 'lib', 'lib.js');
   // git's own diff shows the submodule only as dirty, whatever the edit.
   await writeFile(sub, 'export const one = 2;\n', 'utf8');

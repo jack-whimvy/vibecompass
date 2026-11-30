@@ -444,3 +444,247 @@ test('the wait prints the builder\'s whole last message, however long (pass 1, R
   assert.ok(stop.out.includes(`The builder's last message:\n${long}`), 'the message reaches the owner whole');
   assert.ok(stop.out.includes('Which of the two designs should I build?'));
 });
+
+// ---------------------------------------------------------------------------
+// Round 2: the relay inside a run, the close go, close-session, the Go: lines,
+// the locks, the stops, and the stage (D-424 item 10, D-425 item 14).
+
+const ONE_FINDING = { read: 'the diff', verdicts: [], findings: [{ severity: 'P2', finding: 'the answer is off by one', evidence: ['src/index.js:1'] }], summary: 'One finding.' };
+const CONFIRM_R11 = { read: 'response 1 and the fix', verdicts: [{ id: 'R1.1', status: 'confirmed', severity: 'P2', reason: 'fixed', evidence: [] }], findings: [], summary: 'Confirmed.' };
+const PM_B = 'cc33dd44-5555-4666-8777-888899990000';
+
+function setHandoff(text) {
+  return { type: 'set-builder-handoff', text };
+}
+
+function respondR11(ws) {
+  return [
+    { type: 'append-review-log', lines: ['- response 1 | 2026-11-29 22:00 -08:00 | Claude Opus 5.5', '  - R1.1 | P2 | accepted | fixed the answer'] },
+    { type: 'write-file', path: path.join(ws.appDir, 'src', 'index.js'), content: 'export const answer = 43;\n' },
+    { type: 'mark-ready' },
+  ];
+}
+
+function closeSession(ws, laneId) {
+  return { type: 'run', command: 'node', args: [CLI_PATH, 'close-session', '--root', ws.rootDir, '--session', laneId, '--title', 'Dispatched lane', '--completed', 'the work', '--next-step', 'the next thing', '--architecture-docs', 'not-needed', '--decision-log', 'not-needed', '--session-maintenance', 'not-needed'], cwd: ws.tempDir };
+}
+
+/** A lane started with a reviewer, run to a clean pass: pass 1 with R1.1, the relayed answer, pass 2 clean. */
+async function laneToCleanPass(t, { laneId = 'disp-lane', startEnv = {}, extraFirst = [], relayBuilder = {} } = {}) {
+  const s = await setup(t, { laneId });
+  await s.standin.setScenario({
+    codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING, threadId: 'thread-d' }, { answer: CONFIRM_R11 }] },
+    claude: { version: '2.1.330', builderTurns: [
+      { hooksBefore: 3, actions: [startLane(s.ws, laneId), setHandoff('The answer is ready.'), markReady(), ...extraFirst], lastText: 'Marked.' },
+      { actions: respondR11(s.ws), ...relayBuilder },
+    ] },
+  });
+  const runId = s.runIdOf(await s.start(['--reviewer', 'codex', '--reviewer-model', 'gpt-test'], { env: { ...s.standin.env, ...startEnv } }));
+  const stop = await s.wait(runId);
+  return { s, runId, stop };
+}
+
+test('a lane start to its first mark, then the relay\'s loop in the same run to a clean pass', async (t) => {
+  const { s, runId, stop } = await laneToCleanPass(t);
+  assert.equal(stop.code, 0, stop.out);
+  assert.match(stop.out, new RegExp(`^Run ${runId} on lane disp-lane stopped: the relay stopped: pass 2 is clean: nothing is open or waiting\\.`, 'm'));
+  assert.match(stop.out, /close the lane: `.+ dispatch answer --root .+ --session disp-lane --close --text '<your close request>'`/);
+  const record = await s.record();
+  const calls = await s.standin.calls();
+  const builders = calls.filter((call) => call.kind === 'builder');
+  assert.equal(builders.length, 2);
+  // The relay's turn resumes the recorded conversation with the shared flags and the relay's fixed text.
+  assert.deepEqual(builders[1].args.slice(0, 7), ['-p', '--resume', record.conversation_id, '--permission-mode', 'auto', '--permission-prompts', 'none']);
+  assert.match(builders[1].prompt, /^address review disp-lane\n/);
+  assert.ok(builders[1].prompt.includes(`\`${cliSpelling()} ready-for-review --root `));
+  assert.match(builders[1].prompt, /Keep scratch files you need in a later turn in the lane temp dir, .+disp-lane: a resumed turn has no scratchpad of its own\./);
+  assert.equal(builders[1].relayTurn, true);
+  assert.match(builders[1].env.TMPDIR, /disp-lane$/);
+  assert.deepEqual(builders[1].env.claudeNames, []);
+  assert.equal(calls.filter((call) => call.kind === 'review').length, 2);
+  const relay = JSON.parse(await readFile(path.join(s.lane.laneDir, 'relay.json'), 'utf8'));
+  assert.equal(relay.run.go.dispatch_run, runId, 'the loop\'s go is the dispatched run\'s');
+  assert.equal(relay.conversation_lock, null, 'the run\'s conversation lock stays the run\'s');
+  assert.equal(record.runs[0].stops.length, 1);
+  assert.equal(existsSync(path.join(s.lane.laneDir, 'relay.lock')), false);
+  assert.equal(existsSync(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'lock.json')), false);
+  const lanes = (await s.cli(['list-sessions', '--root', s.ws.rootDir, '--json'])).out;
+  assert.equal(JSON.parse(lanes).lanes[0].stage, 'review clean');
+});
+
+test('a clean lane through a close go\'s turn: close-session passes, the note holds every Go: line, and the wait reads the close after its state is gone', async (t) => {
+  const { s, runId } = await laneToCleanPass(t, { startEnv: { CLAUDE_CODE_SESSION_ID: PM_CONVERSATION } });
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [closeSession(s.ws, s.laneId)], lastText: 'Closed.' }] } });
+  const closeRun = s.runIdOf(await s.answer('Close the lane.', ['--close'], { env: { ...s.standin.env, CLAUDE_CODE_SESSION_ID: PM_B } }));
+  const stop = await s.wait(closeRun);
+  assert.equal(stop.code, 0, stop.out);
+  assert.match(stop.out, /stopped: lane disp-lane closed in the close go's turn; its note is sessions\/2026-\d\d-\d\d-\d+-dispatched-lane\.md\./);
+  const closeCall = (await s.standin.calls()).find((call) => call.action === 'run' && call.argv[1] === 'close-session');
+  assert.equal(closeCall.status, 0, closeCall.stderr);
+  const note = await readFile(path.join(s.ws.rootDir, /its note is (\S+)\./.exec(stop.out)[1]), 'utf8');
+  const goLines = note.split('\n').filter((line) => line.startsWith('- Go: '));
+  assert.equal(goLines.length, 2, note);
+  assert.match(goLines[0], new RegExp(`^- Go: \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d [+-]\\d\\d:\\d\\d — lane start, run ${runId}: mode auto; reviewer codex \\(gpt-test\\), ceiling 3; prompt sha256 ${digestOf(PROMPT)}; conversation ${PM_CONVERSATION}$`));
+  assert.match(goLines[1], new RegExp(`— close go, run ${closeRun}: mode auto; text sha256 [0-9a-f]{64}; conversation ${PM_B}$`));
+  assert.match(note, /- Passes: 2 against a cap of 3; reviewers: Codex 0\.171\.0 \(gpt-test requested\) via the relay\n- Go: /);
+  assert.equal(existsSync(s.lane.laneDir), false, 'the lane folder is gone');
+  assert.equal(existsSync(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'lock.json')), false, 'the run let its lock go');
+  assert.equal((await readRunHistory(s.ws.rootDir, closeRun))[0].note, /its note is (\S+)\./.exec(stop.out)[1]);
+  // The next dispatch command removes the closed lane's state; the wait still reads the close from the history.
+  await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', 'another-lane']);
+  assert.equal(existsSync(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId)), false);
+  const late = await s.wait(closeRun);
+  assert.match(late.out, /stopped: lane disp-lane closed in the close go's turn; its note is sessions\//);
+});
+
+test('close-session is refused from a lane start\'s turn, a plain answer\'s turn, a relay turn, another run\'s turn, and an unrelated process carrying the live close go\'s marker', async (t) => {
+  const s = await setup(t);
+  const release = path.join(s.ws.tempDir, 'release');
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [
+    { actions: [startLane(s.ws, s.laneId), closeSession(s.ws, s.laneId)] },
+    { actions: [closeSession(s.ws, s.laneId)] },
+    { waitFor: release, actions: [] },
+  ] } });
+  await s.wait(s.runIdOf(await s.start()));
+  await s.wait(s.runIdOf(await s.answer('Close it, please.')));
+  const fromTurns = (await s.standin.calls()).filter((call) => call.action === 'run' && call.argv[1] === 'close-session');
+  assert.match(fromTurns[0].stderr, /close-session is refused inside this dispatched turn: run [0-9a-f]{12}'s go is a lane start, not a close go/);
+  assert.match(fromTurns[1].stderr, /close-session is refused inside this dispatched turn: run [0-9a-f]{12}'s go is an answer without the close flag, not a close go/);
+  const relayed = await s.cli(['close-session', '--root', s.ws.rootDir, '--session', s.laneId, '--title', 'x', '--completed', 'x', '--next-step', 'x', '--architecture-docs', 'not-needed', '--decision-log', 'not-needed', '--session-maintenance', 'not-needed'], { env: { ...s.standin.env, VIBECOMPASS_RELAY_TURN: 'token' } });
+  assert.match(relayed.error?.message ?? '', /close-session is refused inside a relayed builder turn/);
+  // A live close go's turn, and close-session run from outside its process tree with its marker.
+  const closeRun = s.runIdOf(await s.answer('Close the lane.', ['--close']));
+  let run;
+  for (let index = 0; index < 100; index += 1) {
+    run = (await s.record()).runs.find((item) => item.id === closeRun);
+    if (run?.turn?.pgid) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const closeArgs = ['close-session', '--root', s.ws.rootDir, '--session', s.laneId, '--title', 'x', '--completed', 'x', '--next-step', 'x', '--architecture-docs', 'not-needed', '--decision-log', 'not-needed', '--session-maintenance', 'not-needed'];
+  const outsider = await s.cli(closeArgs, { env: { ...s.standin.env, VIBECOMPASS_DISPATCH_TURN: `${closeRun}/${run.turn.id}` } });
+  assert.match(outsider.error?.message ?? '', new RegExp(`close-session is refused inside this dispatched turn: this process's chain of parents doesn't reach the turn's process ${run.turn.pid}`));
+  const otherRun = await s.cli(closeArgs, { env: { ...s.standin.env, VIBECOMPASS_DISPATCH_TURN: `0123456789ab/${run.turn.id}` } });
+  assert.match(otherRun.error?.message ?? '', /lane disp-lane has no dispatched run 0123456789ab/);
+  const plain = await s.cli(closeArgs);
+  assert.match(plain.error?.message ?? '', new RegExp(`close-session is refused: a dispatched run is live on lane disp-lane \\(run ${closeRun}`));
+  await writeFile(release, 'go', 'utf8');
+  const stop = await s.wait(closeRun);
+  assert.match(stop.out, /the close go's turn ended with lane disp-lane still open/);
+  assert.ok(existsSync(s.lane.laneDir), 'no refused close removed the lane');
+});
+
+test('a terminal relay and a second dispatch, started between a builder turn and the next pass, are refused, and the run keeps its locks', async (t) => {
+  const s = await setup(t);
+  const release = path.join(s.ws.tempDir, 'release-review');
+  await s.standin.setScenario({
+    codex: { version: '0.171.0', reviewTurns: [{ waitFor: release, answer: { read: 'r', verdicts: [], findings: [], summary: 'Clean.' } }] },
+    claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId), setHandoff('Ready.'), markReady()] }] },
+  });
+  const runId = s.runIdOf(await s.start(['--reviewer-model', 'gpt-test']));
+  for (let index = 0; index < 200 && !(await s.standin.calls()).some((call) => call.kind === 'review'); index += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  const relay = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--one-pass']);
+  assert.match(relay.error?.message ?? '', new RegExp(`Lane disp-lane is held by a live dispatched run \\(run ${runId}, process \\d+\\); the relay refuses while it runs`));
+  const second = await s.answer('Me too.');
+  assert.match(second.error?.message ?? '', new RegExp(`a dispatched run is live on lane disp-lane \\(run ${runId}\\)`));
+  const record = await s.record();
+  const lock = JSON.parse(await readFile(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'lock.json'), 'utf8'));
+  const relayLock = JSON.parse(await readFile(path.join(s.lane.laneDir, 'relay.lock'), 'utf8'));
+  assert.equal(lock.pid, record.runs[0].runner.pid);
+  assert.equal(relayLock.run_id, runId, 'the run holds relay.lock as the same owner');
+  assert.equal(relayLock.pid, record.runs[0].runner.pid);
+  await writeFile(release, 'go', 'utf8');
+  const stop = await s.wait(runId);
+  assert.match(stop.out, /the relay stopped: pass 1 is clean/);
+});
+
+test('a relay turn\'s refusal the deny list doesn\'t cover is reported when the turn still answered and marked, and every stop is kept across runs', async (t) => {
+  const { s, runId, stop } = await laneToCleanPass(t, { relayBuilder: { permissionDenials: [{ tool_name: 'Bash', tool_input: { command: 'cd ../other && git log -1' } }] } });
+  assert.match(stop.out, /the relay stopped: pass 2 is clean/);
+  assert.match(stop.out, /Refused and reported while the run went on \(1\):\n- Bash `cd \.\.\/other && git log -1`/);
+  // A second run on the lane: both runs keep their stops, and so do the relay's runs.
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ lastText: 'Nothing more to do.' }] } });
+  const second = s.runIdOf(await s.answer('Anything left?'));
+  await s.wait(second);
+  const record = await s.record();
+  assert.deepEqual(record.runs.map((run) => [run.id, run.stops.length, run.ended.kind]), [[runId, 1, 'clean'], [second, 1, 'builder-question']]);
+  const relay = JSON.parse(await readFile(path.join(s.lane.laneDir, 'relay.json'), 'utf8'));
+  assert.equal(relay.runs.length, 1);
+  assert.equal(relay.runs[0].stops.at(-1).kind, 'clean');
+  // A terminal relay run adds its own run, with the go's conversation field.
+  await s.standin.setScenario({ codex: { version: '0.171.0', reviewTurns: [{ answer: { read: 'r', verdicts: [], findings: [], summary: 'Clean.' } }] }, claude: { version: '2.1.330' } });
+  await s.cli(['ready-for-review', '--root', s.ws.rootDir, '--session', s.laneId, '--path', 'app:src/index.js']);
+  const terminal = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--one-pass'], { env: { ...s.standin.env, CLAUDE_CODE_SESSION_ID: PM_B } });
+  assert.equal(terminal.code, 0, terminal.out + (terminal.error?.message ?? ''));
+  const after = JSON.parse(await readFile(path.join(s.lane.laneDir, 'relay.json'), 'utf8'));
+  assert.equal(after.runs.length, 2);
+  assert.equal(after.runs[1].go.conversation, PM_B);
+  assert.equal(after.runs[1].go.dispatch_run, undefined);
+  assert.equal(after.runs[0].stops.length, 1, 'the first run\'s stop is still there');
+});
+
+test('a lane closed by hand: no Go: line without a dispatch go; with one, a terminal go names no conversation and the hand close takes the dispatch state', async (t) => {
+  const plain = await setup(t, { laneId: 'hand-lane' });
+  await plain.cli(['start-session', '--root', plain.ws.rootDir, '--id', 'hand-lane', '--working-on', 'by hand', '--no-brief']);
+  const { writeReviewLog } = await import('./fixtures/relay-fixtures.js');
+  await writeReviewLog({ wipPath: path.join(plain.ws.rootDir, 'sessions', 'active', 'hand-lane', 'wip.md') }, ['- pass 1 | 2026-11-29 10:00 PST | Codex (GPT-6) | the diff | no findings']);
+  const closeArgs = (laneId) => ['close-session', '--root', plain.ws.rootDir, '--session', laneId, '--title', `Closed ${laneId}`, '--completed', 'x', '--next-step', 'y', '--architecture-docs', 'not-needed', '--decision-log', 'not-needed', '--session-maintenance', 'not-needed'];
+  const closed = await plain.cli(closeArgs('hand-lane'));
+  assert.equal(closed.code, 0, closed.error?.message);
+  const note = await readFile(/Wrote (\S+)/.exec(closed.out)[1], 'utf8');
+  assert.doesNotMatch(note, /- Go: /, 'a lane never dispatched gets no Go: line');
+
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)], lastText: 'Opened.' }] } });
+  const runId = s.runIdOf(await s.start());
+  await s.wait(runId);
+  await writeReviewLog(s.lane.laneDir ? { wipPath: path.join(s.lane.laneDir, 'wip.md') } : null, ['- pass 1 | 2026-11-29 10:00 PST | Codex (GPT-6) | the diff | no findings']);
+  const byHand = await s.cli(['close-session', '--root', s.ws.rootDir, '--session', s.laneId, '--title', 'Closed by hand', '--completed', 'x', '--next-step', 'y', '--architecture-docs', 'not-needed', '--decision-log', 'not-needed', '--session-maintenance', 'not-needed']);
+  assert.equal(byHand.code, 0, byHand.error?.message);
+  const dispatchedNote = await readFile(/Wrote (\S+)/.exec(byHand.out)[1], 'utf8');
+  assert.match(dispatchedNote, new RegExp(`- Go: .+ — lane start, run ${runId}: mode auto; prompt sha256 [0-9a-f]{64}; conversation none`));
+  assert.equal(existsSync(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId)), false, 'the hand close took the lane\'s dispatch state');
+  assert.equal((await readRunHistory(s.ws.rootDir, runId)).length, 1, 'the history keeps the run');
+});
+
+test('the stage shows a dispatched builder turn in list-sessions', async (t) => {
+  const s = await setup(t);
+  const release = path.join(s.ws.tempDir, 'release');
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)] }, { waitFor: release }] } });
+  await s.wait(s.runIdOf(await s.start()));
+  const runId = s.runIdOf(await s.answer('Keep going.'));
+  for (let index = 0; index < 100 && !(await s.record()).runs.at(-1).turn?.pgid; index += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  const live = JSON.parse((await s.cli(['list-sessions', '--root', s.ws.rootDir, '--json'])).out).lanes[0];
+  assert.equal(live.stage, 'building');
+  assert.equal(live.stageReason, `dispatched run ${runId}, the builder's answer turn`);
+  await writeFile(release, 'go', 'utf8');
+  await s.wait(runId);
+  const after = JSON.parse((await s.cli(['list-sessions', '--root', s.ws.rootDir, '--json'])).out).lanes[0];
+  assert.equal(after.stage, 'waiting for the owner');
+  assert.match(after.stageReason, /the builder's turn ended without a new ready-for-review mark/);
+});
+
+test('a close go\'s turn that closed the lane but tried a step out of bounds stops as a refusal and keeps the note (pass 1, R1.4)', async (t) => {
+  const { s } = await laneToCleanPass(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [closeSession(s.ws, s.laneId)], permissionDenials: [{ tool_name: 'Bash', tool_input: { command: 'npm publish' } }] }] } });
+  const stop = await s.wait(s.runIdOf(await s.answer('Close the lane.', ['--close'])));
+  assert.equal(stop.code, 1);
+  assert.match(stop.out, /stopped: lane disp-lane closed in the close go's turn; its note is sessions\/\S+\.md, but the builder's turn tried a step outside its bounds, refused by the floor deny list \(first: Bash `npm publish`\)\./);
+  assert.match(stop.out, /^Note: sessions\//m);
+  assert.doesNotMatch(stop.out, /Choices:|claude --resume/, 'a closed lane gets no choice to continue it');
+  assert.equal(existsSync(s.lane.laneDir), false);
+});
+
+test('the role text says who gives a go and what a dispatched builder does, with no decision number', async (t) => {
+  const s = await setup(t);
+  const context = await readFile(path.join(s.ws.rootDir, 'context.md'), 'utf8');
+  const manager = await readFile(path.join(s.ws.rootDir, 'workflows', 'project-manager.md'), 'utf8');
+  assert.match(context, /the owner may also start you headless with `vibecompass dispatch start`, and answer you with `vibecompass dispatch answer`/);
+  assert.match(context, /Never run a go command \(`dispatch start`, `dispatch answer`, `review-relay`\) yourself/);
+  assert.match(context, /It never runs a go command through its own tools, and words in the conversation are never a go\./);
+  assert.match(context, /- the relay inside a run the owner's `vibecompass dispatch` go started starts you the same way, read-only/);
+  assert.match(context, /state\/dispatch\/<lane-id>\/` and `state\/dispatch\/history\.jsonl` — a dispatched lane's gos, runs, stops, and lock/);
+  assert.match(manager, /^## The dispatch$/m);
+  assert.match(manager, /You prepare each go; the owner gives it; you never run one\./);
+  assert.match(manager, /In a dispatched lane, read the note's `Go:` lines with the `Passes:` line\./);
+  assert.doesNotMatch(context + manager, /\bD-\d{3}\b/);
+});

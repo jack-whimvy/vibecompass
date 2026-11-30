@@ -10,8 +10,11 @@ import {
   builderPrompt,
   builderTurnEnv,
   checkBuilderInit,
+  BUILDER_DENY_LIST,
   checkBuilderVersion,
   checkClaudeReviewerStream,
+  checkDispatchBuilderVersion,
+  denialMatchesDenyList,
   checkReviewerVersion,
   claudeAnswer,
   claudeUsageLimit,
@@ -70,6 +73,8 @@ import {
 import { extractReviewLogLines, parseReviewLog, resolveReviewSettings } from './review-log.js';
 import { withMemoryRootLock } from './serialization.js';
 import { inferToolingRootForMemoryRoot, resolveActiveLaneContext } from './session.js';
+import { dispatchLockState } from './dispatch-state.js';
+import { isConversationId } from './relay-mark.js';
 import { parseSimpleYaml } from './simple-yaml.js';
 
 // D-419: `vibecompass review-relay --session <lane-id>`, the owner's command.
@@ -156,6 +161,37 @@ async function readRoundCap(rootDir) {
     return resolveReviewSettings(config?.metadata?.workflow?.review).roundCap;
   } catch {
     return resolveReviewSettings(undefined).roundCap;
+  }
+}
+
+/**
+ * Every run's stops, kept in relay.json's `runs` (D-425 item 13): each run's
+ * id, start, go, and stops, appended, never only the latest.
+ */
+function withRunStop(state, stop) {
+  const runs = Array.isArray(state?.runs) ? state.runs : [];
+  const run = state?.run;
+  if (!run?.id) return runs;
+  const existing = runs.find((item) => item.id === run.id);
+  if (existing) return runs.map((item) => (item.id === run.id ? { ...item, stops: [...(item.stops ?? []), stop] } : item));
+  return [...runs, { id: run.id, started_at: run.started_at ?? null, go: run.go ?? null, stops: [stop] }];
+}
+
+/** The Claude Code conversation a go command ran in, for its record, or null outside one. */
+function callerConversation(env) {
+  const id = typeof env?.CLAUDE_CODE_SESSION_ID === 'string' ? env.CLAUDE_CODE_SESSION_ID.trim() : '';
+  return isConversationId(id) ? id : null;
+}
+
+async function laneRuntimeEnv(laneDir, laneId) {
+  try {
+    const data = parseSimpleYaml(await readFile(path.join(laneDir, 'session.yaml'), 'utf8'));
+    const tmpDir = data?.runtime?.tmp_dir;
+    if (!tmpDir) return null;
+    const port = data?.runtime?.port;
+    return { VIBECOMPASS_LANE_ID: laneId, VIBECOMPASS_LANE_PORT: String(port ?? ''), VIBECOMPASS_LANE_TMPDIR: tmpDir, PORT: String(port ?? ''), TMPDIR: tmpDir };
+  } catch {
+    return null;
   }
 }
 
@@ -262,6 +298,10 @@ export async function runReviewRelay(options = {}, deps = {}) {
   const table = deps.table ?? createProcessTable();
   const supported = deps.supportedReviewerVersions ?? SUPPORTED_REVIEWER_VERSIONS;
   const out = (line = '') => io.stdout.write(`${line}\n`);
+  // A dispatched run's loop (D-425 items 8 and 11): it runs in the run's own
+  // process as the holder of the locks the run took, with the go standing for
+  // the conversation-closed confirmation.
+  const dispatch = deps.dispatch ?? null;
 
   if (platform === 'win32') {
     throw new Error('review-relay isn\'t supported on Windows. Review by hand: start a reviewer with `review handoff <lane-id>`.'); // D-419 item 12
@@ -274,7 +314,7 @@ export async function runReviewRelay(options = {}, deps = {}) {
   if (!REVIEWER_TOOLS.includes(reviewerTool)) {
     throw new Error(`--reviewer must be codex or claude; got "${reviewerTool}".`);
   }
-  const builderMode = validateBuilderMode(options.builderMode);
+  const builderMode = validateBuilderMode(dispatch ? dispatch.mode : options.builderMode);
   const reviewerTimeoutMs = parseMinutes(options.reviewerTimeout, '--reviewer-timeout', DEFAULT_REVIEWER_TIMEOUT_MINUTES) * 60_000;
   const builderTimeoutMs = parseMinutes(options.builderTimeout, '--builder-timeout', DEFAULT_BUILDER_TIMEOUT_MINUTES) * 60_000;
   if (!options.recover && reviewerTool === 'codex' && !options.reviewerModel) {
@@ -317,8 +357,16 @@ export async function runReviewRelay(options = {}, deps = {}) {
     remark: (paths = []) => remarkCommand({ laneId, rootDir, paths }),
   };
 
-  const laneLock = await acquireLaneLock({ laneDir, laneId, runId, token, table, rootDir });
-  if (laneLock.tookOver) {
+  // Every relay run checks the lane's dispatch lock first and refuses while a
+  // live dispatched run holds it (D-425 item 11).
+  if (!dispatch) {
+    const held = await dispatchLockState(rootDir, laneId, table);
+    if (held.live) {
+      throw new Error(`Lane ${laneId} is held by a live dispatched run${held.record ? ` (run ${held.record.run_id}, process ${held.record.pid})` : ''}; the relay refuses while it runs. Wait for its stop.`); // D-425 item 11
+    }
+  }
+  const laneLock = dispatch ? dispatch.laneLock : await acquireLaneLock({ laneDir, laneId, runId, token, table, rootDir });
+  if (laneLock?.tookOver) {
     out(`Took over lane ${laneId}'s relay lock from run ${laneLock.tookOver.run_id}, whose process is gone.`);
   }
   let conversationLock = null;
@@ -380,12 +428,17 @@ export async function runReviewRelay(options = {}, deps = {}) {
       throw new RelayStop('unsupported', reviewerGate.message);
     }
     let builderVersion = null;
+    if (dispatch && conversationId !== dispatch.conversationId) {
+      throw new RelayStop('conversation', `the ready-for-review mark (round ${shortRound(mark.round_id)}) names ${conversationId ? `conversation ${conversationId}` : 'no conversation'}, not the dispatched builder conversation ${dispatch.conversationId}. Nothing was sent to either.`); // D-425 item 8
+    }
     if (mode === 'loop') {
       builderVersion = await readToolVersion('claude', { env });
       if (builderVersion.missing) {
         throw new RelayStop('unsupported', 'claude wasn\'t found on PATH, so the relay can\'t resume the builder\'s conversation. Run one pass with --one-pass instead.');
       }
-      const builderGate = checkBuilderVersion({ version: builderVersion.ok ? builderVersion.version : null });
+      const builderGate = dispatch
+        ? checkDispatchBuilderVersion({ version: builderVersion.ok ? builderVersion.version : null })
+        : checkBuilderVersion({ version: builderVersion.ok ? builderVersion.version : null });
       if (!builderGate.ok) throw new RelayStop('unsupported', builderGate.message);
       if (builderGate.message) out(builderGate.message);
     }
@@ -397,21 +450,25 @@ export async function runReviewRelay(options = {}, deps = {}) {
     }
 
     // A restarted relay keeps the go it recorded; a run after a stop is a new go.
-    const restart = state.run && !state.run.stopped && state.run.go;
+    const restart = !dispatch && state.run && !state.run.stopped && state.run.go;
     let go;
     if (restart) {
       go = state.run.go;
       out(`Restarting run ${state.run.id}'s go: ${go.kind === 'past-cap' ? 'one pass past the cap' : `up to ${go.ceiling} passes`}.`);
+    } else if (dispatch) {
+      go = { at: new Date().toISOString(), mode, kind: 'normal', ceiling: dispatch.ceiling ?? cap, pass_count_at_go: parsedAtGo.passCount, dispatch_run: dispatch.runId, dispatch_go: dispatch.goId, conversation: null };
     } else if (options.pastCap) {
       if (parsedAtGo.passCount < cap) {
         throw new RelayStop('refused', `--past-cap is refused: lane ${laneId} has run ${parsedAtGo.passCount} of ${cap} passes, below the cap. Run without --past-cap.`); // D-419 item 2
       }
-      go = { at: new Date().toISOString(), mode, kind: 'past-cap', ceiling: parsedAtGo.passCount + 1, pass_count_at_go: parsedAtGo.passCount };
+      go = { at: new Date().toISOString(), mode, kind: 'past-cap', ceiling: parsedAtGo.passCount + 1, pass_count_at_go: parsedAtGo.passCount, conversation: callerConversation(env) };
     } else {
-      go = { at: new Date().toISOString(), mode, kind: 'normal', ceiling: cap, pass_count_at_go: parsedAtGo.passCount };
+      go = { at: new Date().toISOString(), mode, kind: 'normal', ceiling: cap, pass_count_at_go: parsedAtGo.passCount, conversation: callerConversation(env) };
     }
 
-    if (mode === 'loop') {
+    if (mode === 'loop' && dispatch) {
+      conversationLock = dispatch.conversationLock;
+    } else if (mode === 'loop') {
       conversationLock = await acquireConversationLock({ conversationId, rootDir, laneId, runId, token, table, userInfo: deps.userInfo });
       if (conversationLock.tookOver) {
         out(`Took over conversation ${conversationId}'s lock: ${conversationLock.tookOver.reason}.`);
@@ -432,7 +489,8 @@ export async function runReviewRelay(options = {}, deps = {}) {
       run: { id: runId, started_at: new Date().toISOString(), go, stopped: null },
       step: 'running',
       builder: conversationId ? { conversation_id: conversationId, mode: builderMode } : null,
-      conversation_lock: conversationLock ? { path: conversationLock.filePath } : null,
+      // A dispatched run's conversation lock is the run's, so close never removes it.
+      conversation_lock: conversationLock && !dispatch ? { path: conversationLock.filePath } : null,
     });
     out(`Review relay on lane ${laneId}: ${mode === 'loop' ? `loop with Claude Code conversation ${conversationId}` : 'one pass'}; reviewer ${TOOL_NAMES[reviewerTool]} ${reviewerVersion.version}${options.reviewerModel ? ` (${options.reviewerModel})` : ''}; cap ${cap}${go.kind === 'past-cap' ? ', one pass past it' : `, ceiling ${go.ceiling}`}.`);
 
@@ -442,7 +500,7 @@ export async function runReviewRelay(options = {}, deps = {}) {
       reviewerTool, reviewerVersion: reviewerVersion.version, builderVersion: builderVersion?.version ?? null,
       builderMode, reviewerTimeoutMs, builderTimeoutMs, conversationId, mode, go, supported, platform,
       killGraceMs: deps.killGraceMs ?? KILL_GRACE_MS, settleMs: deps.groupSettleMs ?? GROUP_SETTLE_MS,
-      commands, stopMark,
+      commands, stopMark, dispatch,
     };
     await mkdir(turnDir, { recursive: true });
     await relayLoop(runCtx);
@@ -450,7 +508,9 @@ export async function runReviewRelay(options = {}, deps = {}) {
   } catch (error) {
     if (!(error instanceof RelayStop)) {
       if (state && state.run && !state.run.stopped && state.run.id === runId) {
-        await saveRelayState(laneDir, { ...state, step: 'stopped', run: { ...state.run, stopped: { at: new Date().toISOString(), kind: 'error' } }, last_stop: { at: new Date().toISOString(), kind: 'error', reason: error.message } }).catch(() => {});
+        const at = new Date().toISOString();
+        const stop = { at, kind: 'error', reason: error.message };
+        await saveRelayState(laneDir, { ...state, step: 'stopped', run: { ...state.run, stopped: { at, kind: 'error' } }, last_stop: stop, runs: withRunStop(state, stop) }).catch(() => {});
       }
       throw error;
     }
@@ -460,8 +520,11 @@ export async function runReviewRelay(options = {}, deps = {}) {
     signals.off?.('SIGINT', onSigint);
     signals.removeListener?.('SIGINT', onSigint);
     // A turn whose group may still be running keeps the conversation reserved.
-    if (!turnUnfinished(state)) await releaseConversationLock(conversationLock).catch(() => {});
-    await releaseLaneLock(laneLock).catch(() => {});
+    // A dispatched run's locks are the run's to let go.
+    if (!dispatch) {
+      if (!turnUnfinished(state)) await releaseConversationLock(conversationLock).catch(() => {});
+      await releaseLaneLock(laneLock).catch(() => {});
+    }
   }
 }
 
@@ -483,7 +546,8 @@ async function finishStop({ error, state, laneDir, laneId, runId, out, save, dep
     const at = new Date().toISOString();
     try {
       if (deps.beforeStopSave) await deps.beforeStopSave();
-      await save({ step: 'stopped', run: { ...state.run, stopped: { at, kind } }, last_stop: { at, kind, reason: summarizeStop(kind, error.reason) } });
+      const stop = { at, kind, reason: summarizeStop(kind, error.reason) };
+      await save({ step: 'stopped', run: { ...state.run, stopped: { at, kind } }, last_stop: stop, runs: withRunStop(state, stop) });
     } catch (saveError) {
       unrecorded = saveError instanceof Error ? saveError.message : String(saveError);
     }
@@ -509,7 +573,7 @@ async function finishStop({ error, state, laneDir, laneId, runId, out, save, dep
     out('');
     out(`Warning: this stop couldn't be recorded in ${path.join(laneDir, 'relay.json')} (${unrecorded}); run \`${commands.recover}\` before the next run.`);
   }
-  return { exitCode: ORDINARY_STOPS.has(kind) && !unrecorded ? 0 : 1, kind, reason: error.reason };
+  return { exitCode: ORDINARY_STOPS.has(kind) && !unrecorded ? 0 : 1, kind, reason: error.reason, details: error.details ?? {} };
 }
 
 function summarizeStop(kind, reason) {
@@ -613,7 +677,8 @@ async function recoverLane({ state, save, table, rootDir, laneDir, laneId, workt
   const reportTurn = async (turn, text) => {
     const at = new Date().toISOString();
     const run = current.run && !current.run.stopped ? { ...current.run, stopped: { at, kind: 'interrupted' } } : current.run;
-    current = await saveRelayState(laneDir, { ...current, turn: { ...turn, reported_at: at }, ...(run !== current.run ? { step: 'stopped', run, last_stop: { at, kind: 'interrupted', reason: text.slice(0, 300) } } : {}) });
+    const stop = { at, kind: 'interrupted', reason: text.slice(0, 300) };
+    current = await saveRelayState(laneDir, { ...current, turn: { ...turn, reported_at: at }, ...(run !== current.run ? { step: 'stopped', run, last_stop: stop, runs: withRunStop(current, stop) } : {}) });
   };
   if (turnUnfinished(current)) {
     const turn = current.turn;
@@ -1049,7 +1114,9 @@ async function builderTurn(ctx, passNumber, markBefore) {
   const refsBefore = await remoteRefs(coveredRepos);
   const ghConfigDir = path.join(turnDir, 'gh-config-empty');
   await mkdir(ghConfigDir, { recursive: true });
-  const launch = claudeBuilderLaunch({ conversationId: ctx.conversationId, mode: ctx.builderMode });
+  const launch = claudeBuilderLaunch({ conversationId: ctx.conversationId, mode: ctx.builderMode, dispatched: Boolean(ctx.dispatch) });
+  // Scratch kept across turns lives in the lane temp dir (D-425 item 13).
+  const laneEnv = await laneRuntimeEnv(laneDir, laneId);
   const logPath = path.join(turnDir, `pass-${passNumber}-${ctx.runId}-builder.jsonl`);
   // After the owner's Enter and the checks above: the mark, its conversation,
   // and the findings waiting on this pass are read again. Anything changed,
@@ -1095,8 +1162,8 @@ async function builderTurn(ctx, passNumber, markBefore) {
     command: launch.command,
     args: launch.args,
     cwd: ctx.relayCwd,
-    env: { ...builderTurnEnv(ctx.env, { ghConfigDir, relayToken: ctx.token }), [RELAY_TURN_MARKER]: turnId },
-    input: builderPrompt({ laneId, passNumber, rootDir: ctx.rootDir, paths: markBefore.paths ?? [] }),
+    env: { ...builderTurnEnv(ctx.env, { ghConfigDir, relayToken: ctx.token }), ...(laneEnv ?? {}), [RELAY_TURN_MARKER]: turnId },
+    input: builderPrompt({ laneId, passNumber, rootDir: ctx.rootDir, paths: markBefore.paths ?? [], laneTmpDir: laneEnv?.TMPDIR ?? null }),
     timeoutMs: ctx.builderTimeoutMs,
     table,
     active,
@@ -1153,9 +1220,17 @@ async function builderTurn(ctx, passNumber, markBefore) {
   const limit = claudeUsageLimit(stream, result.code);
   if (limit) throw new RelayStop('usage-limit', `${limit}. The builder's turn may have run partly; run the relay again once the limit resets.`); // D-425 item 13
   const denials = Array.isArray(stream.result?.permission_denials) ? stream.result.permission_denials : [];
+  const describeDenials = (list) => `${list.length} action${list.length === 1 ? '' : 's'} (first: ${list[0].tool_name ?? 'a tool'}${list[0].tool_input?.command ? ` \`${String(list[0].tool_input.command).slice(0, 200)}\`` : ''})`;
+  // A relay run in a terminal stops on any refusal. Inside a dispatched run,
+  // one the deny list covers stops it; any other waits to see whether the turn
+  // still ended with its response line and a new mark (D-425 item 6).
+  let pendingDenials = [];
   if (denials.length > 0) {
-    const first = denials[0];
-    throw new RelayStop('refusal', `the builder's turn was refused ${denials.length} action${denials.length === 1 ? '' : 's'} (first: ${first.tool_name ?? 'a tool'}${first.tool_input?.command ? ` \`${String(first.tool_input.command).slice(0, 200)}\`` : ''}). Answer in the conversation, or run the relay with another --builder-mode.`); // D-419 item 8
+    const outOfBounds = ctx.dispatch ? denials.filter((denial) => denialMatchesDenyList(denial, BUILDER_DENY_LIST)) : denials;
+    if (outOfBounds.length > 0) {
+      throw new RelayStop('refusal', `the builder's turn was refused ${describeDenials(outOfBounds)}. Answer in the conversation, or run the relay with another --builder-mode.`, { denials }); // D-419 item 8
+    }
+    pendingDenials = denials;
   }
   if (result.code !== 0 || stream.result?.is_error || !stream.result || stream.result.subtype !== 'success') {
     throw new RelayStop('failure', `the builder's turn failed (exit ${result.code}${stream.result?.subtype ? `, ${stream.result.subtype}` : ', no result'}). No retry.${stream.rateLimit ? ` Last rate-limit event: ${JSON.stringify(stream.rateLimit.rate_limit_info ?? stream.rateLimit)}.` : ''}`);
@@ -1211,7 +1286,14 @@ async function builderTurn(ctx, passNumber, markBefore) {
   if (!responded || !newMark) {
     const { waiting } = findingsWaitingForBuilder(wipAfter);
     const last = stream.lastAssistantText ?? (typeof stream.result?.result === 'string' ? stream.result.result : '');
-    throw new RelayStop('builder-question', `the builder's turn ended ${responded ? 'without a new ready-for-review mark' : `without a response line for pass ${passNumber}`}${waiting.length > 0 ? `; ${waiting.join(', ')} still ${waiting.length === 1 ? 'waits' : 'wait'} for the builder` : ''}.`, { print: last ? `The builder's last message:\n${last.slice(0, 4000)}` : null });
+    if (pendingDenials.length > 0) {
+      throw new RelayStop('refusal', `the builder's turn was refused ${describeDenials(pendingDenials)} and ended ${responded ? 'without a new ready-for-review mark' : `without a response line for pass ${passNumber}`}.`, { denials: pendingDenials, last, print: last ? `The builder's last message:\n${last.slice(0, 4000)}` : null }); // D-425 item 6
+    }
+    throw new RelayStop('builder-question', `the builder's turn ended ${responded ? 'without a new ready-for-review mark' : `without a response line for pass ${passNumber}`}${waiting.length > 0 ? `; ${waiting.join(', ')} still ${waiting.length === 1 ? 'waits' : 'wait'} for the builder` : ''}.`, { last, print: last ? `The builder's last message:\n${last.slice(0, 4000)}` : null });
+  }
+  if (pendingDenials.length > 0) {
+    out(`Reported, and the run goes on: the builder's turn was refused ${describeDenials(pendingDenials)} but ended with its response line and a new mark.`);
+    ctx.dispatch?.report(pendingDenials);
   }
   out(`The builder marked round ${shortRound(markAfter.round_id)} ready.`);
   return { sent: true };

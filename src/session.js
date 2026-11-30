@@ -46,7 +46,10 @@ import {
 } from './lane-marker.js';
 import { PACKAGE_VERSION } from './version.js';
 import { computeLaneStage, laneHasRelayFiles, renderStage } from './relay-stage.js';
-import { inspectRelayForClose, readRelayState, readRelayView, removeConversationLockForLane } from './relay-state.js';
+import { createProcessTable, inspectRelayForClose, readRelayState, readRelayView, removeConversationLockForLane } from './relay-state.js';
+import { inspectDispatchForClose, laneDispatchDir, readDispatchView, renderGoLines, writeClosedMark } from './dispatch-state.js';
+import { formatRecordTime } from './relay-record.js';
+import { cliSpelling, shellWord } from './relay-adapters.js';
 import { formatPlanTaskRef, resolvePlanTaskRefs, splitPlanTaskRef } from './plan-tasks.js';
 // This lazy-only cycle is intentional: manifest.js reads lane state from this
 // module, and session command handlers rewrite the derived manifest after
@@ -599,8 +602,22 @@ async function closeProjectSessionLocked(normalized, options, markerContext) {
   // turn's group is active or uncertain, or a relayed write has no end state.
   // A lane that never ran the relay has no relay files and closes as before.
   let relayState = null;
+  let dispatchCheck = { refusal: null, closeGo: null, record: null };
   if (sessionId) {
-    const relayRefusal = await inspectRelayForClose({ laneDir: lanePaths.laneDir, laneId: sessionId, table: options?.relayProcessTable });
+    // D-425 item 11: refused while a dispatched run is live or left a run
+    // unsettled; the one exception is the live turn of that run's close go,
+    // bound by its marker, the record, and this process's parent chain.
+    dispatchCheck = await inspectDispatchForClose({
+      rootDir: normalized.rootDir,
+      laneId: sessionId,
+      env: options?.env ?? process.env,
+      table: options?.relayProcessTable ?? createProcessTable(),
+      recover: `${cliSpelling()} dispatch recover --root ${shellWord(normalized.rootDir)} --session ${shellWord(sessionId)}`,
+    });
+    if (dispatchCheck.refusal) {
+      throw new Error(dispatchCheck.refusal);
+    }
+    const relayRefusal = await inspectRelayForClose({ laneDir: lanePaths.laneDir, laneId: sessionId, table: options?.relayProcessTable, allowRunId: dispatchCheck.closeGo?.run.id ?? null });
     if (relayRefusal) {
       throw new Error(relayRefusal);
     }
@@ -657,13 +674,23 @@ async function closeProjectSessionLocked(normalized, options, markerContext) {
       completed,
       decisions,
       models: models.length > 0 ? models : ['Not recorded.'],
-      review: renderReviewSection(review, reviewNotes),
+      review: renderReviewSection(review, reviewNotes, renderGoLines({ record: dispatchCheck.record, relayRuns: relayState?.runs ?? [], formatTime: formatRecordTime })),
       documentMaintenance,
       blockers,
       nextSteps: [...nextSteps, ...deferredFindingSteps],
     }),
     'utf8',
   );
+
+  // A close go's turn tells its run where the note went; the run's own state
+  // and locks stay until it ends. A lane closed by hand, with every run ended,
+  // takes its dispatch state with it: its gos are in the note, its runs in the
+  // history (D-425 item 11).
+  if (sessionId && dispatchCheck.closeGo) {
+    await writeClosedMark(normalized.rootDir, sessionId, { note: sessionRelativePath, run_id: dispatchCheck.closeGo.run.id });
+  } else if (sessionId && dispatchCheck.record) {
+    await rm(laneDispatchDir(normalized.rootDir, sessionId), { recursive: true, force: true });
+  }
 
   const hadHandoff = await fileExists(lanePaths.handoffFilePath);
   const markerCleanupWarnings = [];
@@ -759,7 +786,7 @@ async function closeProjectSessionLocked(normalized, options, markerContext) {
 
     // D-278: a conversation lock that names this lane goes with it.
     if (relayState) {
-      await removeConversationLockForLane({ state: relayState, rootDir: normalized.rootDir, laneId: sessionId, userInfo: options?.relayUserInfo, table: options?.relayProcessTable }).catch(() => null);
+      await removeConversationLockForLane({ state: relayState, rootDir: normalized.rootDir, laneId: sessionId, userInfo: options?.relayUserInfo, table: options?.relayProcessTable, exceptRunId: dispatchCheck.closeGo?.run.id ?? null }).catch(() => null);
     }
     await rm(lanePaths.laneDir, { recursive: true, force: true });
     activeSessionIndex = await removeActiveSessionFromIndex(normalized, sessionId);
@@ -1113,7 +1140,8 @@ async function computeLaneStages(normalized, lanes, options = {}) {
   const projectRepos = Array.isArray(projectConfig?.repos) ? projectConfig.repos : [];
   for (const lane of lanes) {
     const laneDir = getLanePaths(normalized, lane.id).laneDir;
-    if (!(await laneHasRelayFiles(laneDir))) {
+    const dispatch = await readDispatchView(normalized.rootDir, lane.id, { table: createProcessTable() }).catch(() => null);
+    if (!dispatch && !(await laneHasRelayFiles(laneDir))) {
       stages.set(lane.id, null);
       continue;
     }
@@ -1132,6 +1160,7 @@ async function computeLaneStages(normalized, lanes, options = {}) {
       projectRepos,
       env: options.env ?? process.env,
       relay,
+      dispatch,
     }));
   }
   return stages;

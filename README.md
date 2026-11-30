@@ -139,6 +139,7 @@ npx -y @vibecompass/vibecompass@latest review-check --root .compass --session au
 npx -y @vibecompass/vibecompass@latest review-settings --root .compass --round-cap 5   # the review cap, 1 to 10; without --round-cap it prints the settings
 npx -y @vibecompass/vibecompass@latest ready-for-review --root .compass --session auth-flow   # the builder marks a round ready for review
 npx -y @vibecompass/vibecompass@latest review-relay --root .compass --session auth-flow --reviewer-model <model>   # the owner relays review rounds (macOS)
+npx -y @vibecompass/vibecompass@latest dispatch start --root .compass --session auth-flow --prompt prompt.md --sha256 <digest>   # the owner's go: start the lane's builder headless (macOS)
 npx -y @vibecompass/vibecompass@latest close-session --root .compass --session auth-flow --title "Auth Flow" --completed "Built auth" --architecture-docs updated --decision-log not-needed --session-maintenance updated --next-step "Review"
 
 # Resuming: an active lane is an open session, not a crash. continue-session
@@ -395,6 +396,11 @@ vibecompass review-relay --session auth-flow --reviewer codex --reviewer-model <
   run helpers a repository's own configuration names, which nothing confines to
   reading. The builder needs Claude Code 2.1.318 or later. For programmatic Codex use, OpenAI
   recommends signing in with an API key.
+- **The builder's turn** may run the lane's own commands (`ready-for-review`,
+  `review-check`, `list-sessions`, `lane-env`) in every mode, spelled with the
+  CLI the relay runs, which is also how its fixed text names the next mark. It
+  gets the lane's port and temp dir; scratch it needs in a later turn belongs
+  in that temp dir.
 - **Two modes.** When the mark names a Claude Code conversation and you have
   closed it, the relay loops: a pass, then a fixed `address review` turn in that
   conversation, until a clean pass or the cap. It asks you to confirm that the
@@ -413,10 +419,13 @@ vibecompass review-relay --session auth-flow --reviewer codex --reviewer-model <
   the cap, `--past-cap` runs one more pass, recorded with an owner line. A
   failure, an invalid answer, a change to the work during the review, a refused
   builder action, or a timeout (45 minutes for a reviewer turn, 60 for a builder
-  turn) stops it with no retry. In `default` mode the builder can't ask you
+  turn) stops it with no retry. A usage limit stops it by name: Claude Code's
+  `rate_limit_event` with status `rejected` in a turn that failed, or Codex's
+  usage-limit message in a failed turn. In `default` mode the builder can't ask you
   mid-turn, so a command your project doesn't allow (a test run, say) is refused
   and stops the loop: allow it in the project's Claude Code settings, or run with
-  `--builder-mode auto`.
+  `--builder-mode auto`. Each run's stops are kept in `relay.json`, not only the
+  last.
 - **Limits.** The relay never closes, pushes, merges, publishes, or releases.
   In its builder turns, pushes are rewritten to fail, `gh` has no sign-in, and
   `close-session`, `review-relay`, and the hosted commands refuse. It reads no
@@ -432,7 +441,73 @@ vibecompass review-relay --session auth-flow --reviewer codex --reviewer-model <
   lane folder and go at close.
 - **Platforms.** macOS only until a Linux run is recorded; `ready-for-review`
   and the lane's stage (`list-sessions`) work everywhere. An install that never
-  runs the relay sees no change.
+  runs the relay sees no change. The relay refuses while a dispatched run holds
+  the lane (Dispatch).
+
+## Dispatch (optional, macOS)
+
+The dispatch lets you correspond with one project manager conversation while
+the package starts the lane's builder headless and the relay follows it. The
+project manager prepares each command; you give the go with your own `!` line
+in that conversation (or Claude Code's permission dialog, under an ask rule
+you add), on the exact command:
+
+```bash
+# Print the prompt and its digest, then give the go:
+cat prompt.md; shasum -a 256 prompt.md
+vibecompass dispatch start --session auth-flow --prompt prompt.md --sha256 <digest> --reviewer codex --reviewer-model <model>
+# The project manager waits for each stop in the background (read-only):
+vibecompass dispatch wait <run-id>
+# Answer a question, or close the lane, with your go:
+vibecompass dispatch answer --session auth-flow --text "Use the existing schema."
+vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
+```
+
+- **A go** is your own act on the exact command. The command line carries
+  everything it approves: the lane, the mode (`auto` by default, or
+  `acceptEdits` or `default`), the reviewer and model, and every word sent to
+  the builder; a lane start names its prompt file and that file's SHA-256, and
+  a file that changed is refused. Words in the conversation ("go", "sounds
+  good") are not a go. `vibecompass dispatch ask-rules` prints ask rules
+  (`Bash(*review-relay*)`, `Bash(*dispatch start*)`, `Bash(*dispatch answer*)`)
+  you can add to your own settings, so an attempt by the project manager raises
+  the permission dialog; the package writes no settings. Nothing on the machine
+  can tell your `!` from the agent's own command, so a go record proves that a
+  go command ran, from which conversation, not who ran it.
+- **Each go** checks first (the digest, Claude Code 2.1.330 or later, the
+  lane, any live run or relay) and records nothing on a refusal. Then it
+  records the go under `state/dispatch/`, starts the run detached, and prints
+  the run's id: neither your `!` line nor the project manager waits on it.
+- **The builder's turns** pass `--permission-prompts none`, so a turn can't
+  ask mid-turn: it ends with its question as its last message, and your answer
+  goes in a later turn inside the fixed frame "The owner answers:". The first
+  turn starts the conversation with the prompt's checked bytes; each later one
+  resumes it. The inherited `CLAUDE*` variables are dropped, the lane's own
+  commands are allowed in every mode, and `npm publish`, `gh pr merge`,
+  `gh release`, the relay, and the go commands are denied; go commands also
+  refuse inside any dispatched or relayed turn. `bypassPermissions` is never
+  passed.
+- **The relay** follows each turn that marks a round, when the go names a
+  reviewer, in the same run and holding the run's locks, up to the cap. A
+  refusal outside the deny lists, in a turn that still answered and marked, is
+  reported and the run goes on; any other refusal stops it.
+- **Each stop** prints the reason, the builder's whole last message, any
+  refusals, the open findings, and the choices, each with its exact go.
+  `dispatch wait` reads it from the run's record, or from the run history once
+  a closed lane's state is gone; nothing removes a history line.
+  `list-sessions` shows the stage.
+- **Close.** `close-session` refuses while a dispatched run is live or left a
+  run unsettled (`dispatch recover --session <lane-id>` settles it, and never
+  sends a signal). Only the live turn of your close go may close the lane: its
+  marker, the run's record, and its chain of parent processes must all match.
+  The note's `## Review` gains a `Go:` line for each go, naming its run; a lane
+  never dispatched gets none.
+- **Founder-only steps** stay yours: the builder prepares the exact command and
+  stops; you run it with `!` and say so in your next answer. A headless turn may
+  have no browser connection.
+- **Platforms.** macOS only, with Claude Code 2.1.330 or later; a relay run in
+  a terminal keeps its launch and its 2.1.318 minimum. An install that never
+  dispatches sees no change.
 
 ## Session Brief (opt-in)
 

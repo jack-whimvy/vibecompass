@@ -5,6 +5,57 @@ VibeCompass project's own decision log, which is private, not in your
 project's log. From 0.18.0 on, entries state each rule without a number, as the
 package's installed text, command output, and help do.
 
+## Unreleased
+
+### Added
+- **Dispatch (macOS).** `vibecompass dispatch start --session <lane-id> --prompt
+  <file> --sha256 <digest>` starts a lane's builder headless with `claude -p`,
+  and `vibecompass dispatch answer --session <lane-id> --text "<words>"` sends
+  it the owner's answer (`--close` for a close go). Both are the owner's go
+  commands, given with the owner's own `!` line in the project manager's
+  conversation, or Claude Code's permission dialog under an ask rule. Each
+  checks first (the prompt's digest, Claude Code 2.1.330 or later, the lane,
+  any live run or relay) and records nothing on a refusal, then records the go
+  under `state/dispatch/`, starts the run detached, and prints its id. With
+  `--reviewer` and `--reviewer-model`, the review relay follows each turn that
+  marks a round, in the same run, up to the cap. `dispatch wait <run-id>` only
+  reads: it blocks until the run stops and prints the stop, from the run
+  history after a closed lane's state is gone. `dispatch recover` settles a run
+  that stopped without recording its end, and never sends a signal.
+  `dispatch ask-rules` prints the ask rules for the owner to add.
+- **The builder's turns** pass `--permission-mode <mode> --permission-prompts
+  none --output-format stream-json --verbose` (`auto` by default), drop the
+  inherited `CLAUDECODE` and `CLAUDE_*` variables, allow the lane's own
+  commands, and deny `npm publish`, `gh pr merge`, `gh release`, the relay, and
+  the go commands. The first turn starts the conversation with the prompt's
+  checked bytes, and each later turn resumes it. Go commands refuse inside any
+  dispatched or relayed turn.
+- **Close.** `close-session` refuses while a dispatched run is live or left a
+  run unsettled; only the live turn of the owner's close go may close the lane,
+  checked by its marker, the run's record, and its chain of parent processes.
+  The note's `## Review` gains a `Go:` line for each go of a dispatched lane,
+  naming its run. A lane never dispatched gets none.
+- `list-sessions` shows a dispatched turn's stage.
+
+### Changed
+- **The review relay.** Its builder turns allow the lane's own commands
+  (`ready-for-review`, `review-check`, `list-sessions`, `lane-env`) in every
+  mode, get the lane's port and temp dir, and are told to keep scratch there.
+  Its fixed text names the next mark with the CLI the relay runs, not
+  `vibecompass` from your PATH. A usage limit stops it by name. Each run's
+  stops are kept in `relay.json`, and the go a run records names the Claude
+  Code conversation it ran in. It refuses while a dispatched run holds the
+  lane. A relay run in a terminal keeps its launch and its builder minimum,
+  Claude Code 2.1.318.
+- **`ready-for-review`** says what it read: the handoff and review-log lines
+  are marked as reads, and a worktree line says whether anything is staged and
+  how many tracked and untracked files it read, instead of "staged and working
+  changes".
+- **Role text.** `context.md` gains the dispatch's state files, the dispatched
+  builder's turns, the dispatched relay's reviewer, and the project manager's
+  go commands and `Go:` lines; `workflows/project-manager.md` gains The
+  dispatch and how to check a dispatched lane's gos.
+
 ## 0.19.0 - 2026-11-23
 
 A review relay release: the owner can relay a lane's review rounds between a
