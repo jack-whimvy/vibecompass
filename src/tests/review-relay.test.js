@@ -9,6 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { runCli } from '../cli.js';
 import { readReadyMark } from '../relay-mark.js';
+import { cliSpelling, laneCommandAllowRules } from '../relay-adapters.js';
 import { prepareRelayWrite } from '../relay-record.js';
 import { computeCurrentFingerprints } from '../relay-mark.js';
 import { createProcessTable, emptyRelayState, findMarkedProcesses, readRelayState, saveRelayState } from '../relay-state.js';
@@ -150,7 +151,13 @@ test('the loop: a pass, the builder\'s fixed turn, and a resumed reviewer thread
   assert.deepEqual(reviews[1].args.slice(0, 3), ['exec', 'resume', 'thread-9']);
   assert.ok(!reviews[1].args.includes('-s'), 'resume takes no sandbox flag');
   const [builder] = calls.filter((item) => item.kind === 'builder');
-  assert.deepEqual(builder.args.slice(0, 9), ['-p', '--resume', CONV, '--permission-mode', 'default', '--output-format', 'stream-json', '--verbose', '--disallowedTools']);
+  // A relay run in a terminal keeps its launch: it resumes the mark's
+  // conversation with no --permission-prompts; the lane's own commands are
+  // allowed in every mode, spelled with the CLI the relay runs.
+  assert.deepEqual(builder.args.slice(0, 9), ['-p', '--resume', CONV, '--permission-mode', 'default', '--output-format', 'stream-json', '--verbose', '--allowedTools']);
+  assert.ok(!builder.args.includes('--permission-prompts'));
+  assert.deepEqual(builder.args.slice(builder.args.indexOf('--allowedTools') + 1, builder.args.indexOf('--disallowedTools')), laneCommandAllowRules());
+  assert.ok(builder.prompt.includes(`\`${cliSpelling()} ready-for-review --root `), 'the builder prompt names the CLI the relay runs');
   assert.ok(builder.args.includes('Bash(git push:*)') && builder.args.includes('Bash(*close-session*)') && builder.args.includes('Bash(*review-relay*)'));
   assert.ok(!builder.args.some((arg) => /dangerously|bypassPermissions/.test(arg)));
   assert.match(builder.prompt, /^address review relay-lane\n\nThe review relay recorded pass 1/);
@@ -190,7 +197,7 @@ test('no mark, a changed mark, and a finding waiting for the builder each stop b
   const s = await setup(t, { scenario: { codex: { version: '0.171.0', reviewTurns: [{ answer: CLEAN_ANSWER }] } } });
   const noMark = await s.relay(codexArgs);
   assert.equal(noMark.code, 1);
-  assert.match(noMark.out, /has no ready-for-review mark\. The builder runs `vibecompass ready-for-review --root \S+ --session relay-lane`/);
+  assert.ok(noMark.out.includes(`has no ready-for-review mark. The builder runs \`${cliSpelling()} ready-for-review --root `), noMark.out);
   await s.mark(null);
   await writeFile(path.join(s.lane.worktreeDir, 'README.md'), 'changed after the mark\n', 'utf8');
   const changed = await s.relay(codexArgs);

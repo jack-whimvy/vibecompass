@@ -32,6 +32,19 @@ function parseProcessTable(text) {
   return rows;
 }
 
+function parseParentTable(text) {
+  const rows = [];
+  for (const line of text.split('\n')) {
+    const tokens = line.trim().split(/\s+/);
+    if (tokens.length < 7) continue;
+    const pid = Number(tokens[0]);
+    const ppid = Number(tokens[1]);
+    if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
+    rows.push({ pid, ppid, startedAt: tokens.slice(2, 7).join(' ') });
+  }
+  return rows;
+}
+
 /**
  * The operating system's process table, read with `ps`. Injectable so tests
  * can stand in a table and count signals; the default never signals anything
@@ -61,6 +74,19 @@ export function createProcessTable({ exec = execFile } = {}) {
             return;
           }
           resolve(parseProcessTable(String(stdout)).map(({ command, ...row }) => ({ ...row, text: command })));
+        });
+      });
+    },
+    // Each process's parent and start time, for walking a caller's chain of
+    // parent processes (D-425 item 11).
+    listParents() {
+      return new Promise((resolve, reject) => {
+        exec('ps', ['-A', '-o', 'pid=,ppid=,lstart='], { maxBuffer: 16 * 1024 * 1024, env: { ...process.env, LC_ALL: 'C' } }, (error, stdout) => {
+          if (error) {
+            reject(error);
+            return;
+          }
+          resolve(parseParentTable(String(stdout)));
         });
       });
     },
@@ -99,7 +125,7 @@ export const RELAY_TURN_MARKER = 'VIBECOMPASS_RELAY_TURN_ID';
  * whatever its arguments say. Resolves `{ ok, reason, verified, ambiguous }`;
  * `ok` is false when the table can't be read with environments.
  */
-export async function findMarkedProcesses(table, marker) {
+export async function findMarkedProcesses(table, marker, variable = RELAY_TURN_MARKER) {
   const none = { verified: [], ambiguous: [] };
   if (!marker) return { ok: false, reason: 'the turn recorded no id to look for', ...none };
   if (typeof table.listEnvironments !== 'function') return { ok: false, reason: 'this process table shows no environments', ...none };
@@ -111,7 +137,7 @@ export async function findMarkedProcesses(table, marker) {
   } catch (error) {
     return { ok: false, reason: `ps couldn't list the processes (${error instanceof Error ? error.message : String(error)})`, ...none };
   }
-  const needle = `${RELAY_TURN_MARKER}=${marker}`;
+  const needle = `${variable}=${marker}`;
   const byPid = new Map(plain.map((row) => [row.pid, row]));
   const verified = [];
   const ambiguous = [];

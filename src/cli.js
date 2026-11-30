@@ -23,6 +23,7 @@ import {
 } from './secret-check.js';
 import { shortRound, writeReadyMark } from './relay-mark.js';
 import { defaultConfirm, describeListedReviewers, refuseInsideRelayTurn, runReviewRelay } from './review-relay.js';
+import { dispatchAskRules, refuseGoInsideTurn, runDispatchGo, runDispatchRecover, runDispatchWait } from './dispatch.js';
 import { checkProjectSessionReview, closeProjectSession, continueProjectSession, listProjectSessions, readLaneEnvironment, rebuildActiveSessionIndex, renderLaneInventoryLines, resolveActiveLaneContext, startProjectSession, switchProjectSession, writeLaneMarkerForSession } from './session.js';
 import { appendDecisionEntry, formatDecisionId, readNextDecisionId } from './decisions.js';
 import { countPassesPastCap } from './review-log.js';
@@ -59,6 +60,9 @@ export async function runCli(argv, io = createDefaultIo(), runtime = {}) {
   // D-419 item 8: inside a relayed builder turn, close, the relay, and the
   // hosted commands refuse here, at the entry point, however they were spelled.
   refuseInsideRelayTurn(argv[0], runtime.env ?? process.env);
+  // D-424 item 7: every go command refuses inside a dispatched or relayed
+  // builder turn, however it was spelled.
+  refuseGoInsideTurn(argv, runtime.env ?? process.env);
   const parsed = parseCliArgs(argv);
 
   if (parsed.command === 'help') {
@@ -292,6 +296,28 @@ export async function runCli(argv, io = createDefaultIo(), runtime = {}) {
       onTurnRecord: runtime.relayOnTurnRecord,
     });
     return result.exitCode;
+  }
+
+  if (parsed.command === 'dispatch') {
+    const { action } = parsed.options;
+    if (action === 'ask-rules') {
+      io.stdout.write(renderAskRulesText());
+      return 0;
+    }
+    await writeCompatibilityPreflightWarnings(io, parsed.options, runtime);
+    const deps = {
+      io,
+      env: runtime.env ?? process.env,
+      platform: runtime.platform,
+      table: runtime.relayProcessTable,
+      supportedReviewerVersions: runtime.supportedReviewerVersions,
+      userInfo: runtime.userInfo,
+      pollMs: runtime.dispatchPollMs,
+    };
+    const options = { ...parsed.options, ...(runtime.cwd ? { cwd: runtime.cwd } : {}) };
+    if (action === 'wait') return (await runDispatchWait(options, deps)).exitCode;
+    if (action === 'recover') return (await runDispatchRecover(options, deps)).exitCode;
+    return (await runDispatchGo(options, deps)).exitCode;
   }
 
   if (parsed.command === 'ready-for-review') {
@@ -1171,6 +1197,10 @@ export function parseCliArgs(argv) {
       return parseReviewRelayArgs(rest);
     }
 
+    if (command === 'dispatch') {
+      return parseDispatchArgs(rest);
+    }
+
     if (command === 'secret-check') {
       return parseSecretCheckArgs(rest);
     }
@@ -1834,6 +1864,104 @@ function parseReviewRelayArgs(argv) {
     command: 'review-relay',
     options: parsed,
   };
+}
+
+const DISPATCH_ACTIONS = ['start', 'answer', 'wait', 'recover', 'ask-rules'];
+
+function parseDispatchArgs(argv) {
+  const [action, ...rest] = argv;
+  if (!DISPATCH_ACTIONS.includes(action)) {
+    throw new Error(`dispatch needs one of ${DISPATCH_ACTIONS.join(', ')}; got ${action ? `"${action}"` : 'nothing'}.`);
+  }
+  const parsed = { action, allow: [] };
+  for (let index = 0; index < rest.length; index += 1) {
+    const token = rest[index];
+    if (!token.startsWith('--')) {
+      if (action === 'wait' && parsed.runId === undefined) {
+        parsed.runId = token;
+        continue;
+      }
+      throw new Error(`Unexpected argument "${token}".`);
+    }
+    if (token === '--close') {
+      parsed.close = true;
+      continue;
+    }
+    const value = rest[index + 1];
+    if (value === undefined) {
+      throw new Error(`Flag "${token}" requires a value.`);
+    }
+    index += 1;
+    switch (token) {
+      case '--root':
+        parsed.rootDir = value;
+        break;
+      case '--session':
+        parsed.sessionId = value;
+        break;
+      case '--prompt':
+        parsed.promptFile = value;
+        break;
+      case '--sha256':
+        parsed.sha256 = value;
+        break;
+      case '--text':
+        parsed.text = value;
+        break;
+      case '--mode':
+        parsed.mode = value;
+        break;
+      case '--reviewer':
+        parsed.reviewer = value;
+        break;
+      case '--reviewer-model':
+        parsed.reviewerModel = value;
+        break;
+      case '--allow':
+        parsed.allow.push(value);
+        break;
+      case '--builder-timeout':
+        parsed.builderTimeout = value;
+        break;
+      case '--reviewer-timeout':
+        parsed.reviewerTimeout = value;
+        break;
+      case '--relay-builder-timeout':
+        parsed.relayBuilderTimeout = value;
+        break;
+      case '--timeout':
+        parsed.timeout = value;
+        break;
+      default:
+        throw new Error(`Unknown flag "${token}".`);
+    }
+  }
+  const allowed = {
+    start: ['rootDir', 'sessionId', 'promptFile', 'sha256', 'mode', 'reviewer', 'reviewerModel', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
+    answer: ['rootDir', 'sessionId', 'text', 'close', 'mode', 'reviewer', 'reviewerModel', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
+    wait: ['rootDir', 'runId', 'timeout'],
+    recover: ['rootDir', 'sessionId'],
+    'ask-rules': [],
+  }[action];
+  for (const key of Object.keys(parsed)) {
+    if (key === 'action' || (key === 'allow' && parsed.allow.length === 0)) continue;
+    if (!allowed.includes(key)) {
+      throw new Error(`dispatch ${action} takes no ${key === 'close' ? '--close' : `option for ${key}`}.`);
+    }
+  }
+  return { command: 'dispatch', options: parsed };
+}
+
+function renderAskRulesText() {
+  const rules = dispatchAskRules();
+  return [
+    'Ask rules for the go commands, for you to add to your own Claude Code settings (permissions.ask). The package writes no settings.',
+    'With them, a go command the project manager tries raises Claude Code\'s permission dialog instead of running; your own `!` line runs it as typed.',
+    'A rule covers the spellings Claude Code usually produces and isn\'t a boundary around the program: a go is still only your own act on the exact command.',
+    '',
+    JSON.stringify({ permissions: { ask: rules } }, null, 2),
+    '',
+  ].join('\n');
 }
 
 function parseReadyForReviewArgs(argv) {
@@ -3853,6 +3981,10 @@ function usageText() {
     '                                        Read-only: parse and check the lane\'s review log as close-session would; exits 1 when the check fails', // D-394
     '  vibecompass review-relay --session <lane-id> --reviewer-model <model> [--recover] [--past-cap] [--one-pass] [--conversation-closed] [--confirm-each-round] [options]',
     '                                        Owner: relay review rounds for one lane, a read-only reviewer\'s pass and the builder\'s answer; macOS only', // D-419
+    '  vibecompass dispatch start --session <lane-id> --prompt <file> --sha256 <digest> [--mode auto|acceptEdits|default] [--reviewer codex --reviewer-model <model>] [options]',
+    '  vibecompass dispatch answer --session <lane-id> --text <owner\'s words> [--reviewer codex --reviewer-model <model> | --close] [options]',
+    '  vibecompass dispatch wait <run-id> | dispatch recover --session <lane-id> | dispatch ask-rules',
+    '                                        Owner\'s go: start a lane\'s builder headless, or send it your answer, detached; wait reads the stop; macOS only', // D-424, D-425
     '  vibecompass ready-for-review [--session <lane-id>] [--path <repo-id>:<path>|<root-path>...] [--json] [options]',
     '                                        Builder: mark the round ready for review (fingerprints the handoff, the record, and the work)', // D-419
     '  vibecompass review-settings [--round-cap <n>] [--json] [options]',
@@ -4083,6 +4215,25 @@ function usageText() {
     '                                        The run is the owner\'s go for passes up to the cap, counting those in the log. With a mark that names a closed Claude Code',
     '                                        conversation it loops (a pass, then the builder\'s fixed address-review turn) until a clean pass or the cap; otherwise one pass.',
     '                                        Each stop prints the reason, the open findings, the choices, and in the loop `claude --resume <id>`. macOS only for now',
+    '',
+    'Dispatch options (start and answer are the owner\'s go commands, given as your own `!` line or permission-dialog approval on the exact command):', // D-424, D-425
+    '  --session <lane-id>                  Required: the lane the go names. A start needs a lane id that isn\'t open; an answer needs the lane\'s dispatched builder',
+    '  --root <path>                        Project-memory root. Explicit --root wins; otherwise the nearest worktree lane marker supplies it, else .compass',
+    '  --prompt <file> --sha256 <digest>    start: the build prompt and its SHA-256 (shasum -a 256 <file>); a file whose digest differs is refused, and the checked bytes are sent',
+    '  --text <words>                       answer: the owner\'s text, sent inside the fixed frame "The owner answers:"',
+    '  --close                              answer: a close go; only its turn may close the lane',
+    '  --mode <auto|acceptEdits|default>    The builder\'s permission mode (default auto; an answer defaults to the lane start\'s); bypass modes are refused',
+    '  --reviewer <codex|claude> --reviewer-model <model>',
+    '                                        Let the review relay follow each turn that marks a round, up to the cap, in the same run',
+    '  --allow <rule>                       Repeatable: a Claude Code allow rule for this go\'s turn, such as "Bash(npm test *)"',
+    '  --builder-timeout <minutes>          End the go\'s builder turn after this long (default 240)',
+    '  --reviewer-timeout, --relay-builder-timeout <minutes>',
+    '                                        The relay\'s turn limits inside the run (defaults 45 and 60)',
+    '  wait <run-id> [--timeout <minutes>]  Read-only: block until the run stops, then print the stop; a run that ended prints its last stop from the run history',
+    '  recover --session <lane-id>          Inspect a run that stopped without recording its end and settle it; never signals, never starts a turn',
+    '  ask-rules                            Print the ask rules (Bash(*review-relay*) and one per go spelling) for you to add to your own settings',
+    '                                        Each go checks first (the digest, Claude Code 2.1.330 or later, the lane, any live run), records the go, then starts the run detached and',
+    '                                        prints its id. Each stop prints the reason, the builder\'s last message, refusals, open findings, and the choices, each with its exact go',
     '',
     'Ready-for-review options:', // D-419
     '  --root <path>                        Project-memory root. Explicit --root wins; otherwise the nearest worktree lane marker supplies it, else .compass',

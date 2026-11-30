@@ -84,7 +84,7 @@ async function readStdin() {
 // The re-mark command a builder turn's fixed text names, split as a POSIX
 // shell would split it (plain words and single-quoted words).
 function remarkFromPrompt(prompt) {
-  const match = /`(vibecompass ready-for-review [^`]+)`/.exec(prompt ?? '');
+  const match = /`((?:vibecompass|node \S+) ready-for-review [^`]+)`/.exec(prompt ?? '');
   if (!match) return null;
   const words = [];
   let word = null;
@@ -105,7 +105,7 @@ function remarkFromPrompt(prompt) {
     }
   }
   if (word !== null) words.push(word);
-  return words.slice(1);
+  return words.slice(words.indexOf('ready-for-review'));
 }
 
 async function runActions(actions = [], context) {
@@ -206,19 +206,24 @@ async function claude() {
   if (turn.startedMarker) writeFileSync(turn.startedMarker, String(process.pid));
   const prompt = await readStdin();
   const resume = flagValue('--resume');
+  const sessionIdFlag = flagValue('--session-id');
   const mode = flagValue('--permission-mode');
   record({ kind, args, cwd: process.cwd(), prompt, relayTurn: Boolean(process.env.VIBECOMPASS_RELAY_TURN), turnId: process.env.VIBECOMPASS_RELAY_TURN_ID ?? null, env: {
     GIT_CONFIG_COUNT: process.env.GIT_CONFIG_COUNT ?? null,
     GH_CONFIG_DIR: process.env.GH_CONFIG_DIR ?? null,
     GH_TOKEN: process.env.GH_TOKEN ?? null,
     GITHUB_TOKEN: process.env.GITHUB_TOKEN ?? null,
+    VIBECOMPASS_DISPATCH_TURN: process.env.VIBECOMPASS_DISPATCH_TURN ?? null,
+    TMPDIR: process.env.TMPDIR ?? null,
+    VIBECOMPASS_LANE_TMPDIR: process.env.VIBECOMPASS_LANE_TMPDIR ?? null,
+    claudeNames: Object.keys(process.env).filter((name) => name === 'CLAUDECODE' || name.startsWith('CLAUDE_')).sort(),
   } });
   if (!reviewer && prompt === '') {
     // As Claude Code 2.1.318 does when resumed with an empty stdin: no turn.
     process.stderr.write('Error: No deferred tool marker found in the resumed session. Provide a prompt to continue the conversation.\n');
     return 1;
   }
-  const conversationId = turn.initSessionId ?? resume ?? turn.newSessionId ?? randomUUID();
+  const conversationId = turn.initSessionId ?? resume ?? sessionIdFlag ?? turn.newSessionId ?? randomUUID();
   for (let index = 0; index < (turn.hooksBefore ?? 0); index += 1) {
     emit({ type: 'system', subtype: 'hook_started', hook_name: 'SessionStart:startup' });
   }
@@ -247,7 +252,7 @@ async function claude() {
   if (turn.sleepMs) await sleep(turn.sleepMs);
   await runActions(turn.actions, { conversationId, prompt });
   emit({ type: 'assistant', message: { content: [{ type: 'text', text: turn.lastText ?? 'Done.' }] } });
-  emit({ type: 'rate_limit_event', rate_limit_info: { status: 'allowed', rateLimitType: 'seven_day' } });
+  emit({ type: 'rate_limit_event', rate_limit_info: turn.rateLimitInfo ?? { status: 'allowed', rateLimitType: 'seven_day' } });
   emit({
     type: 'result',
     subtype: turn.resultSubtype ?? 'success',

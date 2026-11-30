@@ -5,6 +5,22 @@ import path from 'node:path';
 import test from 'node:test';
 import {
   BUILDER_DENY_LIST,
+  BUILDER_MIN_VERSION,
+  CODEX_USAGE_LIMIT_TEXTS,
+  DISPATCH_BUILDER_MIN_VERSION,
+  DISPATCH_FLOOR_DENY_LIST,
+  LANE_OWN_COMMANDS,
+  PACKAGE_CLI_PATH,
+  answerFrame,
+  checkDispatchBuilderVersion,
+  claudeUsageLimit,
+  cliSpelling,
+  codexUsageLimit,
+  denialMatchesDenyList,
+  dispatchBuilderLaunch,
+  dispatchTurnEnv,
+  laneCommandAllowRules,
+  matchesDenyRule,
   CLAUDE_REVIEWER_ALLOWED_COMMANDS,
   CLAUDE_REVIEWER_DENIED,
   SUPPORTED_REVIEWER_VERSIONS,
@@ -128,8 +144,15 @@ test('the Claude Code launches: the reviewer\'s reading set, and the builder\'s 
   assert.equal(reviewerTurnEnv({ VIBECOMPASS_RELAY_TURN: 'x' }).GIT_OPTIONAL_LOCKS, '0');
   assert.equal(reviewerTurnEnv({ VIBECOMPASS_RELAY_TURN: 'x' }).VIBECOMPASS_RELAY_TURN, undefined);
   const builder = claudeBuilderLaunch({ conversationId: 'conv', mode: 'auto' });
-  assert.deepEqual(builder.args.slice(0, 5), ['-p', '--resume', 'conv', '--permission-mode', 'auto']);
+  // A relay run in a terminal keeps its launch: it resumes the conversation
+  // and passes no --permission-prompts, so its 2.1.318 minimum holds.
+  assert.deepEqual(builder.args.slice(0, 7), ['-p', '--resume', 'conv', '--permission-mode', 'auto', '--output-format', 'stream-json']);
+  assert.ok(!builder.args.includes('--permission-prompts'));
+  assert.equal(BUILDER_MIN_VERSION, '2.1.318');
   assert.deepEqual(builder.args.slice(builder.args.indexOf('--disallowedTools') + 1), [...BUILDER_DENY_LIST]);
+  // The lane's own commands are allowed in every mode, spelled with the CLI the relay runs.
+  assert.deepEqual(builder.args.slice(builder.args.indexOf('--allowedTools') + 1, builder.args.indexOf('--disallowedTools')), laneCommandAllowRules());
+  assert.ok(BUILDER_DENY_LIST.includes('Bash(*dispatch start*)') && BUILDER_DENY_LIST.includes('Bash(*dispatch answer*)'), 'the relay\'s deny list names the go commands');
   for (const pattern of ['Bash(git push:*)', 'Bash(git merge:*)', 'Bash(gh pr merge:*)', 'Bash(gh release:*)', 'Bash(npm publish:*)', 'Bash(*close-session*)', 'Bash(*end-session*)', 'Bash(*review-relay*)', 'Bash(*promote-hosted*)', 'Bash(*demote-hosted*)', 'Bash(*connect-hosted*)', 'Bash(*sync-adopt*)']) {
     assert.ok(BUILDER_DENY_LIST.includes(pattern), pattern);
   }
@@ -206,7 +229,12 @@ test('the fixed text carries only the lane id, the pass number, paths, and the r
   const builder = builderPrompt({ laneId: 'lane-x', passNumber: 3, rootDir: '/w/vibecompass-docs', paths: ['app:src', "docs/it's here.md"] });
   assert.match(builder, /^address review lane-x\n/);
   // The memory root and the last mark's paths, so the new mark covers the same work from any folder.
-  assert.ok(builder.includes("`vibecompass ready-for-review --root /w/vibecompass-docs --session lane-x --path app:src --path 'docs/it'\\''s here.md'`"), builder);
+  // Spelled with the CLI the relay runs, never `vibecompass` from PATH.
+  assert.ok(builder.includes(`\`${cliSpelling()} ready-for-review --root /w/vibecompass-docs --session lane-x --path app:src --path 'docs/it'\\''s here.md'\``), builder);
+  assert.equal(cliSpelling(), `node ${PACKAGE_CLI_PATH}`);
+  assert.doesNotMatch(builder, /`vibecompass /);
+  assert.doesNotMatch(builder, /lane temp dir/, 'no temp dir line without one');
+  assert.match(builderPrompt({ laneId: 'lane-x', passNumber: 3, rootDir: '/r', laneTmpDir: '/tmp/lane-x' }), /Keep scratch files you need in a later turn in the lane temp dir, \/tmp\/lane-x/);
   assert.equal(shellWord('/plain/path-1.md'), '/plain/path-1.md');
   assert.equal(shellWord('a b'), "'a b'");
   assert.match(builder, /don't close the lane, push code or project memory, merge, publish, release, start a reviewer, run the relay/);
@@ -450,4 +478,90 @@ test('a Codex turn\'s sandbox comes from its own turn record: missing is inconcl
   const none = readCodexRollout(rollout, 'probe-fresh.txt', { turn: 2 });
   assert.deepEqual(none.sandboxPolicies, []);
   assert.equal(classifyCodexSandbox(none.sandboxPolicies).verdict, 'inconclusive');
+});
+
+// ---------------------------------------------------------------------------
+// The dispatch's launch (D-425 items 3–6, 12, 13)
+
+test('a dispatched turn: the first starts the conversation, a later one resumes it, both with the shared flags', () => {
+  const first = dispatchBuilderLaunch({ conversationId: 'new-id', first: true, mode: 'auto' });
+  assert.deepEqual(first.args.slice(0, 11), ['-p', '--session-id', 'new-id', '--permission-mode', 'auto', '--permission-prompts', 'none', '--output-format', 'stream-json', '--verbose', '--allowedTools']);
+  assert.ok(!first.args.includes('--resume'));
+  const later = dispatchBuilderLaunch({ conversationId: 'rec-id', first: false, mode: 'default', extraAllowed: ['Bash(npm test *)'] });
+  assert.deepEqual(later.args.slice(0, 7), ['-p', '--resume', 'rec-id', '--permission-mode', 'default', '--permission-prompts', 'none']);
+  assert.ok(!later.args.includes('--session-id'));
+  const allowed = later.args.slice(later.args.indexOf('--allowedTools') + 1, later.args.indexOf('--disallowedTools'));
+  assert.deepEqual(allowed, [...laneCommandAllowRules(), 'Bash(npm test *)']);
+  assert.deepEqual(LANE_OWN_COMMANDS, ['ready-for-review', 'review-check', 'list-sessions', 'lane-env']);
+  assert.deepEqual(later.args.slice(later.args.indexOf('--disallowedTools') + 1), [...DISPATCH_FLOOR_DENY_LIST]);
+  for (const rule of ['Bash(npm publish:*)', 'Bash(gh pr merge:*)', 'Bash(gh release:*)', 'Bash(*review-relay*)', 'Bash(*dispatch start*)', 'Bash(*dispatch answer*)']) {
+    assert.ok(DISPATCH_FLOOR_DENY_LIST.includes(rule), rule);
+  }
+  assert.ok(!first.args.some((arg) => /bypassPermissions|dangerously/.test(arg)));
+  assert.throws(() => dispatchBuilderLaunch({ conversationId: 'x', first: true, mode: 'bypassPermissions' }), /refused/);
+  // Inside a dispatched run a relay turn passes --permission-prompts none too.
+  const relayed = claudeBuilderLaunch({ conversationId: 'rec-id', mode: 'auto', dispatched: true });
+  assert.deepEqual(relayed.args.slice(0, 7), ['-p', '--resume', 'rec-id', '--permission-mode', 'auto', '--permission-prompts', 'none']);
+});
+
+test('a dispatched turn\'s environment drops every inherited Claude Code variable and names its run and turn', () => {
+  const env = dispatchTurnEnv({ PATH: '/bin', CLAUDECODE: '1', CLAUDE_CODE_SESSION_ID: 'pm', CLAUDE_CODE_MESSAGING_SOCKET: '/s', CLAUDE_EFFORT: 'x', CLAUDE_CODE_RETRY_WATCHDOG: '1', VIBECOMPASS_RELAY_TURN: 'r', CLAUDIA: 'kept' }, { runId: 'run1', turnId: 'turn1', laneEnv: { TMPDIR: '/lane/tmp', VIBECOMPASS_LANE_TMPDIR: '/lane/tmp' } });
+  assert.deepEqual(Object.keys(env).filter((name) => name === 'CLAUDECODE' || name.startsWith('CLAUDE_')), []);
+  assert.equal(env.CLAUDIA, 'kept');
+  assert.equal(env.VIBECOMPASS_RELAY_TURN, undefined);
+  assert.equal(env.VIBECOMPASS_DISPATCH_TURN, 'run1/turn1');
+  assert.equal(env.TMPDIR, '/lane/tmp');
+  assert.equal(env.PATH, '/bin');
+});
+
+test('the dispatch\'s version gate: 2.1.330 or later, and an unreadable version refused', () => {
+  assert.equal(DISPATCH_BUILDER_MIN_VERSION, '2.1.330');
+  assert.equal(checkDispatchBuilderVersion({ version: '2.1.329' }).ok, false);
+  assert.match(checkDispatchBuilderVersion({ version: '2.1.318' }).message, /older than the dispatch's minimum, 2\.1\.330/);
+  assert.equal(checkDispatchBuilderVersion({ version: null }).ok, false);
+  assert.equal(checkDispatchBuilderVersion({ version: '2.1.330' }).ok, true);
+  assert.match(checkDispatchBuilderVersion({ version: '2.2.0' }).message, /newer than the newest version checked/);
+});
+
+test('the answer frame wraps the owner\'s text in fixed words, and a close go adds its line', () => {
+  assert.equal(answerFrame({ text: 'blue' }), 'The owner answers:\n\nblue');
+  assert.match(answerFrame({ text: 'Close the lane.', close: true }), /^The owner answers:\n\nClose the lane\.\n\nThis is the owner's close go: in this turn you may close the lane/);
+  assert.doesNotMatch(answerFrame({ text: 'x', close: true }), /D-\d{3}/);
+});
+
+test('a refusal matches the deny list broadly, so one it can\'t place stops the run', () => {
+  assert.equal(matchesDenyRule('npm publish --otp 1', 'Bash(npm publish:*)'), true);
+  assert.equal(matchesDenyRule('cd app && npm publish', 'Bash(npm publish:*)'), true);
+  assert.equal(matchesDenyRule('node /x/cli.js dispatch start --session a', 'Bash(*dispatch start*)'), true);
+  assert.equal(matchesDenyRule('cd ../app && git log && sed -n 1,5p x', 'Bash(npm publish:*)'), false);
+  assert.equal(denialMatchesDenyList({ tool_name: 'Bash', tool_input: { command: 'gh release create v1' } }, DISPATCH_FLOOR_DENY_LIST), true);
+  assert.equal(denialMatchesDenyList({ tool_name: 'Bash', tool_input: { command: 'git log' } }, DISPATCH_FLOOR_DENY_LIST), false);
+  assert.equal(denialMatchesDenyList({ tool_name: 'Write', tool_input: { file_path: '/x' } }, DISPATCH_FLOOR_DENY_LIST), false);
+});
+
+test('a usage limit is named from what each tool reports, and a turn that finished isn\'t stopped by a stale event', () => {
+  const rejected = readClaudeStream([
+    JSON.stringify({ type: 'system', subtype: 'init', session_id: 's', permissionMode: 'auto' }),
+    JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: 1764460800 } }),
+    JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: 'You\u2019ve hit your session limit \u00b7 resets 3:45pm' }),
+  ].join('\n'));
+  assert.match(claudeUsageLimit(rejected, 1), /^Claude Code reported a usage limit: a rate_limit_event with status rejected \(five_hour\), resetting 2025-11-30T00:00:00\.000Z; the result/);
+  const textOnly = readClaudeStream([JSON.stringify({ type: 'system', subtype: 'init' }), JSON.stringify({ type: 'result', subtype: 'success', is_error: true, result: "You've hit your weekly limit · resets Mon 12:00am" })].join('\n'));
+  assert.match(claudeUsageLimit(textOnly, 1), /the result "You've hit your weekly limit/);
+  const finished = readClaudeStream([JSON.stringify({ type: 'system', subtype: 'init' }), JSON.stringify({ type: 'rate_limit_event', rate_limit_info: { status: 'rejected' } }), JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: 'done' })].join('\n'));
+  assert.equal(claudeUsageLimit(finished, 0), null);
+  const otherFailure = readClaudeStream([JSON.stringify({ type: 'system', subtype: 'init' }), JSON.stringify({ type: 'result', subtype: 'error_during_execution', is_error: true })].join('\n'));
+  assert.equal(claudeUsageLimit(otherFailure, 1), null);
+  const codex = readCodexEvents([
+    JSON.stringify({ type: 'thread.started', thread_id: 't' }),
+    JSON.stringify({ type: 'error', message: 'Reconnecting... 1/5' }),
+    JSON.stringify({ type: 'turn.failed', error: { message: 'You\u2019ve hit your usage limit. Try again at 3:00 PM.' } }),
+  ].join('\n'));
+  assert.match(codexUsageLimit(codex, 1), /^Codex reported a usage limit: You.ve hit your usage limit/);
+  assert.equal(codexUsageLimit(codex, 0), null, 'a run that exited 0 isn\'t stopped');
+  assert.equal(codexUsageLimit(readCodexEvents(JSON.stringify({ type: 'error', message: 'You\u2019ve hit your usage limit.' })), 1), null, 'a top-level error event alone can be a retry notice');
+  for (const text of CODEX_USAGE_LIMIT_TEXTS) {
+    assert.ok(codexUsageLimit({ turnFailures: [`Error running remote compact task: ${text} more`] }, 1), text);
+  }
+  assert.equal(codexUsageLimit({ turnFailures: ['exceeded retry limit, last status: 500'] }, 1), null);
 });

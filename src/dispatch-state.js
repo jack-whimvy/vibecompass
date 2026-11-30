@@ -1,0 +1,476 @@
+import { randomUUID } from 'node:crypto';
+import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { writeFileAtomic } from './relay-mark.js';
+import { inspectProcessGroup, lockHolderAlive, processStartTime } from './relay-state.js';
+import { withMemoryRootLock } from './serialization.js';
+
+// D-425 item 11: a dispatched run's state lives under the memory root's
+// local-only `state/dispatch/`, keyed by the lane id its go names, since it
+// starts before the builder opens the lane and outlives the lane's folder at a
+// close go. Everything here is local scratch (D-278), never pushed:
+// - `<lane-id>/lock.json`, the dispatch lock: one live run per lane;
+// - `<lane-id>/record.json`, the lane's gos and runs, each run with every
+//   stop, replaced whole at each step and recorded before the step starts
+//   (D-281);
+// - `<lane-id>/runs/<run-id>/`, a run's scratch: the verified prompt bytes or
+//   the owner's text, and the turn logs;
+// - `<lane-id>/closed.json`, written by a close go's close-session;
+// - `history.jsonl`, one line per ended run, which no command removes.
+
+export const DISPATCH_RECORD_FORMAT = 1;
+export const DISPATCH_TURN_KINDS = ['lane', 'answer', 'close'];
+
+export function dispatchRoot(rootDir) {
+  return path.join(rootDir, 'state', 'dispatch');
+}
+
+export function laneDispatchDir(rootDir, laneId) {
+  return path.join(dispatchRoot(rootDir), laneId);
+}
+
+export function dispatchLockPath(rootDir, laneId) {
+  return path.join(laneDispatchDir(rootDir, laneId), 'lock.json');
+}
+
+export function dispatchRecordPath(rootDir, laneId) {
+  return path.join(laneDispatchDir(rootDir, laneId), 'record.json');
+}
+
+export function runScratchDir(rootDir, laneId, runId) {
+  return path.join(laneDispatchDir(rootDir, laneId), 'runs', runId);
+}
+
+export function closedMarkPath(rootDir, laneId) {
+  return path.join(laneDispatchDir(rootDir, laneId), 'closed.json');
+}
+
+export function historyPath(rootDir) {
+  return path.join(dispatchRoot(rootDir), 'history.jsonl');
+}
+
+async function exists(filePath) {
+  try {
+    await stat(filePath);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return false;
+    throw error;
+  }
+}
+
+export function emptyDispatchRecord(laneId) {
+  return { format: DISPATCH_RECORD_FORMAT, lane: laneId, conversation_id: null, mode: null, gos: [], runs: [] };
+}
+
+/** The lane's dispatch record, or null when the lane was never dispatched. */
+export async function readDispatchRecord(rootDir, laneId) {
+  let source;
+  try {
+    source = await readFile(dispatchRecordPath(rootDir, laneId), 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return null;
+    throw error;
+  }
+  try {
+    const record = JSON.parse(source);
+    if (!record || typeof record !== 'object' || record.format !== DISPATCH_RECORD_FORMAT || !Array.isArray(record.gos) || !Array.isArray(record.runs)) {
+      throw new Error('not a dispatch record this package reads');
+    }
+    return record;
+  } catch (error) {
+    const wrapped = new Error(`${dispatchRecordPath(rootDir, laneId)} can't be read (${error instanceof Error ? error.message : String(error)}).`);
+    wrapped.unreadable = true;
+    throw wrapped;
+  }
+}
+
+export async function saveDispatchRecord(rootDir, laneId, record) {
+  const next = { ...record, format: DISPATCH_RECORD_FORMAT, updated_at: new Date().toISOString() };
+  await mkdir(laneDispatchDir(rootDir, laneId), { recursive: true });
+  await writeFileAtomic(dispatchRecordPath(rootDir, laneId), `${JSON.stringify(next, null, 2)}\n`);
+  return next;
+}
+
+/** A copy of the record with one run replaced by `patch` applied to it. */
+export function withRun(record, runId, patch) {
+  return { ...record, runs: record.runs.map((run) => (run.id === runId ? { ...run, ...patch } : run)) };
+}
+
+export function findRun(record, runId) {
+  return record?.runs.find((run) => run.id === runId) ?? null;
+}
+
+export function findGo(record, goId) {
+  return record?.gos.find((go) => go.id === goId) ?? null;
+}
+
+export function latestRun(record) {
+  return record?.runs.at(-1) ?? null;
+}
+
+// ---------------------------------------------------------------------------
+// The dispatch lock
+
+async function readLockFile(filePath) {
+  let source;
+  try {
+    source = await readFile(filePath, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { missing: true };
+    return { unreadable: true, error };
+  }
+  try {
+    const record = JSON.parse(source);
+    if (!record || typeof record !== 'object') throw new Error('not an object');
+    return { record };
+  } catch (error) {
+    return { unreadable: true, error };
+  }
+}
+
+export async function readDispatchLock(rootDir, laneId) {
+  return readLockFile(dispatchLockPath(rootDir, laneId));
+}
+
+/**
+ * Whether a live run holds the lane's dispatch lock. An unreadable lock counts
+ * as held, so nothing takes the lane on a guess.
+ */
+export async function dispatchLockState(rootDir, laneId, table) {
+  const lock = await readDispatchLock(rootDir, laneId);
+  if (lock.missing) return { held: false, live: false, record: null };
+  if (lock.unreadable) return { held: true, live: true, unreadable: true, record: null };
+  const live = await lockHolderAlive(table, lock.record);
+  return { held: true, live, record: lock.record };
+}
+
+async function createExclusive(filePath, record) {
+  const handle = await open(filePath, 'wx');
+  try {
+    await handle.writeFile(`${JSON.stringify(record, null, 2)}\n`, 'utf8');
+  } finally {
+    await handle.close();
+  }
+}
+
+/**
+ * Takes the lane's dispatch lock for a go command, under the memory-root lock
+ * so two go commands can't both take it. A live holder refuses. A dead
+ * holder's lock is taken over only when `releasable` (given the old lock
+ * record) says the run it names left nothing unsettled; otherwise its reason
+ * refuses.
+ */
+export async function acquireDispatchLock({ rootDir, laneId, runId, token, table, releasable = async () => ({ ok: true }) }) {
+  const filePath = dispatchLockPath(rootDir, laneId);
+  const record = { lane: laneId, run_id: runId, token, pid: process.pid, process_started_at: await processStartTime(table, process.pid).catch(() => null), at: new Date().toISOString() };
+  return withMemoryRootLock(rootDir, 'dispatch', async () => {
+    await mkdir(path.dirname(filePath), { recursive: true });
+    try {
+      await createExclusive(filePath, record);
+      return { filePath, record, tookOver: null };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+    }
+    const existing = await readLockFile(filePath);
+    if (existing.missing) {
+      await createExclusive(filePath, record);
+      return { filePath, record, tookOver: null };
+    }
+    if (existing.unreadable) {
+      const refusal = new Error(`${filePath} exists but can't be read, so a dispatched run may hold lane ${laneId}. If no run is going, move it aside and give the go again.`);
+      refusal.refused = true;
+      throw refusal;
+    }
+    if (await lockHolderAlive(table, existing.record)) {
+      const refusal = new Error(`a dispatched run is live on lane ${laneId} (run ${existing.record.run_id}, process ${existing.record.pid}). One run goes per lane: wait for its stop.`); // D-425 item 11
+      refusal.refused = true;
+      throw refusal;
+    }
+    const check = await releasable(existing.record);
+    if (!check.ok) {
+      const refusal = new Error(check.reason);
+      refusal.refused = true;
+      throw refusal;
+    }
+    const aside = `${filePath}.stale-${randomUUID()}`;
+    await rename(filePath, aside);
+    try {
+      await createExclusive(filePath, record);
+    } finally {
+      await rm(aside, { force: true });
+    }
+    return { filePath, record, tookOver: existing.record };
+  });
+}
+
+/**
+ * Hands the lock to the detached run: the same token, the run's process id
+ * and start time. Replaced whole, so the lock is never absent between them.
+ */
+export async function handOverDispatchLock(lock, { pid, startedAt }) {
+  const record = { ...lock.record, pid, process_started_at: startedAt, handed_over_at: new Date().toISOString() };
+  await writeFileAtomic(lock.filePath, `${JSON.stringify(record, null, 2)}\n`);
+  return { ...lock, record };
+}
+
+/** The lock as the run that holds it sees it: its token and its own process. */
+export async function dispatchLockHeldBy({ rootDir, laneId, token, pid = process.pid }) {
+  const lock = await readDispatchLock(rootDir, laneId);
+  if (!lock.record || lock.record.token !== token || lock.record.pid !== pid) return null;
+  return { filePath: dispatchLockPath(rootDir, laneId), record: lock.record };
+}
+
+export async function releaseDispatchLock(lock) {
+  if (!lock) return;
+  const existing = await readLockFile(lock.filePath);
+  if (existing.record?.token === lock.record.token) {
+    await rm(lock.filePath, { force: true });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Runs and their turns
+
+/** A turn counts as running until its end is recorded. */
+export function dispatchTurnUnfinished(run) {
+  return Boolean(run?.turn && !run.turn.ended);
+}
+
+/**
+ * What became of a run whose holder is gone, from its record and the process
+ * table, without sending any signal (D-425 item 11):
+ * - `ended`: the run recorded its end;
+ * - `settleable`: no turn of it is unfinished, or its turn's process group
+ *   has ended, so recovery may record its end;
+ * - `reserved`: its turn's group is active or uncertain, the table can't be
+ *   read, or the turn was recorded without a process and something carrying
+ *   its id may still run; nothing may take the lane.
+ */
+export async function inspectStoppedRun(run, table) {
+  if (!run) return { state: 'ended', reason: 'no run' };
+  if (run.ended) return { state: 'ended', reason: 'the run recorded its end' };
+  if (!dispatchTurnUnfinished(run)) return { state: 'settleable', reason: 'no turn was running', partial: false };
+  const turn = run.turn;
+  if (!turn.pgid) {
+    return { state: 'reserved', reason: `its ${turn.kind} turn, started ${turn.started_at ?? 'at an unknown time'}, was never recorded with its process, so its process group can't be inspected`, unrecorded: true };
+  }
+  const group = await inspectProcessGroup(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at });
+  if (group.state === 'ended') return { state: 'settleable', reason: group.reason, partial: Boolean(turn.prompt_sent) };
+  const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
+  return { state: 'reserved', reason: `its ${turn.kind} turn is ${group.state === 'active' ? 'still running' : 'uncertain'} (${group.reason}${listed ? `: ${listed}` : ''})` };
+}
+
+// ---------------------------------------------------------------------------
+// The run history: one line per ended run, appended, never removed.
+
+export async function appendRunHistory(rootDir, entry) {
+  await mkdir(dispatchRoot(rootDir), { recursive: true });
+  await appendFile(historyPath(rootDir), `${JSON.stringify(entry)}\n`, 'utf8');
+}
+
+/** The history entries for a run id, oldest first. A line that doesn't parse is skipped. */
+export async function readRunHistory(rootDir, runId = null) {
+  let source;
+  try {
+    source = await readFile(historyPath(rootDir), 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  const entries = [];
+  for (const line of source.split('\n')) {
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line);
+      if (!runId || entry?.run_id === runId) entries.push(entry);
+    } catch {
+      // A torn last line from a crash is skipped; every whole line stands.
+    }
+  }
+  return entries;
+}
+
+/** The lane ids with dispatch state. */
+export async function listDispatchedLanes(rootDir) {
+  let entries;
+  try {
+    entries = await readdir(dispatchRoot(rootDir), { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort();
+}
+
+/** The lane and run for a run id, from the lanes' records. */
+export async function findRunAnywhere(rootDir, runId) {
+  for (const laneId of await listDispatchedLanes(rootDir)) {
+    let record;
+    try {
+      record = await readDispatchRecord(rootDir, laneId);
+    } catch {
+      continue;
+    }
+    const run = findRun(record, runId);
+    if (run) return { laneId, record, run };
+  }
+  return null;
+}
+
+// ---------------------------------------------------------------------------
+// A close go's close-session tells the run where the note went.
+
+export async function writeClosedMark(rootDir, laneId, mark) {
+  await mkdir(laneDispatchDir(rootDir, laneId), { recursive: true });
+  await writeFileAtomic(closedMarkPath(rootDir, laneId), `${JSON.stringify({ ...mark, at: new Date().toISOString() }, null, 2)}\n`);
+}
+
+export async function readClosedMark(rootDir, laneId) {
+  try {
+    return JSON.parse(await readFile(closedMarkPath(rootDir, laneId), 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+export async function laneIsOpen(rootDir, laneId) {
+  return exists(path.join(rootDir, 'sessions', 'active', laneId, 'session.yaml'));
+}
+
+/**
+ * Removes a closed lane's dispatch state once its runs have ended and their
+ * history is written (D-425 item 11): the lane is no longer open, no live run
+ * holds its lock, and every run in the record has ended with a history entry.
+ * Returns the lanes removed.
+ */
+export async function removeClosedLaneState(rootDir, table, { except = null } = {}) {
+  const removed = [];
+  for (const laneId of await listDispatchedLanes(rootDir)) {
+    if (laneId === except || (await laneIsOpen(rootDir, laneId))) continue;
+    if (!(await exists(closedMarkPath(rootDir, laneId)))) continue;
+    const lock = await dispatchLockState(rootDir, laneId, table);
+    if (lock.live) continue;
+    let record;
+    try {
+      record = await readDispatchRecord(rootDir, laneId);
+    } catch {
+      continue;
+    }
+    if (!record || record.runs.some((run) => !run.ended)) continue;
+    const history = await readRunHistory(rootDir);
+    const recorded = new Set(history.map((entry) => entry.run_id));
+    if (record.runs.some((run) => !recorded.has(run.id))) continue;
+    await rm(laneDispatchDir(rootDir, laneId), { recursive: true, force: true });
+    removed.push(laneId);
+  }
+  return removed;
+}
+
+// ---------------------------------------------------------------------------
+// close-session and a dispatched lane (D-425 item 11)
+
+/** The `VIBECOMPASS_DISPATCH_TURN` value, `<run id>/<turn id>`, or null. */
+export function parseDispatchTurn(value) {
+  const match = /^([0-9a-f]{12})\/([0-9a-f]{12})$/.exec(String(value ?? '').trim());
+  return match ? { runId: match[1], turnId: match[2] } : null;
+}
+
+/**
+ * Whether the chain of parent processes from `pid` reaches the process
+ * `target` names, matched by its process id and start time. A table that
+ * can't be read, a chain that breaks, or a loop fails closed.
+ */
+export async function parentChainReaches(table, pid, target) {
+  if (!target?.pid || !target.startedAt || typeof table?.listParents !== 'function') return { ok: false, reason: 'the turn recorded no process to look for' };
+  let rows;
+  try {
+    rows = await table.listParents();
+  } catch (error) {
+    return { ok: false, reason: `the process table couldn't be read (${error instanceof Error ? error.message : String(error)})` };
+  }
+  const byPid = new Map(rows.map((row) => [row.pid, row]));
+  const seen = new Set();
+  let current = pid;
+  while (current > 1 && !seen.has(current)) {
+    seen.add(current);
+    const row = byPid.get(current);
+    if (!row) break;
+    if (row.pid === target.pid && row.startedAt === target.startedAt) return { ok: true, reason: null };
+    current = row.ppid;
+  }
+  return { ok: false, reason: `this process's chain of parents doesn't reach the turn's process ${target.pid}` };
+}
+
+/**
+ * close-session's dispatch check (D-425 item 11). It refuses while a
+ * dispatched run on the lane is live or left a run unsettled, naming the
+ * recovery. The one exception is the live turn of the run's close go, bound
+ * three ways: `VIBECOMPASS_DISPATCH_TURN` names the run and the turn; the
+ * record shows that turn live and its go carrying the close flag; and the
+ * caller's chain of parent processes reaches the turn's recorded process.
+ * Returns `{ refusal, closeGo, record }`; a lane never dispatched gets
+ * `{ refusal: null, closeGo: null, record: null }` and closes as before.
+ */
+export async function inspectDispatchForClose({ rootDir, laneId, env = process.env, table, pid = process.pid, recover }) {
+  let record;
+  try {
+    record = await readDispatchRecord(rootDir, laneId);
+  } catch (error) {
+    return { refusal: `close-session is refused: ${error.message} It records the lane's dispatched runs and gos; move it aside only if no run is going.`, closeGo: null, record: null };
+  }
+  const marker = env?.VIBECOMPASS_DISPATCH_TURN;
+  if (marker) {
+    const named = parseDispatchTurn(marker);
+    const refuse = (why) => ({ refusal: `close-session is refused inside this dispatched turn: ${why}. Only the live turn of a dispatched run's close go may close its lane.`, closeGo: null, record }); // D-425 item 11
+    if (!named) return refuse('VIBECOMPASS_DISPATCH_TURN doesn\'t name a run and a turn');
+    const run = findRun(record, named.runId);
+    if (!run) return refuse(`lane ${laneId} has no dispatched run ${named.runId}`);
+    const go = findGo(record, run.go_id);
+    if (run.ended || !run.turn || run.turn.id !== named.turnId || run.turn.ended) return refuse(`run ${named.runId}'s live turn isn't ${named.turnId}`);
+    if (go?.kind !== 'close') return refuse(`run ${named.runId}'s go is ${go?.kind === 'lane' ? 'a lane start' : 'an answer without the close flag'}, not a close go`);
+    const chain = await parentChainReaches(table, pid, { pid: run.turn.pid, startedAt: run.turn.process_started_at });
+    if (!chain.ok) return refuse(chain.reason);
+    return { refusal: null, closeGo: { run, go, turn: run.turn }, record };
+  }
+  if (!record) return { refusal: null, closeGo: null, record: null };
+  const lock = await dispatchLockState(rootDir, laneId, table);
+  if (lock.live) {
+    return { refusal: `close-session is refused: a dispatched run is live on lane ${laneId}${lock.record ? ` (run ${lock.record.run_id}, process ${lock.record.pid})` : ''}. Wait for its stop; only its close go's turn may close the lane.`, closeGo: null, record }; // D-425 item 11
+  }
+  const unsettled = record.runs.find((run) => !run.ended);
+  if (unsettled) {
+    return { refusal: `close-session is refused: dispatched run ${unsettled.id} on lane ${laneId} stopped without recording its end${dispatchTurnUnfinished(unsettled) ? `, during its ${unsettled.turn.kind} turn` : ''}. Run \`${recover}\` to settle it, then close.`, closeGo: null, record }; // D-425 item 11
+  }
+  return { refusal: null, closeGo: null, record };
+}
+
+function goKindWords(kind) {
+  return kind === 'lane' ? 'lane start' : kind === 'close' ? 'close go' : kind === 'relay' ? 'relay go' : 'answer';
+}
+
+/**
+ * The note's `Go:` lines (D-424 item 6): every go the lane recorded, each
+ * naming its run, written only for a lane with at least one dispatch go, so a
+ * lane that was never dispatched gets none. Relay gos come from the relay's
+ * runs; a relay loop inside a dispatched run is covered by that run's go.
+ */
+export function renderGoLines({ record, relayRuns = [], formatTime }) {
+  if (!record || record.gos.length === 0) return [];
+  const entries = [];
+  for (const go of record.gos) {
+    const parts = [`mode ${go.options.mode}`];
+    if (go.options.reviewer) parts.push(`reviewer ${go.options.reviewer}${go.options.reviewer_model ? ` (${go.options.reviewer_model})` : ''}, ceiling ${go.ceiling}`);
+    if (go.options.allow?.length) parts.push(`allowing ${go.options.allow.join(', ')}`);
+    if (go.prompt) parts.push(`prompt sha256 ${go.prompt.sha256}`);
+    if (go.text) parts.push(`text sha256 ${go.text.sha256}`);
+    entries.push({ at: go.at, line: `${goKindWords(go.kind)}, run ${go.run_id}: ${parts.join('; ')}; conversation ${go.conversation ?? 'none'}` });
+  }
+  for (const run of relayRuns) {
+    if (!run?.go || run.go.dispatch_run) continue;
+    const kind = run.go.kind === 'past-cap' ? 'one pass past the cap' : `up to ${run.go.ceiling} passes`;
+    entries.push({ at: run.go.at, line: `relay go, run ${run.id}: ${run.go.mode === 'loop' ? 'loop' : 'one pass'}, ${kind}; conversation ${run.go.conversation ?? 'none'}` });
+  }
+  entries.sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
+  return entries.map((entry) => `Go: ${formatTime(new Date(entry.at))} — ${entry.line}`);
+}
