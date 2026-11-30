@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { readFile, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { runCli } from '../cli.js';
-import { readDispatchRecord, readRunHistory } from '../dispatch-state.js';
+import { readDispatchRecord, readRunHistory, saveDispatchRecord } from '../dispatch-state.js';
+import { runDispatchedRun } from '../dispatch.js';
 import { cliSpelling } from '../relay-adapters.js';
 import { CLI_PATH, captureIo, createWorkspace, installStandins } from './fixtures/relay-fixtures.js';
 
@@ -35,12 +36,12 @@ async function setup(t, { claude = {}, codex = {}, laneId = 'disp-lane' } = {}) 
   const home = path.join(ws.tempDir, 'home');
   const promptPath = path.join(ws.tempDir, 'prompt.md');
   await writeFile(promptPath, PROMPT, 'utf8');
-  const cli = async (args, { env = standin.env } = {}) => {
+  const cli = async (args, { env = standin.env, runtime = {} } = {}) => {
     const capture = captureIo();
     let code;
     let error = null;
     try {
-      code = await runCli(args, capture.io, { cwd: ws.tempDir, env, platform: 'darwin', userInfo: { homedir: home }, dispatchPollMs: 50 });
+      code = await runCli(args, capture.io, { cwd: ws.tempDir, env, platform: 'darwin', userInfo: { homedir: home }, dispatchPollMs: 50, ...runtime });
     } catch (caught) {
       error = caught;
       code = null;
@@ -335,4 +336,111 @@ test('the printed ask rules match each go command\'s spellings', async (t) => {
     assert.ok(rules.every((rule) => !command.includes(needle(rule))), command);
   }
   assert.doesNotMatch(printed.out, /\bD-\d{3}\b/);
+});
+
+// Review pass 1's findings, each with a test that fails without its fix.
+
+async function deadPid() {
+  // A process id no running process holds: one that has already exited.
+  const { spawnSync } = await import('node:child_process');
+  return spawnSync(process.execPath, ['-e', 'process.stdout.write(String(process.pid))'], { encoding: 'utf8' }).stdout.trim() * 1;
+}
+
+test('recovery and a go are serialized: two recoveries settle a dead run once, and a racing go keeps its run (pass 1, R1.1)', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)] }, { lastText: 'Answered.' }] } });
+  await s.wait(s.runIdOf(await s.start()));
+  // A run whose process died before its first turn, holding a dead lock.
+  const pid = await deadPid();
+  const record = await s.record();
+  const deadRun = { id: 'dead00000001', go_id: record.gos[0].id, recorded_at: new Date().toISOString(), started_at: new Date().toISOString(), runner: { pid, process_started_at: 'Thu Jan  1 00:00:00 1970' }, step: 'running', turn: null, turns: [], stops: [], ended: null };
+  await saveDispatchRecord(s.ws.rootDir, s.laneId, { ...record, runs: [...record.runs, deadRun] });
+  await writeFile(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'lock.json'), JSON.stringify({ lane: s.laneId, run_id: deadRun.id, token: 't', pid, process_started_at: 'x', at: new Date().toISOString() }), 'utf8');
+  const recover = (runtime = {}) => s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId], { runtime });
+  // The first recovery pauses between reading the record and writing it;
+  // a second recovery and a go are started in that window.
+  let release;
+  const paused = new Promise((resolve) => { release = resolve; });
+  let reached;
+  const atPause = new Promise((resolve) => { reached = resolve; });
+  const firstRun = recover({ dispatchHooks: { beforeRecoverySave: async () => { reached(); await paused; } } });
+  await atPause;
+  const secondRun = recover();
+  const answerRun0 = s.answer('Carry on.');
+  // Serialized, the go waits behind the paused recovery. Unserialized, it
+  // would record and finish its run here, and the paused recovery's write
+  // would then erase it; so a go that returns in this window is waited out
+  // before the pause ends.
+  const early = await Promise.race([answerRun0.then((result) => ({ result })), new Promise((resolve) => setTimeout(() => resolve(null), 1500))]);
+  if (early) await s.wait(s.runIdOf(early.result));
+  release();
+  const [first, second, answered] = await Promise.all([firstRun, secondRun, answerRun0]);
+  assert.equal(early, null, 'the go waited for the recovery that held the lane');
+  assert.equal(first.error, null, first.error?.message);
+  assert.equal(second.error, null, second.error?.message);
+  const answerRun = s.runIdOf(answered);
+  await s.wait(answerRun);
+  assert.equal((await readRunHistory(s.ws.rootDir, deadRun.id)).length, 1, 'the dead run is settled once');
+  const after = await s.record();
+  assert.ok(after.runs.some((run) => run.id === answerRun && run.ended), 'the go recorded during the recoveries kept its run');
+  assert.equal(after.runs.find((run) => run.id === deadRun.id).ended.kind, 'interrupted');
+  assert.equal(after.gos.length, 2);
+});
+
+test('the runner sends only bytes matching the go\'s digest: a changed scratch copy is refused before any turn (pass 1, R1.2)', async (t) => {
+  const s = await setup(t);
+  const runId = 'abcdefabcdef';
+  const goId = '0123456789ab';
+  const token = 'f'.repeat(32);
+  const scratch = path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'runs', runId);
+  await mkdir(scratch, { recursive: true });
+  await writeFile(path.join(scratch, 'prompt.txt'), 'words the owner never approved\n', 'utf8');
+  const go = { id: goId, at: new Date().toISOString(), kind: 'lane', lane: s.laneId, run_id: runId, builder_conversation: 'bb11cc22-3333-4444-8555-666677778888', options: { mode: 'auto', reviewer: null, reviewer_model: null, close: false, allow: [], builder_timeout_minutes: 1 }, prompt: { file: s.promptPath, sha256: digestOf(PROMPT), bytes: PROMPT.length }, ceiling: null, conversation: null };
+  await saveDispatchRecord(s.ws.rootDir, s.laneId, { format: 1, lane: s.laneId, conversation_id: go.builder_conversation, mode: 'auto', gos: [go], runs: [{ id: runId, go_id: goId, recorded_at: go.at, started_at: null, runner: { pid: process.pid, process_started_at: null }, step: 'starting', turn: null, turns: [], stops: [], ended: null }] });
+  await writeFile(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'lock.json'), JSON.stringify({ lane: s.laneId, run_id: runId, token, pid: process.pid, process_started_at: null }), 'utf8');
+  const code = await runDispatchedRun({ rootDir: s.ws.rootDir, laneId: s.laneId, runId, token, lockHome: s.home }, { env: s.standin.env });
+  assert.equal(code, 1);
+  const run = (await s.record()).runs[0];
+  assert.equal(run.ended.kind, 'refused');
+  assert.match(run.stops[0].reason, /the run's copy of the prompt has SHA-256 [0-9a-f]{64}, not the [0-9a-f]{64} its go recorded, so it changed after the go and nothing was sent to the builder/);
+  assert.equal(run.turn, null, 'no turn was recorded or started');
+  assert.equal((await s.standin.calls()).filter((call) => call.kind === 'builder').length, 0);
+});
+
+test('an ended run whose history line is missing gets exactly one from the next recovery (pass 1, R1.3)', async (t) => {
+  const s = await setup(t, { claude: { builderTurns: [{ lastText: 'No lane yet.' }] } });
+  const runId = s.runIdOf(await s.start());
+  await s.wait(runId);
+  const historyFile = path.join(s.ws.rootDir, 'state', 'dispatch', 'history.jsonl');
+  // As if the run stopped between recording its end and writing its line.
+  await writeFile(historyFile, '', 'utf8');
+  assert.equal((await readRunHistory(s.ws.rootDir, runId)).length, 0);
+  const recover = () => s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
+  assert.equal((await recover()).error, null);
+  assert.equal((await recover()).error, null);
+  const entries = await readRunHistory(s.ws.rootDir, runId);
+  assert.equal(entries.length, 1);
+  assert.equal(entries[0].stop, 'lane');
+  assert.match(entries[0].text, /The builder's last message:\nNo lane yet\./);
+});
+
+test('a close go\'s turn gets the floor check: a refused publish is a refusal, not a question (pass 1, R1.4)', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)] }, { permissionDenials: [{ tool_name: 'Bash', tool_input: { command: 'gh pr merge 12 --squash' } }], lastText: 'I could not merge.' }] } });
+  await s.wait(s.runIdOf(await s.start()));
+  const stop = await s.wait(s.runIdOf(await s.answer('Close the lane.', ['--close'])));
+  assert.equal(stop.code, 1);
+  assert.match(stop.out, /stopped: the builder's turn tried a step outside its bounds, refused by the floor deny list \(first: Bash `gh pr merge 12 --squash`\), and lane disp-lane is still open\./);
+  assert.match(stop.out, /Refused in the last turn \(1\):\n- Bash `gh pr merge 12 --squash`/);
+  const builders = (await s.standin.calls()).filter((call) => call.kind === 'builder');
+  assert.match(builders[1].prompt, /^The owner answers:\n\nClose the lane\.\n\nThis is the owner's close go/);
+});
+
+test('the wait prints the builder\'s whole last message, however long (pass 1, R1.5)', async (t) => {
+  const long = `${'Context line for the owner. '.repeat(300)}\nWhich of the two designs should I build?`;
+  const s = await setup(t, { claude: { builderTurns: [{ lastText: long }] } });
+  const stop = await s.wait(s.runIdOf(await s.start()));
+  assert.ok(long.length > 8000);
+  assert.ok(stop.out.includes(`The builder's last message:\n${long}`), 'the message reaches the owner whole');
+  assert.ok(stop.out.includes('Which of the two designs should I build?'));
 });

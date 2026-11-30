@@ -29,7 +29,7 @@ import {
 } from './relay-adapters.js';
 import {
   acquireDispatchLock,
-  appendRunHistory,
+  appendRunHistoryOnce,
   dispatchLockHeldBy,
   dispatchLockState,
   dispatchTurnUnfinished,
@@ -44,6 +44,7 @@ import {
   readClosedMark,
   readDispatchRecord,
   readRunHistory,
+  reconcileRunHistory,
   releaseDispatchLock,
   removeClosedLaneState,
   runScratchDir,
@@ -66,6 +67,7 @@ import { extractReviewLogLines, parseReviewLog, resolveReviewSettings } from './
 import { resolveLaneMarkerContext, validateLaneId } from './lane-marker.js';
 import { inferToolingRootForMemoryRoot } from './session.js';
 import { parseSimpleYaml } from './simple-yaml.js';
+import { withMemoryRootLock } from './serialization.js';
 
 // D-424 and D-425: `vibecompass dispatch`. On the owner's go, given as the
 // owner's own act on the exact command, a lane start runs a lane's builder
@@ -206,7 +208,15 @@ export function stopCommands(spec) {
  * turn's group is active or uncertain keeps the lane reserved. It sends no
  * signal (D-425 item 11).
  */
-export async function recoverLaneRun({ rootDir, laneId, table, record }) {
+export async function recoverLaneRun({ rootDir, laneId, table, hooks = null }) {
+  // Under the memory-root lock, the record read here is the one written:
+  // two recoveries, or a recovery and a go, can't interleave (D-425 item 11).
+  return withMemoryRootLock(rootDir, 'dispatch', () => recoverLaneRunLocked({ rootDir, laneId, table, hooks }));
+}
+
+async function recoverLaneRunLocked({ rootDir, laneId, table, hooks }) {
+  await reconcileRunHistory(rootDir, laneId);
+  const record = await readDispatchRecord(rootDir, laneId);
   const run = latestRun(record);
   if (!run || run.ended) return { record, settled: null, reserved: null };
   const lock = await dispatchLockState(rootDir, laneId, table);
@@ -226,9 +236,11 @@ export async function recoverLaneRun({ rootDir, laneId, table, record }) {
   const text = `Run ${run.id} on lane ${laneId} stopped: ${reason}. Recovery recorded its end; a new go continues.`;
   const turn = run.turn && !run.turn.ended ? { ...run.turn, ended: { at, how: 'observed ended by recovery' }, possibly_partial: partial } : run.turn;
   const stop = { at, kind: 'interrupted', reason, text };
+  // A test seam: a pause between reading the record and writing it.
+  if (hooks?.beforeRecoverySave) await hooks.beforeRecoverySave();
   let next = withRun(record, run.id, { turn, step: 'stopped', stops: [...(run.stops ?? []), stop], ended: { at, kind: 'interrupted', by: 'recovery' } });
   next = await saveDispatchRecord(rootDir, laneId, next);
-  await appendRunHistory(rootDir, { run_id: run.id, lane: laneId, go_id: run.go_id, at, stop: 'interrupted', reason, text, note: null });
+  await appendRunHistoryOnce(rootDir, { run_id: run.id, lane: laneId, go_id: run.go_id, at, stop: 'interrupted', reason, text, note: null });
   return { record: next, settled: { runId: run.id, text }, reserved: null };
 }
 
@@ -311,100 +323,112 @@ export async function runDispatchGo(options, deps = {}) {
     if (!reviewerGate.ok) throw new Error(`dispatch ${action} is refused: ${reviewerGate.message} Nothing was recorded or started.`);
   }
 
-  // The lane: a start needs a lane id that isn't open; an answer needs the
-  // lane's dispatched builder conversation.
-  await removeClosedLaneState(rootDir, table);
-  let record = await readDispatchRecord(rootDir, laneId).catch((error) => {
-    throw new Error(`dispatch ${action} is refused: ${error.message} Nothing was recorded or started.`);
-  });
-  if (action === 'start' && (await laneIsOpen(rootDir, laneId))) {
-    throw new Error(`dispatch start is refused: lane ${laneId} is already open. A lane start opens a new lane; answer the open lane's builder with dispatch answer, or continue it by hand. Nothing was recorded or started.`); // D-425 item 2
-  }
-  if (close && !(await laneIsOpen(rootDir, laneId))) {
-    throw new Error(`dispatch answer --close is refused: lane ${laneId} isn't open, so there is nothing to close. Nothing was recorded or started.`);
-  }
-  if (action === 'answer' && !record?.conversation_id) {
-    throw new Error(`dispatch answer is refused: lane ${laneId} has no dispatched builder conversation. Start it with dispatch start, or answer in the builder's own window. Nothing was recorded or started.`);
-  }
-  const mode = validateDispatchMode(options.mode, action === 'answer' ? (record?.mode ?? DEFAULT_DISPATCH_MODE) : DEFAULT_DISPATCH_MODE);
-
-  // The last run: settled if its process is gone and its turn ended; a turn
-  // still running keeps the lane reserved. No signal is sent.
-  if (record) {
-    const recovered = await recoverLaneRun({ rootDir, laneId, table, record });
-    if (recovered.live) {
-      const run = latestRun(record);
-      throw new Error(`dispatch ${action} is refused: a dispatched run is live on lane ${laneId} (run ${run.id}). One run goes per lane: wait for its stop with \`${stopCommands({ cli, rootDir, laneId }).wait(run.id)}\`. Nothing was recorded or started.`); // D-425 item 11
-    }
-    if (recovered.reserved) throw new Error(`dispatch ${action} is refused: ${recovered.reserved} Nothing was recorded or started.`);
-    if (recovered.settled) out(recovered.settled.text);
-    record = recovered.record;
-  }
-
-  // A relay in a terminal on the lane, or one holding the conversation, refuses.
-  const laneDir = laneDirOf(rootDir, laneId);
-  const relayLock = await readJson(path.join(laneDir, RELAY_LOCK_FILE));
-  if (relayLock && (await lockHolderAlive(table, relayLock))) {
-    throw new Error(`dispatch ${action} is refused: a review relay is running on lane ${laneId} (process ${relayLock.pid}, run ${relayLock.run_id}). Let it stop first. Nothing was recorded or started.`); // D-425 item 11
-  }
-  if (action === 'answer') {
-    const conversationLock = await readJson(conversationLockPath(record.conversation_id, deps.userInfo));
-    if (conversationLock && (await lockHolderAlive(table, conversationLock))) {
-      throw new Error(`dispatch answer is refused: conversation ${record.conversation_id} is in use by a run on lane ${conversationLock.lane} (run ${conversationLock.run_id}). Nothing was recorded or started.`);
-    }
-  }
-
+  // Admission, under the memory-root lock (D-425 item 11): closed lanes' state
+  // is cleared, the record is read, the last run recovered, the checks that
+  // need the record run, the dispatch lock is taken, and the go and the run
+  // are recorded, all against the same record, so no recovery or second go
+  // can interleave. Every refusal here records nothing of this go.
   const runId = newId();
   const goId = newId();
   const token = newId(16);
-  const lock = await acquireDispatchLock({ rootDir, laneId, runId, token, table }).catch((error) => {
-    throw new Error(`dispatch ${action} is refused: ${error.message} Nothing was recorded or started.`);
+  const laneDir = laneDirOf(rootDir, laneId);
+  const admitted = await withMemoryRootLock(rootDir, 'dispatch', async () => {
+    await removeClosedLaneState(rootDir, table);
+    let current = await readDispatchRecord(rootDir, laneId).catch((error) => {
+      throw new Error(`dispatch ${action} is refused: ${error.message} Nothing was recorded or started.`);
+    });
+    if (action === 'start' && (await laneIsOpen(rootDir, laneId))) {
+      throw new Error(`dispatch start is refused: lane ${laneId} is already open. A lane start opens a new lane; answer the open lane's builder with dispatch answer, or continue it by hand. Nothing was recorded or started.`); // D-425 item 2
+    }
+    if (close && !(await laneIsOpen(rootDir, laneId))) {
+      throw new Error(`dispatch answer --close is refused: lane ${laneId} isn't open, so there is nothing to close. Nothing was recorded or started.`);
+    }
+    if (action === 'answer' && !current?.conversation_id) {
+      throw new Error(`dispatch answer is refused: lane ${laneId} has no dispatched builder conversation. Start it with dispatch start, or answer in the builder's own window. Nothing was recorded or started.`);
+    }
+    const mode = validateDispatchMode(options.mode, action === 'answer' ? (current?.mode ?? DEFAULT_DISPATCH_MODE) : DEFAULT_DISPATCH_MODE);
+
+    // The last run: settled if its process is gone and its turn ended; a turn
+    // still running keeps the lane reserved. No signal is sent.
+    if (current) {
+      const recovered = await recoverLaneRun({ rootDir, laneId, table });
+      if (recovered.live) {
+        const run = latestRun(current);
+        throw new Error(`dispatch ${action} is refused: a dispatched run is live on lane ${laneId} (run ${run.id}). One run goes per lane: wait for its stop with \`${stopCommands({ cli, rootDir, laneId }).wait(run.id)}\`. Nothing was recorded or started.`); // D-425 item 11
+      }
+      if (recovered.reserved) throw new Error(`dispatch ${action} is refused: ${recovered.reserved} Nothing was recorded or started.`);
+      if (recovered.settled) out(recovered.settled.text);
+      current = recovered.record;
+    }
+
+    // A relay in a terminal on the lane, or one holding the conversation, refuses.
+    const relayLock = await readJson(path.join(laneDir, RELAY_LOCK_FILE));
+    if (relayLock && (await lockHolderAlive(table, relayLock))) {
+      throw new Error(`dispatch ${action} is refused: a review relay is running on lane ${laneId} (process ${relayLock.pid}, run ${relayLock.run_id}). Let it stop first. Nothing was recorded or started.`); // D-425 item 11
+    }
+    if (action === 'answer') {
+      const conversationLock = await readJson(conversationLockPath(current.conversation_id, deps.userInfo));
+      if (conversationLock && (await lockHolderAlive(table, conversationLock))) {
+        throw new Error(`dispatch answer is refused: conversation ${current.conversation_id} is in use by a run on lane ${conversationLock.lane} (run ${conversationLock.run_id}). Nothing was recorded or started.`);
+      }
+    }
+
+    const takenLock = await acquireDispatchLock({ rootDir, laneId, runId, token, table }).catch((error) => {
+      throw new Error(`dispatch ${action} is refused: ${error.message} Nothing was recorded or started.`);
+    });
+    try {
+      // Recorded before anything starts (D-281): the run's scratch, then the
+      // go and the run in the lane's record.
+      const scratch = runScratchDir(rootDir, laneId, runId);
+      await mkdir(scratch, { recursive: true });
+      if (promptBytes) await writeFile(path.join(scratch, 'prompt.txt'), promptBytes);
+      if (text !== null) await writeFile(path.join(scratch, 'answer.txt'), text, 'utf8');
+      const conversationId = action === 'start' ? randomUUID() : current.conversation_id;
+      const callerConversation = typeof env.CLAUDE_CODE_SESSION_ID === 'string' && isConversationId(env.CLAUDE_CODE_SESSION_ID.trim()) ? env.CLAUDE_CODE_SESSION_ID.trim() : null;
+      const go = {
+        id: goId,
+        at: new Date().toISOString(),
+        kind: action === 'start' ? 'lane' : close ? 'close' : 'answer',
+        lane: laneId,
+        run_id: runId,
+        builder_conversation: conversationId,
+        options: {
+          mode,
+          reviewer,
+          reviewer_model: reviewer ? options.reviewerModel ?? null : null,
+          close,
+          allow,
+          builder_timeout_minutes: builderTimeout,
+          reviewer_timeout_minutes: reviewerTimeout,
+          relay_builder_timeout_minutes: relayBuilderTimeout,
+        },
+        ...(promptDigest ? { prompt: { file: options.promptPath, sha256: promptDigest, bytes: promptBytes.length } } : {}),
+        ...(text !== null ? { text: { sha256: sha256(Buffer.from(text, 'utf8')), chars: text.length } } : {}),
+        ceiling: reviewer ? await readRoundCap(rootDir) : null,
+        conversation: callerConversation,
+        claude_code: claudeVersion.version,
+        ...(reviewerVersion ? { reviewer_version: reviewerVersion.version } : {}),
+      };
+      const run = { id: runId, go_id: goId, recorded_at: go.at, started_at: null, runner: null, step: 'starting', turn: null, turns: [], stops: [], ended: null };
+      const base = current ?? emptyDispatchRecord(laneId);
+      const saved = await saveDispatchRecord(rootDir, laneId, {
+        ...base,
+        conversation_id: conversationId,
+        mode: action === 'start' ? mode : base.mode,
+        gos: [...base.gos, go],
+        runs: [...base.runs, run],
+      });
+      return { record: saved, lock: takenLock, scratch };
+    } catch (error) {
+      await releaseDispatchLock(takenLock).catch(() => {});
+      throw error;
+    }
   });
+  let { record } = admitted;
+  const { lock, scratch } = admitted;
 
   let spawned = null;
   try {
-    // Recorded before anything starts (D-281): the run's scratch, then the go
-    // and the run in the lane's record.
-    const scratch = runScratchDir(rootDir, laneId, runId);
-    await mkdir(scratch, { recursive: true });
-    if (promptBytes) await writeFile(path.join(scratch, 'prompt.txt'), promptBytes);
-    if (text !== null) await writeFile(path.join(scratch, 'answer.txt'), text, 'utf8');
-    const conversationId = action === 'start' ? randomUUID() : record.conversation_id;
-    const callerConversation = typeof env.CLAUDE_CODE_SESSION_ID === 'string' && isConversationId(env.CLAUDE_CODE_SESSION_ID.trim()) ? env.CLAUDE_CODE_SESSION_ID.trim() : null;
-    const go = {
-      id: goId,
-      at: new Date().toISOString(),
-      kind: action === 'start' ? 'lane' : close ? 'close' : 'answer',
-      lane: laneId,
-      run_id: runId,
-      builder_conversation: conversationId,
-      options: {
-        mode,
-        reviewer,
-        reviewer_model: reviewer ? options.reviewerModel ?? null : null,
-        close,
-        allow,
-        builder_timeout_minutes: builderTimeout,
-        reviewer_timeout_minutes: reviewerTimeout,
-        relay_builder_timeout_minutes: relayBuilderTimeout,
-      },
-      ...(promptDigest ? { prompt: { file: options.promptPath, sha256: promptDigest, bytes: promptBytes.length } } : {}),
-      ...(text !== null ? { text: { sha256: sha256(Buffer.from(text, 'utf8')), chars: text.length } } : {}),
-      ceiling: reviewer ? await readRoundCap(rootDir) : null,
-      conversation: callerConversation,
-      claude_code: claudeVersion.version,
-      ...(reviewerVersion ? { reviewer_version: reviewerVersion.version } : {}),
-    };
-    const run = { id: runId, go_id: goId, recorded_at: go.at, started_at: null, runner: null, step: 'starting', turn: null, turns: [], stops: [], ended: null };
-    const base = record ?? emptyDispatchRecord(laneId);
-    record = await saveDispatchRecord(rootDir, laneId, {
-      ...base,
-      conversation_id: conversationId,
-      mode: action === 'start' ? mode : base.mode,
-      gos: [...base.gos, go],
-      runs: [...base.runs, run],
-    });
-
     // The run starts detached, with its output in its scratch, so neither the
     // owner's `!` line nor the project manager's tool call waits on it.
     const logFd = openSync(path.join(scratch, 'runner.log'), 'a');
@@ -440,7 +464,7 @@ export async function runDispatchGo(options, deps = {}) {
       const at = new Date().toISOString();
       const reason = `the run couldn't be started: ${error instanceof Error ? error.message : String(error)}`;
       record = await saveDispatchRecord(rootDir, laneId, withRun(record, runId, { step: 'stopped', stops: [{ at, kind: 'failure', reason, text: reason }], ended: { at, kind: 'failure' } })).catch(() => record);
-      await appendRunHistory(rootDir, { run_id: runId, lane: laneId, go_id: goId, at, stop: 'failure', reason, text: reason, note: null }).catch(() => {});
+      await appendRunHistoryOnce(rootDir, { run_id: runId, lane: laneId, go_id: goId, at, stop: 'failure', reason, text: reason, note: null }).catch(() => {});
     }
     await releaseDispatchLock(lock).catch(() => {});
     throw error;
@@ -552,34 +576,36 @@ export async function runDispatchRecover(options, deps = {}) {
   if (!options.sessionId) throw new Error('Name the lane with --session <lane-id>.');
   const laneId = validateLaneId(options.sessionId);
   const rootDir = await resolveRoot(options);
-  const removed = await removeClosedLaneState(rootDir, table);
-  for (const lane of removed) out(`Removed closed lane ${lane}'s dispatch state; its runs are in the history.`);
-  const record = await readDispatchRecord(rootDir, laneId);
-  if (!record) {
-    out(`Lane ${laneId} has no dispatch state: nothing to recover.`);
+  return withMemoryRootLock(rootDir, 'dispatch', async () => {
+    const removed = await removeClosedLaneState(rootDir, table);
+    for (const lane of removed) out(`Removed closed lane ${lane}'s dispatch state; its runs are in the history.`);
+    const record = await readDispatchRecord(rootDir, laneId);
+    if (!record) {
+      out(`Lane ${laneId} has no dispatch state: nothing to recover.`);
+      return { exitCode: 0 };
+    }
+    const recovered = await recoverLaneRun({ rootDir, laneId, table, hooks: deps.hooks ?? null });
+    if (recovered.live) {
+      out(`A dispatched run is live on lane ${laneId} (run ${latestRun(record).id}); nothing to recover.`);
+      return { exitCode: 0 };
+    }
+    if (recovered.reserved) {
+      out(recovered.reserved);
+      return { exitCode: 1 };
+    }
+    if (recovered.settled) {
+      out(recovered.settled.text);
+    } else {
+      out(`Lane ${laneId}'s runs have all recorded their end: nothing to recover.`);
+    }
+    // A dead holder's lock with nothing unsettled behind it is let go.
+    const lock = await dispatchLockState(rootDir, laneId, table);
+    if (lock.held && !lock.live && lock.record) {
+      await releaseDispatchLock({ filePath: path.join(rootDir, 'state', 'dispatch', laneId, 'lock.json'), record: lock.record });
+      out(`Released the dispatch lock that run ${lock.record.run_id} left behind.`);
+    }
     return { exitCode: 0 };
-  }
-  const recovered = await recoverLaneRun({ rootDir, laneId, table, record });
-  if (recovered.live) {
-    out(`A dispatched run is live on lane ${laneId} (run ${latestRun(record).id}); nothing to recover.`);
-    return { exitCode: 0 };
-  }
-  if (recovered.reserved) {
-    out(recovered.reserved);
-    return { exitCode: 1 };
-  }
-  if (recovered.settled) {
-    out(recovered.settled.text);
-  } else {
-    out(`Lane ${laneId}'s runs have all recorded their end: nothing to recover.`);
-  }
-  // A dead holder's lock with nothing unsettled behind it is let go.
-  const lock = await dispatchLockState(rootDir, laneId, table);
-  if (lock.held && !lock.live && lock.record) {
-    await releaseDispatchLock({ filePath: path.join(rootDir, 'state', 'dispatch', laneId, 'lock.json'), record: lock.record });
-    out(`Released the dispatch lock that run ${lock.record.run_id} left behind.`);
-  }
-  return { exitCode: 0 };
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -657,8 +683,9 @@ export function renderDispatchStop({ runId, laneId, kind, reason, last = '', den
   const lines = [`Run ${runId} on lane ${laneId} stopped: ${reason}`];
   if (note) lines.push(`Note: ${note}`);
   if (last) {
+    // Whole: the builder's question is its last message (D-425 item 6).
     lines.push('The builder\'s last message:');
-    lines.push(last.slice(0, 4000));
+    lines.push(last);
   }
   if (denials.length > 0) {
     lines.push(`Refused in the last turn (${denials.length}):`);
@@ -783,7 +810,9 @@ async function finishRun(ctx, stop, reported) {
   const record = { at, kind: stop.kind, reason: stop.reason, text };
   await ctx.save({ step: 'stopped', stops: [...(run.stops ?? []), record], reported_denials: reportedAll, ended: unfinished ? null : { at, kind: stop.kind } }).catch((error) => ctx.log(`the stop couldn't be recorded: ${error.message}`));
   if (!unfinished) {
-    await appendRunHistory(rootDir, { run_id: runId, lane: laneId, go_id: ctx.go.id, at, stop: stop.kind, reason: stop.reason, text, note: closed?.note ?? null }).catch((error) => ctx.log(`the history couldn't be written: ${error.message}`));
+    // Once only: a run whose end is recorded but whose history line is missing
+    // gets it from the next go or recovery (D-425 item 11).
+    await appendRunHistoryOnce(rootDir, { run_id: runId, lane: laneId, go_id: ctx.go.id, at, stop: stop.kind, reason: stop.reason, text, note: closed?.note ?? null }).catch((error) => ctx.log(`the history couldn't be written: ${error.message}; the next go or \`dispatch recover\` adds it`));
   }
   ctx.log(text);
   // A turn whose group may still be running keeps the lane and conversation
@@ -833,9 +862,16 @@ async function laneRuntimeEnv(rootDir, laneId) {
 async function ownerTextTurn(ctx) {
   const { rootDir, laneId, go, conversationId } = ctx;
   const first = go.kind === 'lane';
-  const input = first
-    ? await readFile(path.join(ctx.scratch, 'prompt.txt'))
-    : answerFrame({ text: await readFile(path.join(ctx.scratch, 'answer.txt'), 'utf8'), close: go.kind === 'close' });
+  // The run's copy is read once and checked against the digest its go
+  // recorded; these checked bytes are what the builder gets. A copy that
+  // changed after the go is never sent (D-424 item 2).
+  const raw = await readFile(path.join(ctx.scratch, first ? 'prompt.txt' : 'answer.txt'));
+  const expected = first ? go.prompt?.sha256 : go.text?.sha256;
+  const actual = sha256(raw);
+  if (!expected || actual !== expected) {
+    throw new DispatchStop('refused', `the run's copy of the ${first ? 'prompt' : 'owner\'s text'} has SHA-256 ${actual}, not the ${expected ?? '(none)'} its go recorded, so it changed after the go and nothing was sent to the builder. Give the go again.`); // D-424 item 2
+  }
+  const input = first ? raw : answerFrame({ text: raw.toString('utf8'), close: go.kind === 'close' });
   const laneDir = laneDirOf(rootDir, laneId);
   const lanesBefore = await activeLaneIds(rootDir);
   const markBefore = await readReadyMark(laneDir).catch(() => null);
@@ -916,14 +952,23 @@ async function ownerTextTurn(ctx) {
   }
   const last = lastMessage(stream);
   const denials = Array.isArray(stream.result?.permission_denials) ? stream.result.permission_denials : [];
+  // Refusals the floor deny list covers are a step out of bounds in every
+  // dispatched turn, a close go's included (D-425 items 5 and 6).
+  const outOfBounds = denials.filter((denial) => denialMatchesDenyList(denial, DISPATCH_FLOOR_DENY_LIST));
+  const floorReason = () => `the builder's turn tried ${outOfBounds.length === 1 ? 'a step' : `${outOfBounds.length} steps`} outside its bounds, refused by the floor deny list (first: ${describeDenial(outOfBounds[0])})`;
 
   // The close go: its turn may close the lane, and the run then ends.
   const open = await laneIsOpen(rootDir, laneId);
   if (go.kind === 'close') {
     if (!open) {
       const closed = await readClosedMark(rootDir, laneId);
-      return { stop: new DispatchStop('closed', `lane ${laneId} closed in the close go's turn${closed?.note ? `; its note is ${closed.note}` : ''}.`, { closed, last }) };
+      const where = closed?.note ? `; its note is ${closed.note}` : '';
+      if (outOfBounds.length > 0) {
+        return { stop: new DispatchStop('refusal', `lane ${laneId} closed in the close go's turn${where}, but ${floorReason()}.`, { closed, last, denials }) };
+      }
+      return { stop: new DispatchStop('closed', `lane ${laneId} closed in the close go's turn${where}.`, { closed, last }), reported: denials };
     }
+    if (outOfBounds.length > 0) throw new DispatchStop('refusal', `${floorReason()}, and lane ${laneId} is still open.`, { last, denials });
     return { stop: new DispatchStop('builder-question', `the close go's turn ended with lane ${laneId} still open.`, { last, denials }) };
   }
   if (!open) {
@@ -941,9 +986,8 @@ async function ownerTextTurn(ctx) {
   // Refusals (D-425 item 6): one the floor deny list covers stops the run;
   // any other, in a turn that finished with its response and a new mark, is
   // reported and the run goes on; in a turn that didn't, it stops the run.
-  const outOfBounds = denials.filter((denial) => denialMatchesDenyList(denial, DISPATCH_FLOOR_DENY_LIST));
   if (outOfBounds.length > 0) {
-    throw new DispatchStop('refusal', `the builder's turn tried ${outOfBounds.length === 1 ? 'a step' : `${outOfBounds.length} steps`} outside its bounds, refused by the floor deny list (first: ${describeDenial(outOfBounds[0])}).`, { last, denials });
+    throw new DispatchStop('refusal', `${floorReason()}.`, { last, denials });
   }
   const waitingAfter = await waitingFindings(rootDir, laneId);
   const finished = newMark && waitingAfter.length === 0 && waitingBefore.every((id) => !waitingAfter.includes(id));

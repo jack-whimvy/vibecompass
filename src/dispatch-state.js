@@ -269,6 +269,45 @@ export async function appendRunHistory(rootDir, entry) {
   await appendFile(historyPath(rootDir), `${JSON.stringify(entry)}\n`, 'utf8');
 }
 
+/**
+ * Appends a run's history entry unless one for that run is already there,
+ * under the memory-root lock, so a retry after either write leaves exactly
+ * one entry. Returns whether it appended.
+ */
+export async function appendRunHistoryOnce(rootDir, entry) {
+  return withMemoryRootLock(rootDir, 'dispatch', async () => {
+    if ((await readRunHistory(rootDir, entry.run_id)).length > 0) return false;
+    await appendRunHistory(rootDir, entry);
+    return true;
+  });
+}
+
+/** The history entry an ended run's record gives: its last stop. */
+export function historyEntryFor(laneId, run) {
+  const stop = run.stops?.at(-1) ?? null;
+  return { run_id: run.id, lane: laneId, go_id: run.go_id, at: run.ended?.at ?? stop?.at ?? new Date().toISOString(), stop: run.ended?.kind ?? stop?.kind ?? 'interrupted', reason: stop?.reason ?? null, text: stop?.text ?? null, note: stop?.note ?? null };
+}
+
+/**
+ * Adds the history entry of every ended run in the lane's record that lacks
+ * one: a run that recorded its end and stopped before its history line was
+ * written gets it here (D-425 item 11). Returns the run ids it added.
+ */
+export async function reconcileRunHistory(rootDir, laneId) {
+  return withMemoryRootLock(rootDir, 'dispatch', async () => {
+    const record = await readDispatchRecord(rootDir, laneId).catch(() => null);
+    if (!record) return [];
+    const added = [];
+    const present = new Set((await readRunHistory(rootDir)).map((entry) => entry.run_id));
+    for (const run of record.runs) {
+      if (!run.ended || present.has(run.id)) continue;
+      await appendRunHistory(rootDir, historyEntryFor(laneId, run));
+      added.push(run.id);
+    }
+    return added;
+  });
+}
+
 /** The history entries for a run id, oldest first. A line that doesn't parse is skipped. */
 export async function readRunHistory(rootDir, runId = null) {
   let source;
@@ -345,6 +384,10 @@ export async function laneIsOpen(rootDir, laneId) {
  * Returns the lanes removed.
  */
 export async function removeClosedLaneState(rootDir, table, { except = null } = {}) {
+  return withMemoryRootLock(rootDir, 'dispatch', () => removeClosedLaneStateLocked(rootDir, table, { except }));
+}
+
+async function removeClosedLaneStateLocked(rootDir, table, { except = null } = {}) {
   const removed = [];
   for (const laneId of await listDispatchedLanes(rootDir)) {
     if (laneId === except || (await laneIsOpen(rootDir, laneId))) continue;
@@ -358,6 +401,7 @@ export async function removeClosedLaneState(rootDir, table, { except = null } = 
       continue;
     }
     if (!record || record.runs.some((run) => !run.ended)) continue;
+    await reconcileRunHistory(rootDir, laneId);
     const history = await readRunHistory(rootDir);
     const recorded = new Set(history.map((entry) => entry.run_id));
     if (record.runs.some((run) => !recorded.has(run.id))) continue;

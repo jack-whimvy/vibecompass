@@ -313,6 +313,8 @@ export async function runCli(argv, io = createDefaultIo(), runtime = {}) {
       supportedReviewerVersions: runtime.supportedReviewerVersions,
       userInfo: runtime.userInfo,
       pollMs: runtime.dispatchPollMs,
+      // A test seam for the recovery's serialization.
+      hooks: runtime.dispatchHooks,
     };
     const options = { ...parsed.options, ...(runtime.cwd ? { cwd: runtime.cwd } : {}) };
     if (action === 'wait') return (await runDispatchWait(options, deps)).exitCode;
