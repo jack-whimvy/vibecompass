@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { writeFileAtomic } from './relay-mark.js';
-import { inspectProcessGroup, lockHolderAlive, processStartTime } from './relay-state.js';
+import { findMarkedProcesses, inspectProcessGroup, lockHolderAlive, processStartTime, readRelayState, turnUnfinished, writeUnfinished } from './relay-state.js';
 import { withMemoryRootLock } from './serialization.js';
 
 // D-425 item 11: a dispatched run's state lives under the memory root's
@@ -247,18 +247,60 @@ export function dispatchTurnUnfinished(run) {
  *   read, or the turn was recorded without a process and something carrying
  *   its id may still run; nothing may take the lane.
  */
-export async function inspectStoppedRun(run, table) {
+export async function inspectStoppedRun(run, table, { settleTurnId = null } = {}) {
   if (!run) return { state: 'ended', reason: 'no run' };
   if (run.ended) return { state: 'ended', reason: 'the run recorded its end' };
   if (!dispatchTurnUnfinished(run)) return { state: 'settleable', reason: 'no turn was running', partial: false };
   const turn = run.turn;
   if (!turn.pgid) {
-    return { state: 'reserved', reason: `its ${turn.kind} turn, started ${turn.started_at ?? 'at an unknown time'}, was never recorded with its process, so its process group can't be inspected`, unrecorded: true };
+    // Recorded before its process and never with it: the prompt goes out only
+    // after that record, so no model turn ran. The turn's own processes carry
+    // its id in their environment; any found, or a process table that can't
+    // be read, keeps the lane reserved. With none found, a program the turn
+    // started that shows no environment can't be ruled out, so the owner
+    // settles it by naming the turn (pass 2, R2.2).
+    const marker = `${run.id}/${turn.id}`;
+    const found = await findMarkedProcesses(table, marker, 'VIBECOMPASS_DISPATCH_TURN');
+    const head = `its ${turn.kind} turn ${turn.id}, started ${turn.started_at ?? 'at an unknown time'}, was never recorded with its process, so its prompt was never sent and no model turn ran`;
+    if (!found.ok) return { state: 'reserved', reason: `${head}, and the processes carrying its id couldn't be looked for (${found.reason})` };
+    const seen = [...found.verified, ...found.ambiguous];
+    if (seen.length > 0) {
+      return { state: 'reserved', reason: `${head}, and ${seen.length === 1 ? 'a process names' : `${seen.length} processes name`} its id (VIBECOMPASS_DISPATCH_TURN=${marker}): ${seen.map((row) => `process ${row.pid}${row.command ? ` (${row.command})` : ''}`).join('; ')}` };
+    }
+    if (settleTurnId === turn.id) return { state: 'settleable', reason: 'no process carries its id, and the owner settled it', partial: false, settledByOwner: true };
+    return { state: 'reserved', reason: `${head}. No running process carries its id, but a program it started that shows no environment can't be ruled out`, ownerSettle: turn.id };
   }
   const group = await inspectProcessGroup(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at });
   if (group.state === 'ended') return { state: 'settleable', reason: group.reason, partial: Boolean(turn.prompt_sent) };
   const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
   return { state: 'reserved', reason: `its ${turn.kind} turn is ${group.state === 'active' ? 'still running' : 'uncertain'} (${group.reason}${listed ? `: ${listed}` : ''})` };
+}
+
+/**
+ * The relay's turn and write inside a dispatched run, from the lane's
+ * relay.json (pass 2, R2.1): the run's own record names only the turn that
+ * carried the owner's text, so a relayed turn that outlives the run's process
+ * is found here. `reserved` while that turn's group is active, uncertain, or
+ * was never recorded, or while a relayed write has no end state; `clear`
+ * otherwise. The relay's own recovery (`review-relay --recover`) reports and
+ * settles them, without a signal.
+ */
+export async function inspectEmbeddedRelay({ rootDir, laneId, runId, table }) {
+  let state;
+  try {
+    state = await readRelayState(path.join(rootDir, 'sessions', 'active', laneId));
+  } catch (error) {
+    return { state: 'reserved', reason: `the lane's relay state can't be read (${error.message})` };
+  }
+  if (!state || state.run?.go?.dispatch_run !== runId) return { state: 'clear', reason: null };
+  if (writeUnfinished(state)) return { state: 'reserved', reason: `the relay inside it left write ${state.write.id} with no end state` };
+  if (!turnUnfinished(state)) return { state: 'clear', reason: null };
+  const turn = state.turn;
+  if (!turn.pgid) return { state: 'reserved', reason: `the relay inside it left its ${turn.role} turn for pass ${turn.pass} recorded without its process` };
+  const group = await inspectProcessGroup(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at });
+  if (group.state === 'ended') return { state: 'clear', reason: `the relay's ${turn.role} turn for pass ${turn.pass} has ended (${group.reason}); the relay's next run reports it as possibly partial`, endedUnreported: true };
+  const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
+  return { state: 'reserved', reason: `the relay inside it has its ${turn.role} turn for pass ${turn.pass} ${group.state === 'active' ? 'still running' : 'uncertain'} (${group.reason}${listed ? `: ${listed}` : ''})` };
 }
 
 // ---------------------------------------------------------------------------

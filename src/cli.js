@@ -1937,6 +1937,9 @@ function parseDispatchArgs(argv) {
       case '--timeout':
         parsed.timeout = value;
         break;
+      case '--settle':
+        parsed.settle = value;
+        break;
       default:
         throw new Error(`Unknown flag "${token}".`);
     }
@@ -1945,7 +1948,7 @@ function parseDispatchArgs(argv) {
     start: ['rootDir', 'sessionId', 'promptFile', 'sha256', 'mode', 'reviewer', 'reviewerModel', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
     answer: ['rootDir', 'sessionId', 'text', 'close', 'mode', 'reviewer', 'reviewerModel', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
     wait: ['rootDir', 'runId', 'timeout'],
-    recover: ['rootDir', 'sessionId'],
+    recover: ['rootDir', 'sessionId', 'settle'],
     'ask-rules': ['rootDir'],
   }[action];
   for (const key of Object.keys(parsed)) {
@@ -4242,6 +4245,7 @@ function usageText() {
     '                                        The relay\'s turn limits inside the run (defaults 45 and 60)',
     '  wait <run-id> [--timeout <minutes>]  Read-only: block until the run stops, then print the stop; a run that ended prints its last stop from the run history',
     '  recover --session <lane-id>          Inspect a run that stopped without recording its end and settle it; never signals, never starts a turn',
+    '  recover … --settle <turn-id>         The owner settles a turn recorded without its process once no process carries its id (its prompt was never sent)',
     '  ask-rules                            Print the ask rules (Bash(*review-relay*) and one per go spelling) for you to add to your own settings',
     '                                        Each go checks first (the digest, Claude Code 2.1.330 or later, the lane, any live run), records the go, then starts the run detached and',
     '                                        prints its id. Each stop prints the reason, the builder\'s last message, refusals, open findings, and the choices, each with its exact go',

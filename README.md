@@ -498,7 +498,9 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
   `list-sessions` shows the stage.
 - **Close.** `close-session` refuses while a dispatched run is live or left a
   run unsettled (`dispatch recover --session <lane-id>` settles it, and never
-  sends a signal). Only the live turn of your close go may close the lane: its
+  sends a signal; it also waits for a relayed turn inside the run, and a turn
+  recorded before its process is settled by you with `--settle <turn-id>` once
+  no process carries its id). Only the live turn of your close go may close the lane: its
   marker, the run's record, and its chain of parent processes must all match.
   The note's `## Review` gains a `Go:` line for each go, naming its run; a lane
   never dispatched gets none.

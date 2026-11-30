@@ -688,3 +688,93 @@ test('the role text says who gives a go and what a dispatched builder does, with
   assert.match(manager, /In a dispatched lane, read the note's `Go:` lines with the `Passes:` line\./);
   assert.doesNotMatch(context + manager, /\bD-\d{3}\b/);
 });
+
+// Review pass 2's findings.
+
+test('a lane closed by hand while an ended run lacks its history line keeps that run\'s stop for the wait (pass 2, R1.3)', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)], lastText: 'Opened, nothing more.' }] } });
+  const runId = s.runIdOf(await s.start());
+  await s.wait(runId);
+  // As if the run stopped between recording its end and writing its line.
+  await writeFile(path.join(s.ws.rootDir, 'state', 'dispatch', 'history.jsonl'), '', 'utf8');
+  const { writeReviewLog } = await import('./fixtures/relay-fixtures.js');
+  await writeReviewLog({ wipPath: path.join(s.lane.laneDir, 'wip.md') }, ['- pass 1 | 2026-11-29 10:00 PST | Codex (GPT-6) | the diff | no findings']);
+  const closed = await s.cli(['close-session', '--root', s.ws.rootDir, '--session', s.laneId, '--title', 'Closed by hand', '--completed', 'x', '--next-step', 'y', '--architecture-docs', 'not-needed', '--decision-log', 'not-needed', '--session-maintenance', 'not-needed']);
+  assert.equal(closed.code, 0, closed.error?.message);
+  assert.equal(existsSync(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId)), false);
+  assert.equal((await readRunHistory(s.ws.rootDir, runId)).length, 1);
+  const late = await s.wait(runId);
+  assert.match(late.out, /The builder's last message:\nOpened, nothing more\./);
+});
+
+test('a relayed builder turn that outlives the run keeps the lane and conversation reserved until it ends and is settled (pass 2, R2.1)', async (t) => {
+  const s = await setup(t);
+  const release = path.join(s.ws.tempDir, 'release-relayed');
+  await s.standin.setScenario({
+    codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING }, { answer: CONFIRM_R11 }] },
+    claude: { version: '2.1.330', builderTurns: [
+      { actions: [startLane(s.ws, s.laneId), setHandoff('Ready.'), markReady()] },
+      { waitFor: release, actions: respondR11(s.ws) },
+    ] },
+  });
+  const runId = s.runIdOf(await s.start(['--reviewer-model', 'gpt-test']));
+  const relayPath = path.join(s.lane.laneDir, 'relay.json');
+  let relay = null;
+  for (let index = 0; index < 300; index += 1) {
+    relay = existsSync(relayPath) ? JSON.parse(await readFile(relayPath, 'utf8')) : null;
+    if (relay?.step === 'builder-turn' && relay.turn?.pgid) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(relay?.step, 'builder-turn', 'the relayed builder turn started');
+  process.kill((await s.record()).runs[0].runner.pid, 'SIGKILL');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const refused = await s.answer('Something else.');
+  assert.match(refused.error?.message ?? '', new RegExp(`dispatch answer is refused: run ${runId} on lane disp-lane stopped without recording its end, and the relay inside it has its builder turn for pass 1 still running`));
+  const reserved = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
+  assert.equal(reserved.code, 1);
+  assert.match(reserved.out, /The lane and its conversation stay reserved, and nothing sends a signal: let that turn finish, or stop its processes, then run `.+ review-relay --root .+ --session disp-lane --recover`/);
+  assert.equal((await s.record()).runs.length, 1, 'nothing of the refused go was recorded');
+  await writeFile(release, 'go', 'utf8');
+  for (let index = 0; index < 200; index += 1) {
+    const builders = (await s.standin.calls()).filter((call) => call.action === 'mark-ready');
+    if (builders.length >= 2) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  await new Promise((resolve) => setTimeout(resolve, 500));
+  const settled = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
+  assert.equal(settled.code, 0, settled.out);
+  assert.match(settled.out, new RegExp(`Run ${runId} on lane disp-lane stopped: `));
+  assert.equal((await s.record()).runs[0].ended.kind, 'interrupted');
+});
+
+test('a turn recorded without its process stays reserved while a process carries its id, and the owner settles it by naming the turn (pass 2, R2.2)', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)] }, { lastText: 'Answered.' }] } });
+  await s.wait(s.runIdOf(await s.start()));
+  const pid = await deadPid();
+  const record = await s.record();
+  const run = { id: 'feed00000001', go_id: record.gos[0].id, recorded_at: new Date().toISOString(), started_at: new Date().toISOString(), runner: { pid, process_started_at: 'Thu Jan  1 00:00:00 1970' }, step: 'builder-turn', turn: { id: 'beef00000001', kind: 'answer', pid: null, pgid: null, process_started_at: null, prompt_sent: false, started_at: new Date().toISOString(), ended: null }, turns: [], stops: [], ended: null };
+  await saveDispatchRecord(s.ws.rootDir, s.laneId, { ...record, runs: [...record.runs, run] });
+  const recover = (extra = []) => s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId, ...extra]);
+  const first = await recover();
+  assert.equal(first.code, 1);
+  assert.match(first.out, /its answer turn beef00000001, .* was never recorded with its process, so its prompt was never sent and no model turn ran\. No running process carries its id, but a program it started that shows no environment can't be ruled out\. The lane stays reserved until you settle that turn: `.+ dispatch recover --root .+ --session disp-lane --settle beef00000001`/);
+  // A process carrying the turn's id keeps it reserved, even with the owner's settle.
+  const { spawn } = await import('node:child_process');
+  const holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { env: { ...process.env, VIBECOMPASS_DISPATCH_TURN: 'feed00000001/beef00000001' }, stdio: 'ignore' });
+  t.after(() => { try { holder.kill('SIGKILL'); } catch {} });
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const held = await recover(['--settle', 'beef00000001']);
+  assert.equal(held.code, 1);
+  assert.match(held.out, new RegExp(`a process names its id \\(VIBECOMPASS_DISPATCH_TURN=feed00000001/beef00000001\\): process ${holder.pid}`));
+  holder.kill('SIGKILL');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal((await recover(['--settle', 'aaaa00000000'])).code, 1, 'settling another turn settles nothing');
+  const settled = await recover(['--settle', 'beef00000001']);
+  assert.equal(settled.code, 0, settled.out);
+  assert.match(settled.out, /Run feed00000001 on lane disp-lane stopped: the run's process stopped during its answer turn, whose process group has ended \(no process carries its id, and the owner settled it\); the turn got no prompt, so no model turn ran/);
+  assert.equal((await s.record()).runs.find((item) => item.id === 'feed00000001').turn.ended.how, 'prompt never sent; settled by the owner');
+  const next = await s.answer('Carry on.');
+  await s.wait(s.runIdOf(next));
+});

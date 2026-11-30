@@ -21,7 +21,10 @@ package's installed text, command output, and help do.
   marks a round, in the same run, up to the cap. `dispatch wait <run-id>` only
   reads: it blocks until the run stops and prints the stop, from the run
   history after a closed lane's state is gone. `dispatch recover` settles a run
-  that stopped without recording its end, and never sends a signal.
+  that stopped without recording its end, and never sends a signal: a relayed
+  turn inside it keeps the lane reserved until it ends, and a turn recorded
+  before its process is settled by the owner with `--settle <turn-id>` once no
+  process carries its id.
   `dispatch ask-rules` prints the ask rules for the owner to add.
 - **The builder's turns** pass `--permission-mode <mode> --permission-prompts
   none --output-format stream-json --verbose` (`auto` by default), drop the

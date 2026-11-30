@@ -47,7 +47,7 @@ import {
 import { PACKAGE_VERSION } from './version.js';
 import { computeLaneStage, laneHasRelayFiles, renderStage } from './relay-stage.js';
 import { createProcessTable, inspectRelayForClose, readRelayState, readRelayView, removeConversationLockForLane } from './relay-state.js';
-import { inspectDispatchForClose, laneDispatchDir, readDispatchView, renderGoLines, writeClosedMark } from './dispatch-state.js';
+import { inspectDispatchForClose, laneDispatchDir, readDispatchView, reconcileRunHistory, renderGoLines, writeClosedMark } from './dispatch-state.js';
 import { formatRecordTime } from './relay-record.js';
 import { cliSpelling, shellWord } from './relay-adapters.js';
 import { formatPlanTaskRef, resolvePlanTaskRefs, splitPlanTaskRef } from './plan-tasks.js';
@@ -689,6 +689,9 @@ async function closeProjectSessionLocked(normalized, options, markerContext) {
   if (sessionId && dispatchCheck.closeGo) {
     await writeClosedMark(normalized.rootDir, sessionId, { note: sessionRelativePath, run_id: dispatchCheck.closeGo.run.id });
   } else if (sessionId && dispatchCheck.record) {
+    // Every ended run's history line first: the folder going is the record's
+    // only copy otherwise (pass 2, R1.3).
+    await reconcileRunHistory(normalized.rootDir, sessionId);
     await rm(laneDispatchDir(normalized.rootDir, sessionId), { recursive: true, force: true });
   }
 

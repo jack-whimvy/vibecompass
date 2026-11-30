@@ -449,7 +449,10 @@ async function deadConversationLockReleasable(record) {
   } catch {
     return { ok: false, reason: `lane ${record.lane}'s relay state can't be read` };
   }
-  if (state && state.run?.id === record.run_id && turnUnfinished(state)) {
+  // A dispatched run's relay records its own run id and names the dispatched
+  // run in its go: that run's lock covers the relay's turn too (pass 2, R2.1).
+  const sameRun = state && (state.run?.id === record.run_id || state.run?.go?.dispatch_run === record.run_id);
+  if (sameRun && turnUnfinished(state)) {
     return { ok: false, reason: `run ${record.run_id} on lane ${record.lane} left a turn unfinished; run \`${relayCommand({ laneId: record.lane, rootDir: record.root }, ['--recover'])}\` there` };
   }
   return { ok: true, reason: `run ${record.run_id} on lane ${record.lane} has ended` };
