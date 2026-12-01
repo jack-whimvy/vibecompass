@@ -168,6 +168,9 @@ export async function runCli(argv, io = createDefaultIo(), runtime = {}) {
     const result = await startProjectSession({
       ...parsed.options,
       ...(runtime.cwd ? { cwd: runtime.cwd } : {}),
+      // The dispatch check reads the caller's turn marker (pass 7, R7.1).
+      env: runtime.env ?? process.env,
+      ...(runtime.relayProcessTable ? { relayProcessTable: runtime.relayProcessTable } : {}),
     });
     io.stdout.write(`Started session ${result.sessionDate}-${result.sessionNumber}\n`);
     io.stdout.write(`Role: ${result.role}\n`);

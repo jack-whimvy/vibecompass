@@ -509,7 +509,8 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
   its turn closed the lane is recovered as closed: the stop names the note,
   the history keeps it, and an answer to that lane is refused. `start-session`
   reusing a closed lane's id takes that lane's dispatch state first, so the new
-  lane inherits no builder conversation.
+  lane inherits no builder conversation, and it won't open the id of a lane
+  start whose builder hasn't opened its lane: only that run's live turn does.
   The note's `## Review` gains a `Go:` line for each go, naming its run; a lane
   never dispatched gets none.
 - **Founder-only steps** stay yours: the builder prepares the exact command and

@@ -32,7 +32,8 @@ package's installed text, command output, and help do.
   its turn closed the lane is recovered as closed, with its note, and an
   answer to that lane is refused. `start-session` reusing a closed lane's id
   takes that lane's dispatch state first, so the new lane inherits no builder
-  conversation.
+  conversation, and refuses the id of a lane start whose builder hasn't opened
+  its lane unless it runs in that run's live turn, bound as a close go's is.
   `dispatch ask-rules` prints the ask rules for the owner to add.
 - **The builder's turns** pass `--permission-mode <mode> --permission-prompts
   none --output-format stream-json --verbose` (`auto` by default), drop the

@@ -47,7 +47,7 @@ import {
 import { PACKAGE_VERSION } from './version.js';
 import { computeLaneStage, laneHasRelayFiles, renderStage } from './relay-stage.js';
 import { createProcessTable, inspectRelayForClose, readRelayState, readRelayView, removeConversationLockForLane } from './relay-state.js';
-import { clearClosedLaneStateForStart, inspectDispatchForClose, laneDispatchDir, readDispatchView, reconcileRunHistory, renderGoLines, writeClosedMark } from './dispatch-state.js';
+import { inspectDispatchForClose, inspectDispatchForStart, laneDispatchDir, readDispatchView, reconcileRunHistory, renderGoLines, writeClosedMark } from './dispatch-state.js';
 import { formatRecordTime } from './relay-record.js';
 import { cliSpelling, shellWord } from './relay-adapters.js';
 import { formatPlanTaskRef, resolvePlanTaskRefs, splitPlanTaskRef } from './plan-tasks.js';
@@ -314,12 +314,14 @@ async function startProjectSessionLocked(normalized, options, markerContext, ups
     }
   }
 
-  // A lane id whose last lane a dispatched close go closed: that lane's
-  // dispatch state goes first, after every other check, or the new lane would
-  // inherit its builder conversation (pass 6, R6.1).
-  const dispatchRefusal = await clearClosedLaneStateForStart({
+  // A lane id with dispatch state, after every other check: a closed lane's
+  // state goes first (pass 6, R6.1), and a dispatched lane start's id opens
+  // only from that run's live turn (pass 7, R7.1), so no lane inherits or
+  // takes another's builder conversation.
+  const dispatchRefusal = await inspectDispatchForStart({
     rootDir: normalized.rootDir,
     laneId: sessionId,
+    env: options?.env ?? process.env,
     table: options?.relayProcessTable ?? createProcessTable(),
     recover: `${cliSpelling()} dispatch recover --root ${shellWord(normalized.rootDir)} --session ${shellWord(sessionId)}`,
   });

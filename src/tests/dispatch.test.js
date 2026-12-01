@@ -1133,3 +1133,47 @@ test('start-session reusing a lane id a dispatched close go closed takes the old
   assert.equal(later.error, null, later.error?.message);
   assert.equal(existsSync(stateDir(l, 'live-lane')), false);
 });
+
+test('start-session can\'t take the id of a dispatched lane start whose builder hasn\'t opened the lane: only a live turn of its run opens it (pass 7, R7.1)', async (t) => {
+  const byHand = (s, env = s.standin.env) => s.cli(['start-session', '--root', s.ws.rootDir, '--id', s.laneId, '--working-on', 'Opened by hand.', '--no-brief'], { env });
+  const opened = (s) => existsSync(path.join(s.lane.laneDir, 'session.yaml'));
+
+  // While the lane start's first turn runs, before it opens the lane.
+  const s = await setup(t);
+  const release = path.join(s.ws.tempDir, 'release-open');
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ waitFor: release, actions: [startLane(s.ws, s.laneId)], lastText: 'Opened.' }] } });
+  const runId = s.runIdOf(await s.start());
+  let run;
+  for (let index = 0; index < 200; index += 1) {
+    run = (await s.record()).runs[0];
+    if (run.turn?.pid && run.turn.process_started_at) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  const refused = await byHand(s);
+  assert.match(refused.error?.message ?? '', new RegExp(`^start-session is refused: lane id disp-lane belongs to a dispatched lane start whose builder conversation opens the lane, and its run ${runId} hasn't recorded its end\\. Only that builder's turn opens it, so the lane keeps its gos and conversation: wait for the run's stop, then answer the builder with \`dispatch answer\` or give a new \`dispatch start\`, or start the lane under another id\\.$`));
+  assert.equal(opened(s), false, 'nothing was opened');
+  // The turn's marker, from a process outside the turn, isn't the turn.
+  const marked = await byHand(s, { ...s.standin.env, VIBECOMPASS_DISPATCH_TURN: `${runId}/${run.turn.id}` });
+  assert.match(marked.error?.message ?? '', new RegExp(`^start-session is refused: lane id disp-lane belongs to a dispatched lane start, and this process's chain of parents doesn't reach the turn's process ${run.turn.pid}, so this isn't run ${runId}'s turn\\.`));
+  assert.equal(opened(s), false);
+  await writeFile(release, 'go', 'utf8');
+  const stop = await s.wait(runId);
+  assert.match(stop.out, /The builder's last message:\nOpened\./);
+  assert.ok(opened(s), 'the dispatched turn opened the lane');
+  assert.equal((await s.standin.calls()).find((call) => call.action === 'run' && call.argv[1] === 'start-session').status, 0);
+
+  // After a lane start whose first turn opened no lane: still the dispatch's
+  // id, and an answer's turn opens it in the same conversation.
+  const n = await setup(t, { laneId: 'late-lane' });
+  await n.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ lastText: 'Which plan?' }, { actions: [startLane(n.ws, 'late-lane')], lastText: 'Opened now.' }] } });
+  const firstRun = n.runIdOf(await n.start());
+  assert.match((await n.wait(firstRun)).out, /the first turn ended with lane late-lane not open/);
+  const late = await byHand(n);
+  assert.match(late.error?.message ?? '', new RegExp(`^start-session is refused: lane id late-lane belongs to a dispatched lane start whose builder conversation opens the lane, and its last run, ${firstRun}, stopped \\(lane\\) with the lane unopened\\. Only that builder's turn opens it, so the lane keeps its gos and conversation: answer the builder`));
+  assert.equal(opened(n), false);
+  const conversation = (await n.record()).conversation_id;
+  const answerRun = n.runIdOf(await n.answer('Use the plan in the prompt, and open the lane.'));
+  assert.match((await n.wait(answerRun)).out, /The builder's last message:\nOpened now\./);
+  assert.ok(opened(n), 'the answer\'s turn opened the lane');
+  assert.equal((await n.record()).conversation_id, conversation);
+});
