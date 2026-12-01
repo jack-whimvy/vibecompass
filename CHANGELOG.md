@@ -30,7 +30,9 @@ package's installed text, command output, and help do.
   process carries its id. Until then the lane's conversation stays locked, and
   a relay in a terminal refuses the lane. A close go's run that stopped after
   its turn closed the lane is recovered as closed, with its note, and an
-  answer to that lane is refused.
+  answer to that lane is refused. `start-session` reusing a closed lane's id
+  takes that lane's dispatch state first, so the new lane inherits no builder
+  conversation.
   `dispatch ask-rules` prints the ask rules for the owner to add.
 - **The builder's turns** pass `--permission-mode <mode> --permission-prompts
   none --output-format stream-json --verbose` (`auto` by default), drop the

@@ -473,10 +473,10 @@ export async function removeClosedLaneState(rootDir, table, { except = null } = 
   return withMemoryRootLock(rootDir, 'dispatch', () => removeClosedLaneStateLocked(rootDir, table, { except }));
 }
 
-async function removeClosedLaneStateLocked(rootDir, table, { except = null } = {}) {
+async function removeClosedLaneStateLocked(rootDir, table, { except = null, only = null } = {}) {
   const removed = [];
   for (const laneId of await listDispatchedLanes(rootDir)) {
-    if (laneId === except || (await laneIsOpen(rootDir, laneId))) continue;
+    if (laneId === except || (only && laneId !== only) || (await laneIsOpen(rootDir, laneId))) continue;
     if (!(await exists(closedMarkPath(rootDir, laneId)))) continue;
     const lock = await dispatchLockState(rootDir, laneId, table);
     if (lock.live) continue;
@@ -495,6 +495,37 @@ async function removeClosedLaneStateLocked(rootDir, table, { except = null } = {
     removed.push(laneId);
   }
   return removed;
+}
+
+/**
+ * start-session and a lane id whose last lane a dispatched close go closed:
+ * that lane's dispatch state goes before the new lane opens, or the new lane
+ * would inherit its builder conversation and a dispatch answer would reach it
+ * (pass 6, R6.1). The state is the closed lane's when close-session's mark
+ * names a run in the record. While a run of it hasn't recorded its end or
+ * still holds its lock, the new lane is refused. Returns the refusal or null.
+ */
+export async function clearClosedLaneStateForStart({ rootDir, laneId, table, recover }) {
+  return withMemoryRootLock(rootDir, 'dispatch', async () => {
+    const mark = await readClosedMark(rootDir, laneId);
+    if (!mark) return null;
+    let record;
+    try {
+      record = await readDispatchRecord(rootDir, laneId);
+    } catch (error) {
+      return `lane ${laneId} was closed by a dispatched close go, and its dispatch record can't be read (${error.message}), so a new lane under this id could inherit its builder conversation. Move state/dispatch/${laneId} aside, then start the lane again.`;
+    }
+    if (!record || !findRun(record, mark.run_id)) return null;
+    if ((await removeClosedLaneStateLocked(rootDir, table, { only: laneId })).includes(laneId)) return null;
+    const unended = record.runs.find((run) => !run.ended);
+    const lock = await dispatchLockState(rootDir, laneId, table);
+    const why = unended
+      ? `its run ${unended.id} hasn't recorded its end`
+      : lock.live
+        ? `its run ${lock.record?.run_id ?? 'unknown'} still holds the dispatch lock`
+        : 'its runs\' history lines couldn\'t be written';
+    return `lane ${laneId} was closed by a dispatched close go (run ${mark.run_id}), and its dispatch state can't go yet: ${why}. A new lane under this id would inherit its builder conversation. Wait for that run's stop, or run \`${recover}\` once its process is gone, then start the lane again.`;
+  });
 }
 
 // ---------------------------------------------------------------------------

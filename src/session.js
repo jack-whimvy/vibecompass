@@ -47,7 +47,7 @@ import {
 import { PACKAGE_VERSION } from './version.js';
 import { computeLaneStage, laneHasRelayFiles, renderStage } from './relay-stage.js';
 import { createProcessTable, inspectRelayForClose, readRelayState, readRelayView, removeConversationLockForLane } from './relay-state.js';
-import { inspectDispatchForClose, laneDispatchDir, readDispatchView, reconcileRunHistory, renderGoLines, writeClosedMark } from './dispatch-state.js';
+import { clearClosedLaneStateForStart, inspectDispatchForClose, laneDispatchDir, readDispatchView, reconcileRunHistory, renderGoLines, writeClosedMark } from './dispatch-state.js';
 import { formatRecordTime } from './relay-record.js';
 import { cliSpelling, shellWord } from './relay-adapters.js';
 import { formatPlanTaskRef, resolvePlanTaskRefs, splitPlanTaskRef } from './plan-tasks.js';
@@ -312,6 +312,19 @@ async function startProjectSessionLocked(normalized, options, markerContext, ups
     for (const plan of preflight.repoPlans) {
       baseRevisionCapture.baseRevisions[plan.repoId] = plan.baseRevision;
     }
+  }
+
+  // A lane id whose last lane a dispatched close go closed: that lane's
+  // dispatch state goes first, after every other check, or the new lane would
+  // inherit its builder conversation (pass 6, R6.1).
+  const dispatchRefusal = await clearClosedLaneStateForStart({
+    rootDir: normalized.rootDir,
+    laneId: sessionId,
+    table: options?.relayProcessTable ?? createProcessTable(),
+    recover: `${cliSpelling()} dispatch recover --root ${shellWord(normalized.rootDir)} --session ${shellWord(sessionId)}`,
+  });
+  if (dispatchRefusal) {
+    throw new Error(`start-session is refused: ${dispatchRefusal}`);
   }
 
   const nextSessionNumber = await getNextSessionNumber(normalized.sessionsDir, sessionDate);
