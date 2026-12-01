@@ -708,7 +708,7 @@ test('a lane closed by hand while an ended run lacks its history line keeps that
   assert.match(late.out, /The builder's last message:\nOpened, nothing more\./);
 });
 
-test('a relayed builder turn that outlives the run keeps the lane and conversation reserved until it ends and is settled (pass 2, R2.1)', async (t) => {
+test('a relayed builder turn that outlives the run keeps the lane and conversation reserved until it ends; recovery then settles the relay too, and the next answer reaches the builder (pass 2 and pass 3, R2.1)', async (t) => {
   const s = await setup(t);
   const release = path.join(s.ws.tempDir, 'release-relayed');
   await s.standin.setScenario({
@@ -716,6 +716,7 @@ test('a relayed builder turn that outlives the run keeps the lane and conversati
     claude: { version: '2.1.330', builderTurns: [
       { actions: [startLane(s.ws, s.laneId), setHandoff('Ready.'), markReady()] },
       { waitFor: release, actions: respondR11(s.ws) },
+      { lastText: 'Which test should I add next?' },
     ] },
   });
   const runId = s.runIdOf(await s.start(['--reviewer-model', 'gpt-test']));
@@ -727,13 +728,15 @@ test('a relayed builder turn that outlives the run keeps the lane and conversati
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
   assert.equal(relay?.step, 'builder-turn', 'the relayed builder turn started');
+  const relayTurnId = relay.turn.id;
   process.kill((await s.record()).runs[0].runner.pid, 'SIGKILL');
   await new Promise((resolve) => setTimeout(resolve, 300));
   const refused = await s.answer('Something else.');
   assert.match(refused.error?.message ?? '', new RegExp(`dispatch answer is refused: run ${runId} on lane disp-lane stopped without recording its end, and the relay inside it has its builder turn for pass 1 still running`));
   const reserved = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
   assert.equal(reserved.code, 1);
-  assert.match(reserved.out, /The lane and its conversation stay reserved, and nothing sends a signal: let that turn finish, or stop its processes, then run `.+ review-relay --root .+ --session disp-lane --recover`/);
+  // One command settles the run and the relay inside it.
+  assert.match(reserved.out, /The lane and its conversation stay reserved, and nothing sends a signal: let that turn finish, or stop its processes, then run `.+ dispatch recover --root .+ --session disp-lane`\./);
   assert.equal((await s.record()).runs.length, 1, 'nothing of the refused go was recorded');
   await writeFile(release, 'go', 'utf8');
   for (let index = 0; index < 200; index += 1) {
@@ -744,8 +747,91 @@ test('a relayed builder turn that outlives the run keeps the lane and conversati
   await new Promise((resolve) => setTimeout(resolve, 500));
   const settled = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
   assert.equal(settled.code, 0, settled.out);
-  assert.match(settled.out, new RegExp(`Run ${runId} on lane disp-lane stopped: `));
+  // The reason names the relay's turn, not the owner-text turn before it.
+  assert.match(settled.out, new RegExp(`Run ${runId} on lane disp-lane stopped: the run's process stopped during the relay's builder turn for pass 1, whose process group has ended \\(.+\\); that turn may have run partly\\. Recovery recorded its end and settled the relay's state; a new go continues\\.`));
+  assert.doesNotMatch(settled.out, /no model turn ran/);
   assert.equal((await s.record()).runs[0].ended.kind, 'interrupted');
+  relay = JSON.parse(await readFile(relayPath, 'utf8'));
+  assert.equal(relay.turn.id, relayTurnId);
+  assert.ok(relay.turn.ended && relay.turn.reported_at, 'the relay\'s turn is recorded ended and reported');
+  assert.equal(relay.turn.possibly_partial, true);
+  assert.equal(relay.run.stopped.kind, 'interrupted', 'the relay\'s run is closed, so no later relay restarts its go');
+  // The next answer is admitted, takes the conversation lock, and reaches the builder.
+  const nextRunId = s.runIdOf(await s.answer('Carry on with the tests.'));
+  const stop = await s.wait(nextRunId);
+  assert.equal(stop.code, 0, stop.out);
+  assert.match(stop.out, /The builder's last message:\nWhich test should I add next\?/);
+  const builders = (await s.standin.calls()).filter((call) => call.kind === 'builder');
+  assert.equal(builders.length, 3);
+  assert.deepEqual(builders[2].args.slice(0, 3), ['-p', '--resume', (await s.record()).conversation_id]);
+  assert.match(builders[2].prompt, /Carry on with the tests\./);
+});
+
+test('an answer go whose conversation lock is still reserved is refused before anything is recorded (pass 3, R2.1)', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)] }] } });
+  await s.wait(s.runIdOf(await s.start()));
+  const record = await s.record();
+  // As if a relay in a terminal on this lane died during a builder turn of
+  // this conversation: its lock stays with a dead holder and an unfinished turn.
+  const { conversationLockPath, emptyRelayState, saveRelayState } = await import('../relay-state.js');
+  await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.laneId), run: { id: 'dead00000001', started_at: new Date().toISOString(), go: { mode: 'loop', kind: 'normal' } }, step: 'builder-turn', turn: { id: 'cafe00000001', role: 'builder', pass: 1, pid: null, pgid: null, prompt_sent: false, started_at: new Date().toISOString(), ended: null } });
+  const lockPath = conversationLockPath(record.conversation_id, { homedir: s.home });
+  await mkdir(path.dirname(lockPath), { recursive: true });
+  await writeFile(lockPath, `${JSON.stringify({ conversation_id: record.conversation_id, root: s.ws.rootDir, lane: s.laneId, run_id: 'dead00000001', token: 'x', pid: await deadPid(), process_started_at: 'Thu Jan  1 00:00:00 1970', at: new Date().toISOString() })}\n`, 'utf8');
+  const refused = await s.answer('Go on.');
+  assert.match(refused.error?.message ?? '', new RegExp(`dispatch answer is refused: conversation ${record.conversation_id} is still reserved: run dead00000001 on lane disp-lane left a turn unfinished; run \`.+ review-relay --root .+ --session disp-lane --recover\` there\\. Nothing was recorded or started\\.`));
+  const after = await s.record();
+  assert.equal(after.gos.length, record.gos.length, 'no go was recorded');
+  assert.equal(after.runs.length, record.runs.length, 'no run was recorded');
+});
+
+test('a terminal relay, in one pass or a loop, refuses a lane whose dispatched run died during an answer turn until that run is settled (pass 3, R3.1)', async (t) => {
+  const s = await setup(t);
+  const release = path.join(s.ws.tempDir, 'release-answer');
+  const done = path.join(s.ws.tempDir, 'answer-finished');
+  await s.standin.setScenario({
+    codex: { version: '0.171.0', reviewTurns: [{ answer: { read: 'r', verdicts: [], findings: [], summary: 'Clean.' } }] },
+    claude: { version: '2.1.330', builderTurns: [
+      { actions: [startLane(s.ws, s.laneId), setHandoff('Ready.'), markReady()] },
+      { waitFor: release, actions: [{ type: 'touch', path: done }] },
+    ] },
+  });
+  await s.wait(s.runIdOf(await s.start()));
+  const runId = s.runIdOf(await s.answer('Look at one more thing.'));
+  let record;
+  for (let index = 0; index < 100; index += 1) {
+    record = await s.record();
+    if (record.runs.at(-1).turn?.pgid) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  process.kill(record.runs.at(-1).runner.pid, 'SIGKILL');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const refusal = new RegExp(`Lane disp-lane's dispatched run ${runId} stopped without recording its end, so its turn may still be using the lane and its conversation; the relay refuses until that run is settled\\. Run \`.+ dispatch recover --root .+ --session disp-lane\`, which also settles the relay inside that run\\.`);
+  const onePass = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--one-pass']);
+  assert.match(onePass.error?.message ?? '', refusal);
+  const loop = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--conversation-closed']);
+  assert.match(loop.error?.message ?? '', refusal);
+  const recoverOnly = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--recover']);
+  assert.match(recoverOnly.error?.message ?? '', refusal);
+  assert.equal(JSON.parse(await readFile(path.join(s.lane.laneDir, 'relay.lock'), 'utf8')).run_id, runId, 'the dead run\'s relay lock wasn\'t taken over');
+  assert.equal((await s.standin.calls()).filter((call) => call.kind === 'review').length, 0, 'no reviewer turn started');
+  // A relay elsewhere whose mark names this conversation can't take its lock either.
+  const { acquireConversationLock, createProcessTable } = await import('../relay-state.js');
+  await assert.rejects(
+    acquireConversationLock({ conversationId: record.conversation_id, rootDir: s.ws.rootDir, laneId: 'other-lane', runId: 'beef00000002', token: 'y', table: createProcessTable(), userInfo: { homedir: s.home } }),
+    new RegExp(`Conversation ${record.conversation_id} is still reserved: dispatched run ${runId} on lane disp-lane hasn't recorded its end; run \`.+ dispatch recover --root .+ --session disp-lane\` there`),
+  );
+  await writeFile(release, 'go', 'utf8');
+  for (let index = 0; index < 100 && !existsSync(done); index += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const settled = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
+  assert.equal(settled.code, 0, settled.out);
+  assert.match(settled.out, new RegExp(`Run ${runId} on lane disp-lane stopped: the run's process stopped during its answer turn`));
+  const relayed = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--one-pass']);
+  assert.equal(relayed.error, null, relayed.error?.message);
+  assert.match(relayed.out, /Took over lane disp-lane's relay lock from run [0-9a-f]{12}, whose process is gone\./);
+  assert.match(relayed.out, /Pass 1 recorded \(no findings\)/);
 });
 
 test('a turn recorded without its process stays reserved while a process carries its id, and the owner settles it by naming the turn (pass 2, R2.2)', async (t) => {

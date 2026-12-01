@@ -56,8 +56,8 @@ import { isConversationId, readReadyMark, findingsWaitingForBuilder, shortRound,
 import {
   acquireConversationLock,
   acquireLaneLock,
-  conversationLockPath,
   createProcessTable,
+  inspectConversationLock,
   lockHolderAlive,
   processStartTime,
   releaseConversationLock,
@@ -233,17 +233,40 @@ async function recoverLaneRunLocked({ rootDir, laneId, table, hooks, settleTurnI
     }
     return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${inspected.reason}. The lane stays reserved, and nothing sends a signal: let those processes finish, or stop any you know to be the turn's, then run \`${recoverCommand}\`.` }; // D-425 item 11
   }
-  // The relay inside the run may hold a turn of its own (pass 2, R2.1).
-  const relay = await inspectEmbeddedRelay({ rootDir, laneId, runId: run.id, table });
+  // The relay inside the run may hold a turn of its own (pass 2, R2.1), and
+  // its state is settled before the run's end is recorded, so the next go can
+  // take the conversation lock (pass 3, R2.1).
+  const relay = await inspectEmbeddedRelay({ rootDir, laneId, runId: run.id, table, settleTurnId });
   if (relay.state === 'reserved') {
-    return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${relay.reason}. The lane and its conversation stay reserved, and nothing sends a signal: let that turn finish, or stop its processes, then run \`${cliSpelling()} review-relay --root ${shellWord(rootDir)} --session ${shellWord(laneId)} --recover\` and \`${recoverCommand}\`.` }; // pass 2, R2.1
+    if (relay.ownerSettle) {
+      return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${relay.reason}. The lane and its conversation stay reserved until you settle that turn: \`${recoverCommand} --settle ${relay.ownerSettle}\`. No other session's process needs stopping.` }; // pass 3, R2.1
+    }
+    return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${relay.reason}. The lane and its conversation stay reserved, and nothing sends a signal: let that turn finish, or stop its processes, then run \`${recoverCommand}\`.` }; // pass 2, R2.1
+  }
+  let writeNote = null;
+  if (relay.pending) {
+    const { recoverDispatchRelay } = await import('./review-relay.js');
+    const settledRelay = await recoverDispatchRelay({ rootDir, laneId, runId: run.id, table, settleTurnId, recoverCommand });
+    if (settledRelay.reserved) {
+      return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and the relay inside it isn't settled: ${settledRelay.reason}` }; // pass 3, R2.1
+    }
+    writeNote = settledRelay.writeNote;
   }
   const at = new Date().toISOString();
   const partial = inspected.partial;
-  const reason = run.turn
-    ? `the run's process stopped during its ${run.turn.kind} turn, whose process group has ended (${inspected.reason}); the turn ${partial ? 'may have run partly' : 'got no prompt, so no model turn ran'}`
-    : run.runner ? 'the run\'s process stopped before its first turn started' : 'the run never started: the go command stopped before handing it over';
-  const text = `Run ${run.id} on lane ${laneId} stopped: ${reason}. Recovery recorded its end; a new go continues.`;
+  // The reason names the turn that was interrupted: the relay's, when the run
+  // stopped inside the relay, not the owner-text turn before it (pass 3, R2.1).
+  const relayTurn = relay.turn;
+  const reason = relayTurn
+    ? `the run's process stopped during the relay's ${relayTurn.role} turn for pass ${relayTurn.pass}, whose process group has ended (${relay.reason}); that turn ${relayTurn.prompt_sent ? 'may have run partly' : 'got no prompt, so no model turn ran'}`
+    : dispatchTurnUnfinished(run)
+      ? `the run's process stopped during its ${run.turn.kind} turn, whose process group has ended (${inspected.reason}); the turn ${partial ? 'may have run partly' : 'got no prompt, so no model turn ran'}`
+      : run.step === 'relay' || relay.pending
+        ? 'the run\'s process stopped inside the relay, with no turn running'
+        : run.turn
+          ? `the run's process stopped after its ${run.turn.kind} turn ended, before recording its stop`
+          : run.runner ? 'the run\'s process stopped before its first turn started' : 'the run never started: the go command stopped before handing it over';
+  const text = `Run ${run.id} on lane ${laneId} stopped: ${reason}.${writeNote ? ` ${writeNote}` : ''} Recovery recorded its end${relay.pending ? ' and settled the relay\'s state' : ''}; a new go continues.`;
   const turn = run.turn && !run.turn.ended ? { ...run.turn, ended: { at, how: inspected.settledByOwner ? 'prompt never sent; settled by the owner' : 'observed ended by recovery' }, possibly_partial: partial } : run.turn;
   const stop = { at, kind: 'interrupted', reason, text };
   // A test seam: a pause between reading the record and writing it.
@@ -377,9 +400,14 @@ export async function runDispatchGo(options, deps = {}) {
       throw new Error(`dispatch ${action} is refused: a review relay is running on lane ${laneId} (process ${relayLock.pid}, run ${relayLock.run_id}). Let it stop first. Nothing was recorded or started.`); // D-425 item 11
     }
     if (action === 'answer') {
-      const conversationLock = await readJson(conversationLockPath(current.conversation_id, deps.userInfo));
-      if (conversationLock && (await lockHolderAlive(table, conversationLock))) {
-        throw new Error(`dispatch answer is refused: conversation ${current.conversation_id} is in use by a run on lane ${conversationLock.lane} (run ${conversationLock.run_id}). Nothing was recorded or started.`);
+      // Every reason the run couldn't take the conversation lock refuses here,
+      // before the go is recorded (pass 3, R2.1).
+      const conversation = await inspectConversationLock({ conversationId: current.conversation_id, table, userInfo: deps.userInfo });
+      if (conversation.state === 'live') {
+        throw new Error(`dispatch answer is refused: conversation ${current.conversation_id} is in use by a run on lane ${conversation.record.lane} (run ${conversation.record.run_id}). Nothing was recorded or started.`);
+      }
+      if (conversation.state === 'reserved' || conversation.state === 'unreadable') {
+        throw new Error(`dispatch answer is refused: conversation ${current.conversation_id} is still reserved: ${conversation.reason}. Nothing was recorded or started.`);
       }
     }
 
@@ -802,7 +830,14 @@ async function finishRun(ctx, stop, reported) {
   const run = ctx.getRun();
   // A relayed turn the run couldn't see end keeps the lane and conversation
   // reserved, as the run's own turn does (pass 2, R2.1).
-  const relay = await inspectEmbeddedRelay({ rootDir, laneId, runId, table: ctx.table }).catch(() => ({ state: 'reserved', reason: 'the relay state couldn\'t be read' }));
+  let relay = await inspectEmbeddedRelay({ rootDir, laneId, runId, table: ctx.table }).catch(() => ({ state: 'reserved', reason: 'the relay state couldn\'t be read' }));
+  if (relay.state !== 'reserved' && relay.pending) {
+    // The relay stopped without settling its own state: settle it here, as
+    // recovery would, before the run's end is recorded (pass 3, R2.1).
+    const { recoverDispatchRelay } = await import('./review-relay.js');
+    const settledRelay = await recoverDispatchRelay({ rootDir, laneId, runId, table: ctx.table, recoverCommand: ctx.commands.recover() }).catch((error) => ({ reserved: true, reason: error.message }));
+    if (settledRelay.reserved) relay = { state: 'reserved', reason: settledRelay.reason };
+  }
   const unfinished = dispatchTurnUnfinished(run) || relay.state === 'reserved';
   const wip = await readWip(rootDir, laneId);
   // A lane its close go's turn closed, whatever the stop: no choice continues it.

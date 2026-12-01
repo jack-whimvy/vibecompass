@@ -280,25 +280,44 @@ export async function inspectStoppedRun(run, table, { settleTurnId = null } = {}
  * The relay's turn and write inside a dispatched run, from the lane's
  * relay.json (pass 2, R2.1): the run's own record names only the turn that
  * carried the owner's text, so a relayed turn that outlives the run's process
- * is found here. `reserved` while that turn's group is active, uncertain, or
- * was never recorded, or while a relayed write has no end state; `clear`
- * otherwise. The relay's own recovery (`review-relay --recover`) reports and
- * settles them, without a signal.
+ * is found here. `reserved` while that turn's group is active or uncertain,
+ * or while it was recorded without its process and something carrying its id
+ * may still run (`ownerSettle` names the turn when nothing is found, as for
+ * the run's own turn); `clear` otherwise. `pending` says the relay's state
+ * still needs settling before the run's end is recorded: a turn whose group
+ * has ended, a write with no end state, or a relay run with no stop. The
+ * run's recovery settles it with the relay's own recovery, without a signal
+ * (pass 3, R2.1). `turn` is the relayed turn that was unfinished, if any.
  */
-export async function inspectEmbeddedRelay({ rootDir, laneId, runId, table }) {
+export async function inspectEmbeddedRelay({ rootDir, laneId, runId, table, settleTurnId = null }) {
   let state;
   try {
     state = await readRelayState(path.join(rootDir, 'sessions', 'active', laneId));
   } catch (error) {
     return { state: 'reserved', reason: `the lane's relay state can't be read (${error.message})` };
   }
-  if (!state || state.run?.go?.dispatch_run !== runId) return { state: 'clear', reason: null };
-  if (writeUnfinished(state)) return { state: 'reserved', reason: `the relay inside it left write ${state.write.id} with no end state` };
-  if (!turnUnfinished(state)) return { state: 'clear', reason: null };
+  if (!state || state.run?.go?.dispatch_run !== runId) return { state: 'clear', reason: null, pending: false, turn: null };
+  const runOpen = Boolean(state.run && !state.run.stopped);
+  const write = writeUnfinished(state);
+  if (!turnUnfinished(state)) {
+    return { state: 'clear', reason: null, pending: write || runOpen, turn: null, write };
+  }
   const turn = state.turn;
-  if (!turn.pgid) return { state: 'reserved', reason: `the relay inside it left its ${turn.role} turn for pass ${turn.pass} recorded without its process` };
+  if (!turn.pgid) {
+    // As for the run's own turn (pass 2, R2.2): the relay's turn processes
+    // carry its id in their environment.
+    const found = await findMarkedProcesses(table, turn.id);
+    const head = `the relay inside it left its ${turn.role} turn ${turn.id} for pass ${turn.pass} recorded without its process, so that turn's prompt was never sent and no model turn ran`;
+    if (!found.ok) return { state: 'reserved', reason: `${head}, and the processes carrying its id couldn't be looked for (${found.reason})` };
+    const seen = [...found.verified, ...found.ambiguous];
+    if (seen.length > 0) {
+      return { state: 'reserved', reason: `${head}, and ${seen.length === 1 ? 'a process names' : `${seen.length} processes name`} its id: ${seen.map((row) => `process ${row.pid}${row.command ? ` (${row.command})` : ''}`).join('; ')}` };
+    }
+    if (settleTurnId === turn.id) return { state: 'clear', reason: 'no process carries its id, and the owner settled it', pending: true, turn, write, settledByOwner: true };
+    return { state: 'reserved', reason: `${head}. No running process carries its id, but a program it started that shows no environment can't be ruled out`, ownerSettle: turn.id };
+  }
   const group = await inspectProcessGroup(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at });
-  if (group.state === 'ended') return { state: 'clear', reason: `the relay's ${turn.role} turn for pass ${turn.pass} has ended (${group.reason}); the relay's next run reports it as possibly partial`, endedUnreported: true };
+  if (group.state === 'ended') return { state: 'clear', reason: group.reason, pending: true, turn, write };
   const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
   return { state: 'reserved', reason: `the relay inside it has its ${turn.role} turn for pass ${turn.pass} ${group.state === 'active' ? 'still running' : 'uncertain'} (${group.reason}${listed ? `: ${listed}` : ''})` };
 }

@@ -4,7 +4,7 @@ import { mkdir, open, readFile, rename, rm, stat, writeFile } from 'node:fs/prom
 import os from 'node:os';
 import path from 'node:path';
 import { RELAY_LOCK_FILE, RELAY_STATE_FILE, isConversationId, writeFileAtomic } from './relay-mark.js';
-import { relayCommand } from './relay-adapters.js';
+import { cliSpelling, relayCommand, shellWord } from './relay-adapters.js';
 import { withMemoryRootLock } from './serialization.js';
 
 // D-419 item 10: the relay's state, its two locks, and what a restarted relay
@@ -326,13 +326,15 @@ async function takeOver(filePath, record) {
  * holder's lock is taken over with a message; a live one refuses.
  * `beforeTakeOver` is a test hook.
  */
-export async function acquireLaneLock({ laneDir, laneId, runId, token, table, rootDir = path.resolve(laneDir, '..', '..', '..'), beforeTakeOver = null }) {
+export async function acquireLaneLock({ laneDir, laneId, runId, token, table, rootDir = path.resolve(laneDir, '..', '..', '..'), beforeTakeOver = null, admit = null }) {
   const filePath = path.join(laneDir, RELAY_LOCK_FILE);
   const record = { lane: laneId, run_id: runId, token, pid: process.pid, process_started_at: await processStartTime(table, process.pid).catch(() => null), at: new Date().toISOString() };
   return withMemoryRootLock(rootDir, 'review-relay', async () => {
     if (!(await laneStillOpen(laneDir))) {
       throw new Error(`Lane ${laneId} is no longer open (sessions/active/${laneId}/session.yaml is gone); the relay runs only on an open lane.`); // D-419 item 10
     }
+    // A caller's own check, under the same lock (pass 3, R3.1).
+    if (admit) await admit();
     try {
       await createExclusive(filePath, record);
       return { filePath, record, tookOver: null };
@@ -455,7 +457,38 @@ async function deadConversationLockReleasable(record) {
   if (sameRun && turnUnfinished(state)) {
     return { ok: false, reason: `run ${record.run_id} on lane ${record.lane} left a turn unfinished; run \`${relayCommand({ laneId: record.lane, rootDir: record.root }, ['--recover'])}\` there` };
   }
+  // A dispatched run's own turn is in the lane's dispatch record, not in
+  // relay.json: the lock stays until that run has recorded its end, which its
+  // recovery does only once every turn of it has ended (pass 3, R3.1).
+  const { readDispatchRecord, findRun } = await import('./dispatch-state.js');
+  let dispatchRecord;
+  try {
+    dispatchRecord = await readDispatchRecord(record.root, record.lane);
+  } catch {
+    return { ok: false, reason: `lane ${record.lane}'s dispatch record can't be read` };
+  }
+  const dispatched = findRun(dispatchRecord, record.run_id);
+  if (dispatched && !dispatched.ended) {
+    return { ok: false, reason: `dispatched run ${record.run_id} on lane ${record.lane} hasn't recorded its end; run \`${cliSpelling()} dispatch recover --root ${shellWord(record.root)} --session ${shellWord(record.lane)}\` there` };
+  }
   return { ok: true, reason: `run ${record.run_id} on lane ${record.lane} has ended` };
+}
+
+/**
+ * The conversation lock as a go's admission reads it, before anything is
+ * recorded (pass 3, R2.1): `free`, `live` (a live holder), `releasable` (a
+ * dead holder whose run is settled), `reserved` (a dead holder whose run
+ * isn't), or `unreadable`. It reads only; the run takes the lock itself.
+ */
+export async function inspectConversationLock({ conversationId, table, userInfo }) {
+  const filePath = conversationLockPath(conversationId, userInfo);
+  const existing = await readLockRecord(filePath);
+  if (existing.missing) return { state: 'free', record: null, reason: null };
+  if (existing.unreadable) return { state: 'unreadable', record: null, reason: `its lock record can't be read (${filePath})` };
+  const held = existing.record;
+  if (await lockHolderAlive(table, held)) return { state: 'live', record: held, reason: null };
+  const releasable = await deadConversationLockReleasable(held);
+  return { state: releasable.ok ? 'releasable' : 'reserved', record: held, reason: releasable.reason };
 }
 
 export async function acquireConversationLock({ conversationId, rootDir, laneId, runId, token, table, userInfo, beforeTakeOver = null }) {

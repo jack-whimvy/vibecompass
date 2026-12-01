@@ -22,9 +22,11 @@ package's installed text, command output, and help do.
   reads: it blocks until the run stops and prints the stop, from the run
   history after a closed lane's state is gone. `dispatch recover` settles a run
   that stopped without recording its end, and never sends a signal: a relayed
-  turn inside it keeps the lane reserved until it ends, and a turn recorded
-  before its process is settled by the owner with `--settle <turn-id>` once no
-  process carries its id.
+  turn inside it keeps the lane reserved until it ends, the relay's state is
+  then settled with the run, and a turn recorded before its process is settled
+  by the owner with `--settle <turn-id>` once no process carries its id. Until
+  then the lane's conversation stays locked, and a relay in a terminal refuses
+  the lane.
   `dispatch ask-rules` prints the ask rules for the owner to add.
 - **The builder's turns** pass `--permission-mode <mode> --permission-prompts
   none --output-format stream-json --verbose` (`auto` by default), drop the
@@ -48,7 +50,7 @@ package's installed text, command output, and help do.
   `vibecompass` from your PATH. A usage limit stops it by name. Each run's
   stops are kept in `relay.json`, and the go a run records names the Claude
   Code conversation it ran in. It refuses while a dispatched run holds the
-  lane. A relay run in a terminal keeps its launch and its builder minimum,
+  lane or left a run unsettled, `--recover` included. A relay run in a terminal keeps its launch and its builder minimum,
   Claude Code 2.1.318.
 - **`ready-for-review`** says what it read: the handoff and review-log lines
   are marked as reads, and a worktree line says whether anything is staged and

@@ -17,6 +17,7 @@ import {
   denialMatchesDenyList,
   checkReviewerVersion,
   claudeAnswer,
+  cliSpelling,
   claudeUsageLimit,
   codexUsageLimit,
   claudeBuilderLaunch,
@@ -27,6 +28,7 @@ import {
   readToolVersion,
   relayCommand,
   remarkCommand,
+  shellWord,
   reviewerPrompt,
   reviewerTurnEnv,
   validateBuilderMode,
@@ -73,7 +75,7 @@ import {
 import { extractReviewLogLines, parseReviewLog, resolveReviewSettings } from './review-log.js';
 import { withMemoryRootLock } from './serialization.js';
 import { inferToolingRootForMemoryRoot, resolveActiveLaneContext } from './session.js';
-import { dispatchLockState } from './dispatch-state.js';
+import { dispatchLockState, readDispatchRecord } from './dispatch-state.js';
 import { isConversationId } from './relay-mark.js';
 import { parseSimpleYaml } from './simple-yaml.js';
 
@@ -357,15 +359,30 @@ export async function runReviewRelay(options = {}, deps = {}) {
     remark: (paths = []) => remarkCommand({ laneId, rootDir, paths }),
   };
 
-  // Every relay run checks the lane's dispatch lock first and refuses while a
-  // live dispatched run holds it (D-425 item 11).
-  if (!dispatch) {
+  // Every relay run checks the lane's dispatch state first: it refuses while a
+  // live dispatched run holds the lane (D-425 item 11), and while a run whose
+  // process is gone hasn't recorded its end, since its turn may still use the
+  // lane and its conversation; that run's recovery settles it and the relay
+  // inside it (pass 3, R3.1). The check and the relay lock are taken under
+  // the memory-root lock a go's admission holds, so neither slips past the
+  // other.
+  const admitTerminalRelay = async () => {
     const held = await dispatchLockState(rootDir, laneId, table);
     if (held.live) {
       throw new Error(`Lane ${laneId} is held by a live dispatched run${held.record ? ` (run ${held.record.run_id}, process ${held.record.pid})` : ''}; the relay refuses while it runs. Wait for its stop.`); // D-425 item 11
     }
-  }
-  const laneLock = dispatch ? dispatch.laneLock : await acquireLaneLock({ laneDir, laneId, runId, token, table, rootDir });
+    let record;
+    try {
+      record = await readDispatchRecord(rootDir, laneId);
+    } catch (error) {
+      throw new Error(`Lane ${laneId}'s dispatch record can't be read (${error.message}); the relay refuses until it can.`);
+    }
+    const unended = record?.runs.find((item) => !item.ended);
+    if (unended) {
+      throw new Error(`Lane ${laneId}'s dispatched run ${unended.id} stopped without recording its end, so its turn may still be using the lane and its conversation; the relay refuses until that run is settled. Run \`${cliSpelling()} dispatch recover --root ${shellWord(rootDir)} --session ${shellWord(laneId)}\`, which also settles the relay inside that run. Nothing was started.`); // pass 3, R3.1
+    }
+  };
+  const laneLock = dispatch ? dispatch.laneLock : await acquireLaneLock({ laneDir, laneId, runId, token, table, rootDir, admit: admitTerminalRelay });
   if (laneLock?.tookOver) {
     out(`Took over lane ${laneId}'s relay lock from run ${laneLock.tookOver.run_id}, whose process is gone.`);
   }
@@ -667,6 +684,61 @@ function markConversation(mark) {
  * state, and inspect a turn that was running when a relay died. It sends no
  * signal to a group recovered from disk.
  */
+/**
+ * The relay's recovery for the relay inside a dispatched run, called by that
+ * run's recovery (under the memory-root lock) or its own stop (holding the
+ * lane's relay lock), so the run's end is recorded only once the relay's
+ * state is settled and the conversation lock can be taken again (pass 3,
+ * R2.1). It runs the relay's own recovery: an ended turn is reported as
+ * possibly partial, a write is settled, a turn recorded without its process
+ * is settled only when the owner named it (`settleTurnId`), and a relay run
+ * with no stop is closed. It never signals and never starts a turn.
+ * Returns `{ reserved, reason, writeNote }`.
+ */
+export async function recoverDispatchRelay({ rootDir, laneId, runId, table, env = process.env, settleTurnId = null, recoverCommand }) {
+  const laneDir = path.join(rootDir, 'sessions', 'active', laneId);
+  let state;
+  try {
+    state = await readRelayState(laneDir);
+  } catch (error) {
+    return { reserved: true, reason: `the lane's relay state can't be read (${error.message})`, writeNote: null };
+  }
+  if (!state || state.run?.go?.dispatch_run !== runId) return { reserved: false, reason: null, writeNote: null };
+  let worktrees = {};
+  let projectRepos = [];
+  try {
+    const context = await resolveActiveLaneContext({ rootDir, sessionId: laneId }, { purpose: 'recover the relay in a dispatched run on', requireExplicit: true });
+    worktrees = context.metadata.worktrees ?? {};
+    projectRepos = context.projectRepos;
+  } catch (error) {
+    return { reserved: true, reason: `lane ${laneId} couldn't be read to settle the relay's state (${error.message})`, writeNote: null };
+  }
+  const hadWrite = writeUnfinished(state);
+  const recovered = await recoverLane({
+    state,
+    save: null,
+    table,
+    rootDir,
+    laneDir,
+    laneId,
+    worktrees,
+    projectRepos,
+    env,
+    out: () => {},
+    commands: { recover: recoverCommand },
+    confirm: async () => (settleTurnId && settleTurnId === state.turn?.id ? 'y' : 'n'),
+    recoverMode: true,
+  });
+  if (recovered.reserved) return { reserved: true, reason: recovered.stopReason, writeNote: null };
+  let current = recovered.state;
+  if (current.run && !current.run.stopped && current.run.go?.dispatch_run === runId) {
+    const at = new Date().toISOString();
+    const stop = { at, kind: 'interrupted', reason: `dispatched run ${runId} stopped inside the relay; its recovery closed the relay's run` };
+    current = await saveRelayState(laneDir, { ...current, step: 'stopped', run: { ...current.run, stopped: { at, kind: 'interrupted' } }, last_stop: stop, runs: withRunStop(current, stop) });
+  }
+  return { reserved: false, reason: null, writeNote: hadWrite && current.write ? describeWriteEnd(current.write) : null };
+}
+
 async function recoverLane({ state, save, table, rootDir, laneDir, laneId, worktrees, projectRepos, env, out, commands, confirm = null, recoverMode = false }) {
   const notes = [];
   let stopReason = null;
