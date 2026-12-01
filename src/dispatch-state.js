@@ -322,6 +322,31 @@ export async function inspectEmbeddedRelay({ rootDir, laneId, runId, table, sett
   return { state: 'reserved', reason: `the relay inside it has its ${turn.role} turn for pass ${turn.pass} ${group.state === 'active' ? 'still running' : 'uncertain'} (${group.reason}${listed ? `: ${listed}` : ''})` };
 }
 
+/**
+ * A relay's turn or write left unsettled in the lane's relay.json by a relay
+ * whose process is gone (pass 4, R4.1): a one-pass relay holds no
+ * conversation lock, so a reviewer it left reading the work shows only here.
+ * A go refuses while one is there; `review-relay --recover` settles it. Null
+ * when nothing is unsettled.
+ */
+export async function unsettledRelayState(rootDir, laneId) {
+  let state;
+  try {
+    state = await readRelayState(path.join(rootDir, 'sessions', 'active', laneId));
+  } catch (error) {
+    return { reason: `the lane's relay state can't be read (${error.message})` };
+  }
+  if (!state) return null;
+  const run = state.run?.id ? `run ${state.run.id}` : 'a run';
+  if (turnUnfinished(state)) {
+    return { reason: `a review relay (${run}) stopped with its ${state.turn.role} turn for pass ${state.turn.pass} unfinished, so that turn may still be ${state.turn.role === 'reviewer' ? 'reading' : 'changing'} the work` };
+  }
+  if (writeUnfinished(state)) {
+    return { reason: `a review relay (${run}) stopped with its write ${state.write.id} unfinished` };
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // The run history: one line per ended run, appended, never removed.
 

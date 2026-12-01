@@ -438,6 +438,22 @@ async function deadConversationLockReleasable(record) {
   if (typeof record.root !== 'string' || typeof record.lane !== 'string') {
     return { ok: false, reason: 'its record names no lane' };
   }
+  // A dispatched run's own turn is in the lane's dispatch record, outside the
+  // lane folder: the lock stays until that run has recorded its end, which its
+  // recovery does only once every turn of it has ended (pass 3, R3.1). This
+  // comes before the lane folder, which a lane start's first turn hasn't made
+  // yet and a close go's turn has already removed (pass 4, R4.2).
+  const { readDispatchRecord, findRun } = await import('./dispatch-state.js');
+  let dispatchRecord;
+  try {
+    dispatchRecord = await readDispatchRecord(record.root, record.lane);
+  } catch {
+    return { ok: false, reason: `lane ${record.lane}'s dispatch record can't be read` };
+  }
+  const dispatched = findRun(dispatchRecord, record.run_id);
+  if (dispatched && !dispatched.ended) {
+    return { ok: false, reason: `dispatched run ${record.run_id} on lane ${record.lane} hasn't recorded its end; run \`${cliSpelling()} dispatch recover --root ${shellWord(record.root)} --session ${shellWord(record.lane)}\` there` };
+  }
   const laneDir = path.join(record.root, 'sessions', 'active', record.lane);
   try {
     await stat(laneDir);
@@ -456,20 +472,6 @@ async function deadConversationLockReleasable(record) {
   const sameRun = state && (state.run?.id === record.run_id || state.run?.go?.dispatch_run === record.run_id);
   if (sameRun && turnUnfinished(state)) {
     return { ok: false, reason: `run ${record.run_id} on lane ${record.lane} left a turn unfinished; run \`${relayCommand({ laneId: record.lane, rootDir: record.root }, ['--recover'])}\` there` };
-  }
-  // A dispatched run's own turn is in the lane's dispatch record, not in
-  // relay.json: the lock stays until that run has recorded its end, which its
-  // recovery does only once every turn of it has ended (pass 3, R3.1).
-  const { readDispatchRecord, findRun } = await import('./dispatch-state.js');
-  let dispatchRecord;
-  try {
-    dispatchRecord = await readDispatchRecord(record.root, record.lane);
-  } catch {
-    return { ok: false, reason: `lane ${record.lane}'s dispatch record can't be read` };
-  }
-  const dispatched = findRun(dispatchRecord, record.run_id);
-  if (dispatched && !dispatched.ended) {
-    return { ok: false, reason: `dispatched run ${record.run_id} on lane ${record.lane} hasn't recorded its end; run \`${cliSpelling()} dispatch recover --root ${shellWord(record.root)} --session ${shellWord(record.lane)}\` there` };
   }
   return { ok: true, reason: `run ${record.run_id} on lane ${record.lane} has ended` };
 }

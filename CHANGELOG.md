@@ -15,18 +15,19 @@ package's installed text, command output, and help do.
   commands, given with the owner's own `!` line in the project manager's
   conversation, or Claude Code's permission dialog under an ask rule. Each
   checks first (the prompt's digest, Claude Code 2.1.330 or later, the lane,
-  any live run or relay) and records nothing on a refusal, then records the go
+  any live run or relay, and any relay turn a stopped relay left unsettled)
+  and records nothing on a refusal, then records the go
   under `state/dispatch/`, starts the run detached, and prints its id. With
   `--reviewer` and `--reviewer-model`, the review relay follows each turn that
   marks a round, in the same run, up to the cap. `dispatch wait <run-id>` only
-  reads: it blocks until the run stops and prints the stop, from the run
-  history after a closed lane's state is gone. `dispatch recover` settles a run
-  that stopped without recording its end, and never sends a signal: a relayed
-  turn inside it keeps the lane reserved until it ends, the relay's state is
-  then settled with the run, and a turn recorded before its process is settled
-  by the owner with `--settle <turn-id>` once no process carries its id. Until
-  then the lane's conversation stays locked, and a relay in a terminal refuses
-  the lane.
+  reads: it blocks until the run stops and has let its locks go, and prints
+  the stop, from the run history after a closed lane's state is gone.
+  `dispatch recover` settles a run that stopped without recording its end, and
+  never sends a signal: a relayed turn inside it keeps the lane reserved until
+  it ends, the relay's state is then settled with the run, and a turn recorded
+  before its process is settled by the owner with `--settle <turn-id>` once no
+  process carries its id. Until then the lane's conversation stays locked, and
+  a relay in a terminal refuses the lane.
   `dispatch ask-rules` prints the ask rules for the owner to add.
 - **The builder's turns** pass `--permission-mode <mode> --permission-prompts
   none --output-format stream-json --verbose` (`auto` by default), drop the

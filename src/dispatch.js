@@ -49,6 +49,7 @@ import {
   releaseDispatchLock,
   removeClosedLaneState,
   runScratchDir,
+  unsettledRelayState,
   saveDispatchRecord,
   withRun,
 } from './dispatch-state.js';
@@ -84,6 +85,8 @@ export const DISPATCH_GO_SUBCOMMANDS = Object.freeze(['start', 'answer']);
 export const RUNNER_PATH = fileURLToPath(new URL('./dispatch-runner.js', import.meta.url));
 const WAIT_POLL_MS = 1000;
 const RUNNER_READY_TIMEOUT_MS = 20_000;
+// How long the wait gives an ended run to let its locks go before printing.
+const RUNNER_RELEASE_GRACE_MS = 10_000;
 
 /** The ask rules the package prints for the owner to add (D-424 item 3). */
 export function dispatchAskRules() {
@@ -399,6 +402,12 @@ export async function runDispatchGo(options, deps = {}) {
     if (relayLock && (await lockHolderAlive(table, relayLock))) {
       throw new Error(`dispatch ${action} is refused: a review relay is running on lane ${laneId} (process ${relayLock.pid}, run ${relayLock.run_id}). Let it stop first. Nothing was recorded or started.`); // D-425 item 11
     }
+    // A relay whose process is gone may have left its reviewer reading the
+    // work, with no conversation lock to show it (pass 4, R4.1).
+    const unsettledRelay = await unsettledRelayState(rootDir, laneId);
+    if (unsettledRelay) {
+      throw new Error(`dispatch ${action} is refused: ${unsettledRelay.reason}. Let that turn end, then run \`${cli} review-relay --root ${shellWord(rootDir)} --session ${shellWord(laneId)} --recover\`, which settles it without a signal, and give the go again. Nothing was recorded or started.`); // pass 4, R4.1
+    }
     if (action === 'answer') {
       // Every reason the run couldn't take the conversation lock refuses here,
       // before the go is recorded (pass 3, R2.1).
@@ -557,9 +566,20 @@ export async function runDispatchWait(options, deps = {}) {
   const rootDir = await resolveRoot(options);
   const deadline = options.timeout === undefined ? null : Date.now() + parseMinutes(options.timeout, '--timeout', null) * 60_000;
   let announced = false;
+  let endedSeenAt = null;
   for (;;) {
     const found = await findRunAnywhere(rootDir, runId);
     if (found?.run.ended) {
+      // The run lets its locks go just after recording its end, the dispatch
+      // lock last: the wait prints the stop once it has, so a go given on the
+      // stop isn't refused as a live run. A run that holds on longer than the
+      // grace is printed anyway; the next go names it if it is still live.
+      endedSeenAt ??= Date.now();
+      const lock = await dispatchLockState(rootDir, found.laneId, table).catch(() => null);
+      if (lock?.live && lock.record?.run_id === runId && Date.now() - endedSeenAt < RUNNER_RELEASE_GRACE_MS) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, 100)));
+        continue;
+      }
       const stop = found.run.stops.at(-1);
       out(stop?.text ?? `Run ${runId} ended (${found.run.ended.kind}).`);
       return { exitCode: ORDINARY_DISPATCH_STOPS.has(found.run.ended.kind) ? 0 : 1, kind: found.run.ended.kind };
@@ -803,7 +823,12 @@ export async function runDispatchedRun({ rootDir, laneId, runId, token, lockHome
     }
     if (await laneIsOpen(rootDir, laneId)) {
       try {
-        ctx.locks.lane = await acquireLaneLock({ laneDir: laneDirOf(rootDir, laneId), laneId, runId, token, table, rootDir });
+        // The same check as the go's admission, under the lock that takes it.
+        const admit = async () => {
+          const unsettledRelay = await unsettledRelayState(rootDir, laneId);
+          if (unsettledRelay) throw new Error(`${unsettledRelay.reason}; \`${cliSpelling()} review-relay --root ${shellWord(rootDir)} --session ${shellWord(laneId)} --recover\` settles it`); // pass 4, R4.1
+        };
+        ctx.locks.lane = await acquireLaneLock({ laneDir: laneDirOf(rootDir, laneId), laneId, runId, token, table, rootDir, admit });
       } catch (error) {
         throw new DispatchStop('refused', `lane ${laneId}'s relay lock couldn't be taken: ${error.message}`);
       }

@@ -148,6 +148,9 @@ async function runActions(actions = [], context) {
       await sleep(action.ms);
     } else if (action.type === 'touch') {
       writeFileSync(action.path, 'x');
+    } else if (action.type === 'wait-for') {
+      // Holds the turn open after the actions before it, until the file exists.
+      await waitFor(action.path);
     }
   }
 }

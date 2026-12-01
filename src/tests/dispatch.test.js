@@ -772,15 +772,19 @@ test('an answer go whose conversation lock is still reserved is refused before a
   await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)] }] } });
   await s.wait(s.runIdOf(await s.start()));
   const record = await s.record();
-  // As if a relay in a terminal on this lane died during a builder turn of
-  // this conversation: its lock stays with a dead holder and an unfinished turn.
+  // As if a relay in a terminal on another lane, whose mark named this
+  // conversation, died during a builder turn: its lock stays with a dead
+  // holder and an unfinished turn. (The same on this lane is refused earlier,
+  // by the relay state the go reads first: pass 4, R4.1.)
   const { conversationLockPath, emptyRelayState, saveRelayState } = await import('../relay-state.js');
-  await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.laneId), run: { id: 'dead00000001', started_at: new Date().toISOString(), go: { mode: 'loop', kind: 'normal' } }, step: 'builder-turn', turn: { id: 'cafe00000001', role: 'builder', pass: 1, pid: null, pgid: null, prompt_sent: false, started_at: new Date().toISOString(), ended: null } });
+  const otherLaneDir = path.join(s.ws.rootDir, 'sessions', 'active', 'other-lane');
+  await mkdir(otherLaneDir, { recursive: true });
+  await saveRelayState(otherLaneDir, { ...emptyRelayState('other-lane'), run: { id: 'dead00000001', started_at: new Date().toISOString(), go: { mode: 'loop', kind: 'normal' } }, step: 'builder-turn', turn: { id: 'cafe00000001', role: 'builder', pass: 1, pid: null, pgid: null, prompt_sent: false, started_at: new Date().toISOString(), ended: null } });
   const lockPath = conversationLockPath(record.conversation_id, { homedir: s.home });
   await mkdir(path.dirname(lockPath), { recursive: true });
-  await writeFile(lockPath, `${JSON.stringify({ conversation_id: record.conversation_id, root: s.ws.rootDir, lane: s.laneId, run_id: 'dead00000001', token: 'x', pid: await deadPid(), process_started_at: 'Thu Jan  1 00:00:00 1970', at: new Date().toISOString() })}\n`, 'utf8');
+  await writeFile(lockPath, `${JSON.stringify({ conversation_id: record.conversation_id, root: s.ws.rootDir, lane: 'other-lane', run_id: 'dead00000001', token: 'x', pid: await deadPid(), process_started_at: 'Thu Jan  1 00:00:00 1970', at: new Date().toISOString() })}\n`, 'utf8');
   const refused = await s.answer('Go on.');
-  assert.match(refused.error?.message ?? '', new RegExp(`dispatch answer is refused: conversation ${record.conversation_id} is still reserved: run dead00000001 on lane disp-lane left a turn unfinished; run \`.+ review-relay --root .+ --session disp-lane --recover\` there\\. Nothing was recorded or started\\.`));
+  assert.match(refused.error?.message ?? '', new RegExp(`dispatch answer is refused: conversation ${record.conversation_id} is still reserved: run dead00000001 on lane other-lane left a turn unfinished; run \`.+ review-relay --root .+ --session other-lane --recover\` there\\. Nothing was recorded or started\\.`));
   const after = await s.record();
   assert.equal(after.gos.length, record.gos.length, 'no go was recorded');
   assert.equal(after.runs.length, record.runs.length, 'no run was recorded');
@@ -862,5 +866,122 @@ test('a turn recorded without its process stays reserved while a process carries
   assert.match(settled.out, /Run feed00000001 on lane disp-lane stopped: the run's process stopped during its answer turn, whose process group has ended \(no process carries its id, and the owner settled it\); the turn got no prompt, so no model turn ran/);
   assert.equal((await s.record()).runs.find((item) => item.id === 'feed00000001').turn.ended.how, 'prompt never sent; settled by the owner');
   const next = await s.answer('Carry on.');
+  await s.wait(s.runIdOf(next));
+});
+
+test('a go refuses a lane where a terminal one-pass relay died with its reviewer still reading, until the relay\'s recovery settles that turn (pass 4, R4.1)', async (t) => {
+  const s = await setup(t);
+  const release = path.join(s.ws.tempDir, 'release-review');
+  await s.standin.setScenario({
+    codex: { version: '0.171.0', reviewTurns: [{ waitFor: release, answer: { read: 'r', verdicts: [], findings: [], summary: 'Clean.' } }] },
+    claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId), setHandoff('Ready.'), markReady()] }, { lastText: 'Changed it.' }] },
+  });
+  await s.wait(s.runIdOf(await s.start()));
+  // A relay in a terminal, in its own process, so it can die mid-review.
+  const { spawn } = await import('node:child_process');
+  const relayProcess = spawn(process.execPath, [CLI_PATH, 'review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--one-pass'], { env: s.standin.env, cwd: s.ws.tempDir, stdio: 'ignore' });
+  t.after(() => { try { relayProcess.kill('SIGKILL'); } catch {} });
+  const relayPath = path.join(s.lane.laneDir, 'relay.json');
+  let relay = null;
+  for (let index = 0; index < 300; index += 1) {
+    relay = existsSync(relayPath) ? JSON.parse(await readFile(relayPath, 'utf8')) : null;
+    if (relay?.turn?.role === 'reviewer' && relay.turn.pgid && !relay.turn.ended) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.equal(relay?.turn?.role, 'reviewer', 'the terminal relay\'s reviewer turn started');
+  relayProcess.kill('SIGKILL');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const before = await s.record();
+  const refused = await s.answer('Change the work.');
+  assert.match(refused.error?.message ?? '', new RegExp(`dispatch answer is refused: a review relay \\(run ${relay.run.id}\\) stopped with its reviewer turn for pass 1 unfinished, so that turn may still be reading the work\\. Let that turn end, then run \`.+ review-relay --root .+ --session disp-lane --recover\`, which settles it without a signal, and give the go again\\. Nothing was recorded or started\\.`));
+  const after = await s.record();
+  assert.equal(after.gos.length, before.gos.length, 'no go was recorded');
+  assert.equal(after.runs.length, before.runs.length, 'no run was recorded');
+  assert.equal((await s.standin.calls()).filter((call) => call.kind === 'builder').length, 1, 'no builder turn started');
+  // The reviewer finishes; the relay's own recovery settles its turn; the go goes.
+  await writeFile(release, 'go', 'utf8');
+  let settledTurn = null;
+  for (let index = 0; index < 50; index += 1) {
+    await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--recover']);
+    settledTurn = JSON.parse(await readFile(relayPath, 'utf8')).turn;
+    if (settledTurn.ended) break;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  assert.ok(settledTurn?.ended, 'the relay\'s recovery settled the reviewer turn once it ended');
+  const stop = await s.wait(s.runIdOf(await s.answer('Change the work.')));
+  assert.match(stop.out, /The builder's last message:\nChanged it\./);
+});
+
+test('a dispatched run keeps its conversation lock while its lane folder isn\'t there: before a lane start\'s first turn opens the lane, and after a close go\'s turn removes it (pass 4, R4.2)', async (t) => {
+  const { acquireConversationLock, createProcessTable } = await import('../relay-state.js');
+  const takeFromAnotherLane = (s, conversationId, runId) => acquireConversationLock({ conversationId, rootDir: s.ws.rootDir, laneId: 'other-lane', runId, token: 'z', table: createProcessTable(), userInfo: { homedir: s.home } });
+  const waitForTurn = async (s, runId) => {
+    for (let index = 0; index < 200; index += 1) {
+      const run = (await s.record()).runs.find((item) => item.id === runId);
+      if (run?.turn?.pgid) return run;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    throw new Error(`run ${runId}'s turn never started`);
+  };
+
+  // Before the lane exists: a lane start's first turn, its runner gone.
+  const s = await setup(t);
+  const releaseStart = path.join(s.ws.tempDir, 'release-start');
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ waitFor: releaseStart, actions: [startLane(s.ws, s.laneId)] }] } });
+  const startRun = s.runIdOf(await s.start());
+  process.kill((await waitForTurn(s, startRun)).runner.pid, 'SIGKILL');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(existsSync(s.lane.laneDir), false, 'the lane isn\'t open yet');
+  const conversationId = (await s.record()).conversation_id;
+  await assert.rejects(takeFromAnotherLane(s, conversationId, 'beef00000003'), new RegExp(`Conversation ${conversationId} is still reserved: dispatched run ${startRun} on lane disp-lane hasn't recorded its end; run \`.+ dispatch recover --root .+ --session disp-lane\` there`));
+  await writeFile(releaseStart, 'go', 'utf8');
+  for (let index = 0; index < 200 && !existsSync(path.join(s.lane.laneDir, 'session.yaml')); index += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+
+  // After the lane is gone: a close go's turn that closed it and runs on.
+  const { s: c, runId: cleanRun } = await laneToCleanPass(t, { laneId: 'close-lane' });
+  assert.ok(cleanRun);
+  const releaseClose = path.join(c.ws.tempDir, 'release-close');
+  await c.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [closeSession(c.ws, 'close-lane'), { type: 'wait-for', path: releaseClose }], lastText: 'Closed.' }] } });
+  const closeRun = c.runIdOf(await c.answer('Close the lane.', ['--close']));
+  const closing = await waitForTurn(c, closeRun);
+  for (let index = 0; index < 200 && existsSync(c.lane.laneDir); index += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(existsSync(c.lane.laneDir), false, 'the close go\'s turn closed the lane');
+  process.kill(closing.runner.pid, 'SIGKILL');
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const closeConversation = (await c.record()).conversation_id;
+  await assert.rejects(takeFromAnotherLane(c, closeConversation, 'beef00000004'), new RegExp(`Conversation ${closeConversation} is still reserved: dispatched run ${closeRun} on lane close-lane hasn't recorded its end`));
+  // Once the turn ends and recovery records the run's end, the lock can go.
+  await writeFile(releaseClose, 'go', 'utf8');
+  let settled = null;
+  for (let index = 0; index < 50; index += 1) {
+    settled = await c.cli(['dispatch', 'recover', '--root', c.ws.rootDir, '--session', 'close-lane']);
+    if (settled.code === 0) break;
+    await new Promise((resolve) => setTimeout(resolve, 200));
+  }
+  assert.equal(settled.code, 0, settled.out);
+  const taken = await takeFromAnotherLane(c, closeConversation, 'beef00000004');
+  assert.match(taken.tookOver.reason, /lane close-lane has closed/);
+});
+
+test('the wait prints a run\'s stop once the run has let its locks go, so a go given on the stop isn\'t refused as live', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)], lastText: 'Opened.' }, { lastText: 'Next done.' }] } });
+  const runId = s.runIdOf(await s.start());
+  await s.wait(runId);
+  // As if the run had recorded its end and still held the dispatch lock: a
+  // live holder (this process) naming that run, let go after 600 ms.
+  const { createProcessTable, processStartTime } = await import('../relay-state.js');
+  const { rm } = await import('node:fs/promises');
+  const lockPath = path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'lock.json');
+  await writeFile(lockPath, `${JSON.stringify({ lane: s.laneId, run_id: runId, token: 't', pid: process.pid, process_started_at: await processStartTime(createProcessTable(), process.pid), at: new Date().toISOString() })}\n`, 'utf8');
+  const timer = setTimeout(() => { rm(lockPath, { force: true }); }, 600);
+  t.after(() => clearTimeout(timer));
+  const started = Date.now();
+  const stop = await s.wait(runId);
+  assert.ok(Date.now() - started >= 500, `the wait printed after ${Date.now() - started} ms, while the run still held its lock`);
+  assert.match(stop.out, /The builder's last message:\nOpened\./);
+  assert.equal(existsSync(lockPath), false);
+  const next = await s.answer('Next.');
+  assert.equal(next.error, null, next.error?.message);
   await s.wait(s.runIdOf(next));
 });

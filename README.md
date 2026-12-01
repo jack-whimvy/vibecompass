@@ -475,7 +475,9 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
   can tell your `!` from the agent's own command, so a go record proves that a
   go command ran, from which conversation, not who ran it.
 - **Each go** checks first (the digest, Claude Code 2.1.330 or later, the
-  lane, any live run or relay) and records nothing on a refusal. Then it
+  lane, any live run or relay, and any relay turn a stopped relay left
+  unsettled, which `review-relay --recover` settles) and records nothing on a
+  refusal. Then it
   records the go under `state/dispatch/`, starts the run detached, and prints
   the run's id: neither your `!` line nor the project manager waits on it.
 - **The builder's turns** pass `--permission-prompts none`, so a turn can't
