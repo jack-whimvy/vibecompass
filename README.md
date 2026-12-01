@@ -505,7 +505,9 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
   before its process, the run's or the relay's, is settled by you with
   `--settle <turn-id>` once no process carries its id. Only the live turn of
   your close go may close the lane: its marker, the run's record, and its
-  chain of parent processes must all match.
+  chain of parent processes must all match. A close go's run that stops after
+  its turn closed the lane is recovered as closed: the stop names the note,
+  the history keeps it, and an answer to that lane is refused.
   The note's `## Review` gains a `Go:` line for each go, naming its run; a lane
   never dispatched gets none.
 - **Founder-only steps** stay yours: the builder prepares the exact command and

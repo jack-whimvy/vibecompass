@@ -985,3 +985,91 @@ test('the wait prints a run\'s stop once the run has let its locks go, so a go g
   assert.equal(next.error, null, next.error?.message);
   await s.wait(s.runIdOf(next));
 });
+
+test('a close go\'s run that dies after its turn closed the lane: recovery records the closure and its note and offers no go, and an answer or a lane start that recovers it sees a closed lane (pass 5, R5.1)', async (t) => {
+  const { readClosedMark } = await import('../dispatch-state.js');
+  const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  // The close go's turn runs close-session, then goes on until released; its
+  // runner is killed once the lane is closed, and the turn then ends.
+  const closeAndDie = async (laneId) => {
+    const { s } = await laneToCleanPass(t, { laneId });
+    const release = path.join(s.ws.tempDir, 'release-close');
+    const done = path.join(s.ws.tempDir, 'close-turn-done');
+    await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [closeSession(s.ws, laneId), { type: 'wait-for', path: release }, { type: 'touch', path: done }], lastText: 'Closed.' }] } });
+    const closeRun = s.runIdOf(await s.answer('Close the lane.', ['--close']));
+    let run;
+    for (let index = 0; index < 200; index += 1) {
+      run = (await s.record()).runs.find((item) => item.id === closeRun);
+      if (run?.turn?.pgid && !existsSync(s.lane.laneDir)) break;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+    assert.equal(existsSync(s.lane.laneDir), false, 'the close go\'s turn closed the lane');
+    const note = (await readClosedMark(s.ws.rootDir, laneId))?.note;
+    assert.match(note ?? '', /^sessions\/\d{4}-\d\d-\d\d-\d+-dispatched-lane\.md$/);
+    process.kill(run.runner.pid, 'SIGKILL');
+    await writeFile(release, 'go', 'utf8');
+    for (let index = 0; index < 200 && !existsSync(done); index += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    return { s, closeRun, note };
+  };
+  const closedText = (laneId, runId, note) => new RegExp(`Run ${runId} on lane ${laneId} stopped: the run's process stopped .*\\. Lane ${laneId} closed in the close go's turn; its note is ${escapeRe(note)}\\. Recovery recorded the run's end; the lane is closed, so no go continues it\\.`);
+
+  // dispatch recover: the closure, its note in the history, and the state gone.
+  const { s, closeRun, note } = await closeAndDie('close-lane');
+  const recovered = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', 'close-lane']);
+  assert.equal(recovered.code, 0, recovered.out);
+  assert.match(recovered.out, closedText('close-lane', closeRun, note));
+  assert.doesNotMatch(recovered.out, /a new go continues/);
+  assert.match(recovered.out, /Removed closed lane close-lane's dispatch state; its runs are in the history\./);
+  assert.equal(existsSync(path.join(s.ws.rootDir, 'state', 'dispatch', 'close-lane')), false);
+  const [entry, ...more] = await readRunHistory(s.ws.rootDir, closeRun);
+  assert.equal(more.length, 0);
+  assert.equal(entry.note, note);
+  assert.equal(entry.stop, 'interrupted');
+  assert.match((await s.wait(closeRun)).out, closedText('close-lane', closeRun, note));
+
+  // An answer go whose own admission recovers the run is refused: no turn
+  // reaches the closed lane's conversation.
+  const { s: a, closeRun: answerCloseRun, note: answerNote } = await closeAndDie('answer-lane');
+  const buildersBefore = (await a.standin.calls()).filter((call) => call.kind === 'builder').length;
+  const refused = await a.answer('One more thing.');
+  assert.match(refused.error?.message ?? '', new RegExp(`^dispatch answer is refused: lane answer-lane closed in its close go's turn; its note is ${escapeRe(answerNote)}, so its builder conversation takes no answer\\. A new lane starts with dispatch start\\. Nothing was recorded or started\\.$`));
+  assert.match(refused.out, closedText('answer-lane', answerCloseRun, answerNote));
+  assert.equal((await a.standin.calls()).filter((call) => call.kind === 'builder').length, buildersBefore, 'no turn ran');
+  assert.equal((await readRunHistory(a.ws.rootDir, answerCloseRun))[0].note, answerNote);
+  assert.equal(existsSync(path.join(a.ws.rootDir, 'state', 'dispatch', 'answer-lane')), false);
+  assert.match((await a.answer('Still there?')).error?.message ?? '', /lane answer-lane has no dispatched builder conversation/);
+
+  // A lane start under the closed lane's id, whose admission recovers the
+  // run, starts from a fresh record, not the closed lane's.
+  const { s: n, closeRun: startCloseRun, note: startNote } = await closeAndDie('again-lane');
+  const oldConversation = (await n.record()).conversation_id;
+  await n.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(n.ws, 'again-lane')], lastText: 'Opened again.' }] } });
+  const restarted = await n.start();
+  const restartRun = n.runIdOf(restarted);
+  assert.match(restarted.out, closedText('again-lane', startCloseRun, startNote));
+  const fresh = await n.record();
+  assert.equal(fresh.gos.length, 1);
+  assert.equal(fresh.runs[0].id, restartRun);
+  assert.notEqual(fresh.conversation_id, oldConversation);
+  assert.equal((await readRunHistory(n.ws.rootDir, startCloseRun))[0].note, startNote);
+  await n.wait(restartRun);
+});
+
+test('the wait\'s --timeout bounds the grace given a run that recorded its end and still holds its lock (pass 5, R5.2)', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)], lastText: 'Opened.' }] } });
+  const runId = s.runIdOf(await s.start());
+  await s.wait(runId);
+  // A live holder (this process) naming the ended run, kept through the wait.
+  const { createProcessTable, processStartTime } = await import('../relay-state.js');
+  const { rm } = await import('node:fs/promises');
+  const lockPath = path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'lock.json');
+  await writeFile(lockPath, `${JSON.stringify({ lane: s.laneId, run_id: runId, token: 't', pid: process.pid, process_started_at: await processStartTime(createProcessTable(), process.pid), at: new Date().toISOString() })}\n`, 'utf8');
+  t.after(() => rm(lockPath, { force: true }));
+  const started = Date.now();
+  const stop = await s.cli(['dispatch', 'wait', runId, '--root', s.ws.rootDir, '--timeout', '0.02']);
+  const took = Date.now() - started;
+  assert.ok(took >= 1000 && took < 5000, `a 1.2 s --timeout returned after ${took} ms`);
+  assert.match(stop.out, /The builder's last message:\nOpened\./);
+});

@@ -269,15 +269,36 @@ async function recoverLaneRunLocked({ rootDir, laneId, table, hooks, settleTurnI
         : run.turn
           ? `the run's process stopped after its ${run.turn.kind} turn ended, before recording its stop`
           : run.runner ? 'the run\'s process stopped before its first turn started' : 'the run never started: the go command stopped before handing it over';
-  const text = `Run ${run.id} on lane ${laneId} stopped: ${reason}.${writeNote ? ` ${writeNote}` : ''} Recovery recorded its end${relay.pending ? ' and settled the relay\'s state' : ''}; a new go continues.`;
+  // A close go's turn that closed the lane before the run recorded its stop:
+  // the closure stands, so recovery says so, keeps the note for the history,
+  // and offers no go (pass 5, R5.1).
+  const closure = await laneClosedByCloseGo(rootDir, laneId, record);
+  const ending = closure
+    ? ` Lane ${laneId} closed in the close go's turn${closure.note ? `; its note is ${closure.note}` : ''}. Recovery recorded the run's end; the lane is closed, so no go continues it.`
+    : ` Recovery recorded its end${relay.pending ? ' and settled the relay\'s state' : ''}; a new go continues.`;
+  const text = `Run ${run.id} on lane ${laneId} stopped: ${reason}.${writeNote ? ` ${writeNote}` : ''}${ending}`;
   const turn = run.turn && !run.turn.ended ? { ...run.turn, ended: { at, how: inspected.settledByOwner ? 'prompt never sent; settled by the owner' : 'observed ended by recovery' }, possibly_partial: partial } : run.turn;
-  const stop = { at, kind: 'interrupted', reason, text };
+  const stop = { at, kind: 'interrupted', reason, text, ...(closure ? { note: closure.note } : {}) };
   // A test seam: a pause between reading the record and writing it.
   if (hooks?.beforeRecoverySave) await hooks.beforeRecoverySave();
   let next = withRun(record, run.id, { turn, step: 'stopped', stops: [...(run.stops ?? []), stop], ended: { at, kind: 'interrupted', by: 'recovery' } });
   next = await saveDispatchRecord(rootDir, laneId, next);
-  await appendRunHistoryOnce(rootDir, { run_id: run.id, lane: laneId, go_id: run.go_id, at, stop: 'interrupted', reason, text, note: null });
-  return { record: next, settled: { runId: run.id, text }, reserved: null };
+  await appendRunHistoryOnce(rootDir, { run_id: run.id, lane: laneId, go_id: run.go_id, at, stop: 'interrupted', reason, text, note: closure?.note ?? null });
+  return { record: next, settled: { runId: run.id, text, closed: closure }, reserved: null };
+}
+
+/**
+ * Whether the lane's close go closed it: the lane isn't open, and
+ * close-session's mark says so, or the last run is a close go's. A lane
+ * start's run before its first turn opens the lane is neither (pass 5, R5.1).
+ */
+async function laneClosedByCloseGo(rootDir, laneId, record) {
+  if (await laneIsOpen(rootDir, laneId)) return null;
+  const mark = await readClosedMark(rootDir, laneId);
+  if (mark) return { note: mark.note ?? null };
+  const run = latestRun(record);
+  const go = run ? record.gos.find((item) => item.id === run.go_id) : null;
+  return go?.kind === 'close' ? { note: null } : null;
 }
 
 // ---------------------------------------------------------------------------
@@ -395,6 +416,20 @@ export async function runDispatchGo(options, deps = {}) {
       if (recovered.reserved) throw new Error(`dispatch ${action} is refused: ${recovered.reserved} Nothing was recorded or started.`);
       if (recovered.settled) out(recovered.settled.text);
       current = recovered.record;
+      // A lane its close go closed, whether its run recorded the stop or
+      // recovery just did: its state goes as a closed lane's does, and its
+      // conversation takes no answer (pass 5, R5.1).
+      const closure = await laneClosedByCloseGo(rootDir, laneId, current);
+      if (closure) {
+        await removeClosedLaneState(rootDir, table);
+        if (action === 'answer') {
+          throw new Error(`dispatch answer is refused: lane ${laneId} closed in its close go's turn${closure.note ? `; its note is ${closure.note}` : ''}, so its builder conversation takes no answer. A new lane starts with dispatch start. Nothing was recorded or started.`);
+        }
+        current = await readDispatchRecord(rootDir, laneId);
+        if (current) {
+          throw new Error(`dispatch start is refused: lane ${laneId} closed, and its dispatch state stays until its last run lets its lock go. Give the go again then. Nothing was recorded or started.`);
+        }
+      }
     }
 
     // A relay in a terminal on the lane, or one holding the conversation, refuses.
@@ -574,10 +609,12 @@ export async function runDispatchWait(options, deps = {}) {
       // lock last: the wait prints the stop once it has, so a go given on the
       // stop isn't refused as a live run. A run that holds on longer than the
       // grace is printed anyway; the next go names it if it is still live.
+      // An explicit --timeout bounds the grace too (pass 5, R5.2).
       endedSeenAt ??= Date.now();
       const lock = await dispatchLockState(rootDir, found.laneId, table).catch(() => null);
-      if (lock?.live && lock.record?.run_id === runId && Date.now() - endedSeenAt < RUNNER_RELEASE_GRACE_MS) {
-        await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, 100)));
+      const graceLeft = Math.min(endedSeenAt + RUNNER_RELEASE_GRACE_MS, deadline ?? Infinity) - Date.now();
+      if (lock?.live && lock.record?.run_id === runId && graceLeft > 0) {
+        await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, 100, graceLeft)));
         continue;
       }
       const stop = found.run.stops.at(-1);
@@ -661,6 +698,11 @@ export async function runDispatchRecover(options, deps = {}) {
     if (lock.held && !lock.live && lock.record) {
       await releaseDispatchLock({ filePath: path.join(rootDir, 'state', 'dispatch', laneId, 'lock.json'), record: lock.record });
       out(`Released the dispatch lock that run ${lock.record.run_id} left behind.`);
+    }
+    // A run whose close go closed the lane: the lane's state goes now that
+    // its end is recorded (pass 5, R5.1).
+    if (recovered.settled?.closed) {
+      for (const lane of await removeClosedLaneState(rootDir, table)) out(`Removed closed lane ${lane}'s dispatch state; its runs are in the history.`);
     }
     return { exitCode: 0 };
   });
