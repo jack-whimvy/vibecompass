@@ -18,12 +18,17 @@ line, or Claude Code's permission dialog on the exact command:
 `vibecompass dispatch ask-rules` prints three ask rules for you to add to your
 own Claude Code settings, so that the agent's own attempt at a go raises the
 dialog; the package writes no settings. A project that never dispatches sees
-three changes. `ready-for-review` says what it read: the handoff and review-log
+four changes. `ready-for-review` says what it read: the handoff and review-log
 lines are marked as reads, and each worktree line says whether anything is
 staged and how many tracked and untracked files it read. The review relay
 names a usage limit as the reason it stopped. A relayed builder turn may run
 the lane's own commands in every builder mode, gets the lane's port and temp
-dir, and is told to re-mark with the CLI the relay runs. In a project that
+dir, and is told to re-mark with the CLI the relay runs. And a relay turn
+counts as running until no process it started is left, not only its process
+group: Claude Code runs each Bash command in a group of its own, so a command
+a turn leaves running, such as a dev server, now stops the relay with the lane
+reserved and names it; let it finish or stop it, then run
+`review-relay --recover`. In a project that
 dispatches, `close-session` and a relay in a terminal refuse while a
 dispatched run is live or left a run unsettled, until `dispatch recover`
 settles it, and only the live turn of your close go may close a dispatched
@@ -58,7 +63,10 @@ blocks don't change, and lifecycle commands write their project facts as
   `--timeout`, and prints the stop, from the run history after a closed lane's
   state is gone.
   `dispatch recover` settles a run that stopped without recording its end, and
-  never sends a signal: a relayed turn inside it keeps the lane reserved until
+  never sends a signal: a turn counts as running while any process carrying
+  its marker is left, inside its process group or outside it, so a command the
+  builder ran in a group of its own keeps the lane reserved, named, until it
+  ends; a relayed turn inside it keeps the lane reserved until
   it ends, the relay's state is then settled with the run, and a turn recorded
   before its process is settled by the owner with `--settle <turn-id>` once no
   process carries its id. Until then the lane's conversation stays locked, and
@@ -93,6 +101,16 @@ blocks don't change, and lifecycle commands write their project facts as
   Code conversation it ran in. It refuses while a dispatched run holds the
   lane or left a run unsettled, `--recover` included. A relay run in a
   terminal keeps its launch and its builder minimum, Claude Code 2.1.318.
+- **When a turn has ended.** A relay or dispatched turn counts as running until
+  its process group has ended and no process carrying the turn's marker is
+  left. Claude Code runs each Bash command in a process group of its own, so
+  before this a command could outlive a turn that was recorded as ended. Now,
+  once the tool has exited, the relay or the run waits a few seconds for such
+  processes, then stops with the lane and conversation reserved and names
+  them; recovery and `close-session` wait for them the same way. Nothing sends
+  them a signal. macOS doesn't show the environment of a system program, such
+  as `/bin/zsh` or a command under `/usr/bin`, so a command made only of those
+  isn't seen.
 - **`ready-for-review`** says what it read: the handoff and review-log lines
   are marked as reads, and a worktree line says whether anything is staged and
   how many tracked and untracked files it read, instead of "staged and working

@@ -308,6 +308,98 @@ test('a crash mid-turn is recovered without a signal: reserved while the turn ru
   assert.equal((await readRunHistory(s.ws.rootDir, runId)).length, 1);
 });
 
+function isRunning(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code === 'EPERM';
+  }
+}
+
+async function untilGone(pid) {
+  for (let tries = 0; tries < 200 && isRunning(pid); tries += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(isRunning(pid), false, `process ${pid} ended on its own`);
+}
+
+test('a builder command in a process group of its own keeps the turn unfinished after its group ends: the run stops reserved and names it, and recovery waits for it without a signal', async (t) => {
+  const s = await setup(t);
+  const pidFile = path.join(s.ws.tempDir, 'outside.pid');
+  const until = path.join(s.ws.tempDir, 'outside-done');
+  t.after(() => writeFile(until, 'x').catch(() => {}));
+  // As Claude Code runs a Bash command: its own group, the turn's environment.
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)] }, { outsideChild: { pidFile, until } }] } });
+  await s.wait(s.runIdOf(await s.start()));
+  const runId = s.runIdOf(await s.answer('Keep going.'));
+  const stop = await s.wait(runId);
+  const child = Number(await readFile(pidFile, 'utf8'));
+  const named = `its process group has ended, but a process it started outside that group still carries its marker \\(VIBECOMPASS_DISPATCH_TURN=${runId}/[0-9a-f]{12}\\): ${child} `;
+  assert.equal(stop.code, 1, stop.out);
+  assert.match(stop.out, new RegExp(`stopped: the builder's turn isn't over: ${named}.*The run sends no signal outside the turn's group\\. The lane and conversation stay reserved`));
+  assert.match(stop.out, /The run's process has exited with a turn unsettled, so the lane stays reserved/);
+  assert.equal(isRunning(child), true, 'the command outside the group got no signal');
+  const run = (await s.record()).runs.at(-1);
+  assert.equal(run.ended, null);
+  assert.equal(run.turn.ended, null);
+
+  const reserved = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
+  assert.equal(reserved.code, 1);
+  assert.match(reserved.out, new RegExp(`run ${runId} on lane disp-lane stopped without recording its end, and its answer turn is still running \\(${named}.*The lane stays reserved, and nothing sends a signal`));
+  const refused = await s.answer('Another go.');
+  assert.match(refused.error?.message ?? '', new RegExp(`dispatch answer is refused: run ${runId} on lane disp-lane stopped without recording its end, and its answer turn is still running \\(${named}`));
+  assert.equal(isRunning(child), true);
+
+  await writeFile(until, 'x');
+  await untilGone(child);
+  const settled = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
+  assert.equal(settled.code, 0, settled.out);
+  assert.match(settled.out, new RegExp(`Run ${runId} on lane disp-lane stopped: the run stopped with its answer turn unsettled, and that turn's processes have since ended \\(no process is left in the group\\); the turn may have run partly\\. Recovery recorded its end`));
+  assert.equal((await readRunHistory(s.ws.rootDir, runId)).length, 1);
+});
+
+test('a crash mid-turn whose tool then exits while its command runs in a group of its own: recovery keeps the lane reserved until the command ends, then settles (the live recheck\'s case)', async (t) => {
+  const s = await setup(t);
+  const pidFile = path.join(s.ws.tempDir, 'outside.pid');
+  const until = path.join(s.ws.tempDir, 'outside-done');
+  const release = path.join(s.ws.tempDir, 'release');
+  t.after(() => writeFile(until, 'x').catch(() => {}));
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)] }, { outsideChild: { pidFile, until }, waitFor: release }] } });
+  await s.wait(s.runIdOf(await s.start()));
+  const runId = s.runIdOf(await s.answer('Keep going.'));
+  let record;
+  for (let index = 0; index < 100; index += 1) {
+    record = await s.record();
+    if (record.runs.at(-1).turn?.pgid) break;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  await waitForPromptRead(s, 'builder', 2);
+  const tool = record.runs.at(-1).turn.pid;
+  process.kill(record.runs.at(-1).runner.pid, 'SIGKILL');
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const whileTool = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
+  assert.equal(whileTool.code, 1);
+  assert.match(whileTool.out, /its answer turn is still running \(the turn's process is still running/);
+
+  // The tool exits; the command it ran in a group of its own goes on.
+  await writeFile(release, 'go', 'utf8');
+  await untilGone(tool);
+  const child = Number(await readFile(pidFile, 'utf8'));
+  assert.equal(isRunning(child), true);
+  const reserved = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
+  assert.equal(reserved.code, 1, reserved.out);
+  assert.match(reserved.out, new RegExp(`run ${runId} on lane disp-lane stopped without recording its end, and its answer turn is still running \\(its process group has ended, but a process it started outside that group still carries its marker \\(VIBECOMPASS_DISPATCH_TURN=${runId}/[0-9a-f]{12}\\): ${child} .*The lane stays reserved, and nothing sends a signal`));
+  const closeArgs = ['close-session', '--root', s.ws.rootDir, '--session', s.laneId, '--title', 'x', '--completed', 'x', '--next-step', 'x', '--architecture-docs', 'not-needed', '--decision-log', 'not-needed', '--session-maintenance', 'not-needed'];
+  const close = await s.cli(closeArgs);
+  assert.match(close.error?.message ?? '', /close-session is refused/);
+  assert.equal(isRunning(child), true, 'nothing signaled the command');
+
+  await writeFile(until, 'x');
+  await untilGone(child);
+  const settled = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
+  assert.equal(settled.code, 0, settled.out);
+  assert.match(settled.out, new RegExp(`Run ${runId} on lane disp-lane stopped: the run's process stopped during its answer turn, whose process group has ended \\(no process is left in the group\\); the turn may have run partly`));
+});
+
 test('refusals: one the floor deny list covers stops the run; another in a turn that marked is reported and the run goes on', async (t) => {
   const denied = (command) => ({ tool_name: 'Bash', tool_input: { command } });
   const s = await setup(t);

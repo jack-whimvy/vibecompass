@@ -64,11 +64,12 @@ import {
   RELAY_TURN_MARKER,
   emptyRelayState,
   findMarkedProcesses,
-  inspectProcessGroup,
+  inspectTurnProcesses,
   readRelayState,
   releaseConversationLock,
   releaseLaneLock,
   saveRelayState,
+  turnProcessesState,
   turnUnfinished,
   writeUnfinished,
 } from './relay-state.js';
@@ -220,6 +221,12 @@ function openFindingLines(parsed) {
  */
 function groupStillRunning(ctx, role, passNumber, result, unrecorded = null) {
   const recover = ctx.commands.recover;
+  if (result.outside) {
+    // Its group ended, but a command it ran in a group of its own carries its
+    // marker (D-426): named, never signaled.
+    const listed = result.outside.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
+    return new RelayStop('interrupted', `the ${role} turn for pass ${passNumber} isn't over: ${result.outside.reason}${listed ? `: ${listed}` : ''}. The relay sends no signal outside the turn's group. The lane and conversation stay reserved; let those processes finish, or stop them, then run \`${recover}\`.${unrecorded ? ` relay.json couldn't record the turn's process (${unrecorded}), so run it in a terminal.` : ''}`, { reserved: true }); // D-426
+  }
   if (unrecorded) {
     return new RelayStop('interrupted', `the ${role} turn for pass ${passNumber} was ended, but its process group (${result.pgid}, process ${result.pid}) was still present after SIGKILL, and relay.json couldn't record it (${unrecorded}). The lane and conversation stay reserved until you settle it: check that no process in group ${result.pgid} is left (\`ps -A -o pid,pgid,command\`), stop any you find, then run \`${recover}\` in a terminal, which looks for the turn's processes by its id and, with none found, asks you to settle it.`, { reserved: true }); // D-419 item 10
   }
@@ -805,7 +812,8 @@ async function recoverLane({ state, save, table, rootDir, laneDir, laneId, workt
         }
       }
     } else {
-      const group = await inspectProcessGroup(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at });
+      // The turn's commands may run in groups of their own, carrying its id (D-426).
+      const group = await inspectTurnProcesses(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at, marker: turn.id });
       if (group.state === 'ended') {
         const partial = Boolean(turn.prompt_sent);
         const ended = { ...turn, ended: { at: new Date().toISOString(), how: 'observed ended' }, possibly_partial: partial, partial_reported_at: partial ? new Date().toISOString() : null };
@@ -821,7 +829,7 @@ async function recoverLane({ state, save, table, rootDir, laneDir, laneId, workt
       } else {
         const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
         reserved = true;
-        stopReason = `the ${turn.role} turn for pass ${turn.pass} from a stopped relay is ${group.state === 'active' ? 'still running' : 'uncertain'} (${group.reason}${listed ? `: ${listed}` : ''}). The lane and conversation stay reserved; the relay sends no signal. Let it finish, or stop those processes yourself, then run \`${commands.recover}\` again.`; // D-419 item 10
+        stopReason = `the ${turn.role} turn for pass ${turn.pass} from a stopped relay is ${turnProcessesState(group)} (${group.reason}${listed ? `: ${listed}` : ''}). The lane and conversation stay reserved; the relay sends no signal. Let it finish, or stop those processes yourself, then run \`${commands.recover}\` again.`; // D-419 item 10, D-426
         notes.push(stopReason);
       }
     }
@@ -1030,6 +1038,7 @@ async function reviewerTurn(ctx, { passNumber, mark, comparison, parsed, pastCap
     // The turn's id rides in its environment, so recovery can tell its
     // processes from any other session's (D-419 item 10).
     env: { ...reviewerTurnEnv(ctx.env), [RELAY_TURN_MARKER]: turnId },
+    marker: { variable: RELAY_TURN_MARKER, value: turnId },
     input: prompt,
     timeoutMs: ctx.reviewerTimeoutMs,
     table,
@@ -1235,6 +1244,7 @@ async function builderTurn(ctx, passNumber, markBefore) {
     args: launch.args,
     cwd: ctx.relayCwd,
     env: { ...builderTurnEnv(ctx.env, { ghConfigDir, relayToken: ctx.token }), ...(laneEnv ?? {}), [RELAY_TURN_MARKER]: turnId },
+    marker: { variable: RELAY_TURN_MARKER, value: turnId },
     input: builderPrompt({ laneId, passNumber, rootDir: ctx.rootDir, paths: markBefore.paths ?? [], laneTmpDir: laneEnv?.TMPDIR ?? null }),
     timeoutMs: ctx.builderTimeoutMs,
     table,

@@ -68,9 +68,25 @@ function spawnLingering(pidFile) {
 }
 
 // A helper that leaves the tool's process group (a new session) and keeps the
-// tool's stdout and stderr open after the tool and its group are gone.
+// tool's stdout and stderr open after the tool and its group are gone. It
+// drops the turn's markers, as a program whose environment macOS doesn't show
+// would, so its tests see the pipes alone; a marked process outside the group
+// is `outsideChild`.
 function spawnPipeHolder(pidFile) {
-  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { detached: true, stdio: ['ignore', 'inherit', 'inherit'] });
+  const env = { ...process.env };
+  delete env.VIBECOMPASS_RELAY_TURN_ID;
+  delete env.VIBECOMPASS_DISPATCH_TURN;
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000);'], { detached: true, env, stdio: ['ignore', 'inherit', 'inherit'] });
+  child.unref();
+  writeFileSync(pidFile, String(child.pid));
+}
+
+// A command the tool runs in a process group of its own, as Claude Code runs
+// each Bash command: it keeps the turn's environment, its marker included,
+// holds none of the tool's pipes, and runs until `until` exists or a minute
+// has passed.
+function spawnOutsideChild({ pidFile, until }) {
+  const child = spawn(process.execPath, ['-e', `const fs = require('fs'); const end = Date.now() + 60000; const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(until)}) || Date.now() > end) clearInterval(timer); }, 50);`], { detached: true, stdio: 'ignore' });
   child.unref();
   writeFileSync(pidFile, String(child.pid));
 }
@@ -173,6 +189,7 @@ async function codex() {
   record({ kind: 'review', args, cwd: process.cwd(), prompt, relayTurn: Boolean(process.env.VIBECOMPASS_RELAY_TURN), turnId: process.env.VIBECOMPASS_RELAY_TURN_ID ?? null });
   if (turn.lingeringPidFile) spawnLingering(turn.lingeringPidFile);
   if (turn.pipeHolderPidFile) spawnPipeHolder(turn.pipeHolderPidFile);
+  if (turn.outsideChild) spawnOutsideChild(turn.outsideChild);
   if (turn.waitFor) await waitFor(turn.waitFor);
   if (turn.sleepMs) await sleep(turn.sleepMs);
   await runActions(turn.actions, {});
@@ -221,6 +238,7 @@ async function claude() {
     VIBECOMPASS_LANE_TMPDIR: process.env.VIBECOMPASS_LANE_TMPDIR ?? null,
     claudeNames: Object.keys(process.env).filter((name) => name === 'CLAUDECODE' || name.startsWith('CLAUDE_')).sort(),
   } });
+  if (turn.outsideChild && prompt !== '') spawnOutsideChild(turn.outsideChild);
   if (!reviewer && prompt === '') {
     // As Claude Code 2.1.318 does when resumed with an empty stdin: no turn.
     process.stderr.write('Error: No deferred tool marker found in the resumed session. Provide a prompt to continue the conversation.\n');

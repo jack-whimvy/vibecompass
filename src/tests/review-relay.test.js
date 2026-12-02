@@ -543,7 +543,7 @@ test('a relay that dies during a turn: recovery keeps the lane reserved, sends n
 
   const signals = { count: 0 };
   const table = (await import('../relay-state.js')).createProcessTable();
-  const countingTable = { list: () => table.list(), killGroup: () => { signals.count += 1; return true; } };
+  const countingTable = { list: () => table.list(), listEnvironments: () => table.listEnvironments(), killGroup: () => { signals.count += 1; return true; } };
   const reserved = await s.relay(['--recover'], { relayProcessTable: countingTable });
   assert.equal(reserved.code, 1);
   assert.match(reserved.out, /the reviewer turn for pass 1 from a stopped relay is still running .*The lane and conversation stay reserved; the relay sends no signal/);
@@ -581,7 +581,7 @@ test('a relay that dies after starting a tool and before sending its prompt: no 
   const waiting = spawn(process.execPath, ['-e', 'process.stdin.resume()'], { detached: true, stdio: ['pipe', 'ignore', 'ignore'] });
   const table = (await import('../relay-state.js')).createProcessTable();
   const startedAt = (await table.list()).find((row) => row.pid === waiting.pid)?.startedAt;
-  await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.lane.laneId), run: { id: 'dead-run', go: { kind: 'normal', ceiling: 3, mode: 'one-pass' }, stopped: null }, step: 'reviewer-turn', turn: { role: 'reviewer', pass: 1, pid: waiting.pid, pgid: waiting.pid, process_started_at: startedAt, prompt_sent: false, ended: null } });
+  await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.lane.laneId), run: { id: 'dead-run', go: { kind: 'normal', ceiling: 3, mode: 'one-pass' }, stopped: null }, step: 'reviewer-turn', turn: { id: 'dead00000001', role: 'reviewer', pass: 1, pid: waiting.pid, pgid: waiting.pid, process_started_at: startedAt, prompt_sent: false, ended: null } });
   const reserved = await s.relay(['--recover']);
   assert.match(reserved.out, /still running/);
   waiting.stdin.end();
@@ -733,6 +733,7 @@ test('a group still present after SIGKILL keeps the turn unfinished and the conv
     async list() {
       return [...(await real.list()), ...[...ended].map((pgid) => ({ pid: 999_990, pgid, startedAt: 'Fri Dec 31 23:59:59 2099', command: 'ghost' }))];
     },
+    listEnvironments: () => real.listEnvironments(),
     killGroup(pgid, signal) {
       ended.add(pgid);
       return real.killGroup(pgid, signal);
@@ -923,6 +924,87 @@ test('a helper outside the turn\'s group that holds its output open delays neith
   assert.equal(isRunning(await readHolder(lateFile)), true, 'the helper outside the group got no signal');
 });
 
+test('a command the turn ran in a process group of its own keeps the turn unfinished after its group ends: the relay stops reserved and names it, recovery and close wait for it without a signal, and a table without environments leaves it uncertain', async (t) => {
+  const s = await setup(t);
+  const pidFile = path.join(s.ws.tempDir, 'outside.pid');
+  const until = path.join(s.ws.tempDir, 'outside-done');
+  t.after(() => writeFile(until, 'x').catch(() => {}));
+  // As Claude Code runs a Bash command: its own group, the turn's environment.
+  await s.standin.setScenario({ codex: { version: '0.171.0', reviewTurns: [{ outsideChild: { pidFile, until }, answer: CLEAN_ANSWER }] } });
+  await s.mark(null);
+  const started = Date.now();
+  const result = await s.relay(codexArgs, { relayKillGraceMs: 300 });
+  const child = Number(await readFile(pidFile, 'utf8'));
+  assert.equal(result.code, 1, result.out);
+  assert.ok(Date.now() - started < 15_000, 'the relay waited a grace period, not for the command');
+  const named = `its process group has ended, but a process it started outside that group still carries its marker \\(VIBECOMPASS_RELAY_TURN_ID=[0-9a-f]+\\): ${child} `;
+  assert.match(result.out, new RegExp(`Stopped: the reviewer turn for pass 1 isn't over: ${named}.*The relay sends no signal outside the turn's group\\. The lane and conversation stay reserved`));
+  assert.equal(isRunning(child), true, 'the command outside the group got no signal');
+  assert.equal((await readRelayState(s.lane.laneDir)).turn.ended, null, 'the turn stays unfinished');
+  assert.equal(parse(await s.wip()).passCount, 0, 'no pass is written from a turn that isn\'t over');
+
+  const signals = { count: 0 };
+  const real = createProcessTable();
+  const counting = { list: () => real.list(), listEnvironments: () => real.listEnvironments(), killGroup: () => { signals.count += 1; return true; } };
+  const reserved = await s.relay(['--recover'], { relayProcessTable: counting });
+  assert.equal(reserved.code, 1);
+  assert.match(reserved.out, new RegExp(`the reviewer turn for pass 1 from a stopped relay is still running \\(${named}.*The lane and conversation stay reserved; the relay sends no signal`));
+  await assert.rejects(closeProjectSession({ cwd: s.ws.tempDir, rootDir: s.ws.rootDir, sessionId: s.lane.laneId, ...CLOSE, relayProcessTable: counting }), new RegExp(`reviewer turn on lane relay-lane is still running \\(${named}`));
+  const blind = { list: () => real.list(), killGroup: () => { signals.count += 1; return true; } };
+  const uncertain = await s.relay(['--recover'], { relayProcessTable: blind });
+  assert.equal(uncertain.code, 1);
+  assert.match(uncertain.out, /from a stopped relay is uncertain \(its process group has ended, but the processes carrying its marker couldn't be looked for \(this process table shows no environments\)\)/);
+  assert.equal(signals.count, 0, 'recovery and close send zero signals');
+  assert.equal(isRunning(child), true);
+
+  await writeFile(until, 'x');
+  for (let tries = 0; tries < 100 && isRunning(child); tries += 1) await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(isRunning(child), false, 'the command ended on its own');
+  const settled = await s.relay(['--recover'], { relayProcessTable: counting });
+  assert.match(settled.out, /The reviewer turn for pass 1 was running when a relay stopped, and its process group has ended .*it may have run partly/);
+  assert.ok((await readRelayState(s.lane.laneDir)).turn.ended, 'recovery recorded the turn\'s end once nothing carried its marker');
+  assert.equal(signals.count, 0);
+});
+
+test('a turn waiting on a marked process outside its ended group never signals that group\'s id again, even when its timeout fires, and returns the process', async () => {
+  const { runTurn } = await import('../relay-turn.js');
+  const real = createProcessTable();
+  const marker = { variable: 'VIBECOMPASS_RELAY_TURN_ID', value: 'feedfeedfeed' };
+  const outsider = { pid: 999_993, pgid: 999_993, startedAt: 'Fri Dec 31 23:59:59 2099', command: 'node outside' };
+  const signals = [];
+  const table = {
+    list: async () => [...(await real.list()), outsider],
+    listEnvironments: async () => [...(await real.listEnvironments()), { ...outsider, text: `${outsider.command} ${marker.variable}=${marker.value}` }],
+    killGroup: (pgid, signal) => {
+      signals.push([pgid, signal]);
+      return true;
+    },
+  };
+  // The tool exits as soon as its stdin closes; the timeout fires while the
+  // turn waits out the grace on the process outside its group.
+  const result = await runTurn({
+    command: process.execPath,
+    args: ['-e', 'process.stdin.resume(); process.stdin.on("end", () => process.exit(0));'],
+    cwd: os.tmpdir(),
+    env: process.env,
+    input: 'x',
+    timeoutMs: 400,
+    table,
+    onSpawned: async () => {},
+    active: {},
+    marker,
+    killGraceMs: 1500,
+    settleMs: 100,
+    drainMs: 100,
+  });
+  assert.equal(result.code, 0);
+  assert.equal(result.timedOut, true, 'the timeout fired during the wait');
+  assert.equal(result.groupEnded, false);
+  assert.equal(result.outside.state, 'outside');
+  assert.deepEqual(result.outside.processes.map((row) => row.pid), [999_993]);
+  assert.deepEqual(signals, [], 'no signal to the ended group\'s id, and none outside it');
+});
+
 // ---------------------------------------------------------------------------
 // Pass 3's cases: owner control, review authorship, recovery, and stops.
 
@@ -996,7 +1078,7 @@ test('a turn recovery reports as possibly partial is reported once', async (t) =
   const s = await setup(t);
   await s.standin.setScenario({ codex: { version: '0.171.0', reviewTurns: [{ answer: CLEAN_ANSWER }] } });
   await s.mark(null);
-  const empty = { async list() { return []; }, killGroup() {} };
+  const empty = { async list() { return []; }, async listEnvironments() { return []; }, killGroup() {} };
   await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.lane.laneId), run: { id: 'dead', go: { kind: 'normal', ceiling: 3, mode: 'one-pass', pass_count_at_go: 0 }, stopped: null }, step: 'reviewer-turn', turn: { id: 'turn-one', role: 'reviewer', pass: 1, pid: 4400, pgid: 4400, process_started_at: 'x', prompt_sent: true, ended: null }, writes: [] });
   const first = await s.relay(['--recover'], { relayProcessTable: empty });
   assert.match(first.out, /The reviewer turn for pass 1 was running when a relay stopped, and its process group has ended .*it may have run partly/);
@@ -1018,6 +1100,7 @@ test('a failed save of the turn\'s process with a group that won\'t end keeps an
     async list() {
       return [...(await real.list()), ...[...ended].map((pgid) => ({ pid: 999_990, pgid, startedAt: 'Fri Dec 31 23:59:59 2099', command: 'ghost' }))];
     },
+    listEnvironments: () => real.listEnvironments(),
     killGroup(pgid, signal) {
       ended.add(pgid);
       return real.killGroup(pgid, signal);
@@ -1490,6 +1573,7 @@ test('after the leader exits, a group member that stays is read once per poll in
       if (!cached || now - cached.at > 1000) cached = { at: now, rows: await real.list() };
       return [...cached.rows, ...(member && now < member.until ? [{ pid: 999_992, pgid: member.pgid, startedAt: 'Fri Dec 31 23:59:59 2099', command: 'a member that stays' }] : [])];
     },
+    listEnvironments: () => real.listEnvironments(),
     killGroup: (pgid, signal) => real.killGroup(pgid, signal),
   };
   const result = await s.relay(codexArgs, { relayProcessTable: table });

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { writeFileAtomic } from './relay-mark.js';
-import { findMarkedProcesses, inspectProcessGroup, lockHolderAlive, processStartTime, readRelayState, turnUnfinished, writeUnfinished } from './relay-state.js';
+import { findMarkedProcesses, inspectTurnProcesses, lockHolderAlive, processStartTime, readRelayState, turnProcessesState, turnUnfinished, writeUnfinished } from './relay-state.js';
 import { withMemoryRootLock } from './serialization.js';
 
 // D-425 item 11: a dispatched run's state lives under the memory root's
@@ -270,10 +270,11 @@ export async function inspectStoppedRun(run, table, { settleTurnId = null } = {}
     if (settleTurnId === turn.id) return { state: 'settleable', reason: 'no process carries its id, and the owner settled it', partial: false, settledByOwner: true };
     return { state: 'reserved', reason: `${head}. No running process carries its id, but a program it started that shows no environment can't be ruled out`, ownerSettle: turn.id };
   }
-  const group = await inspectProcessGroup(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at });
+  // The turn's commands may run in groups of their own, carrying its id (D-426).
+  const group = await inspectTurnProcesses(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at, marker: `${run.id}/${turn.id}`, variable: 'VIBECOMPASS_DISPATCH_TURN' });
   if (group.state === 'ended') return { state: 'settleable', reason: group.reason, partial: Boolean(turn.prompt_sent) };
   const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
-  return { state: 'reserved', reason: `its ${turn.kind} turn is ${group.state === 'active' ? 'still running' : 'uncertain'} (${group.reason}${listed ? `: ${listed}` : ''})` };
+  return { state: 'reserved', reason: `its ${turn.kind} turn is ${turnProcessesState(group)} (${group.reason}${listed ? `: ${listed}` : ''})` };
 }
 
 /**
@@ -316,10 +317,10 @@ export async function inspectEmbeddedRelay({ rootDir, laneId, runId, table, sett
     if (settleTurnId === turn.id) return { state: 'clear', reason: 'no process carries its id, and the owner settled it', pending: true, turn, write, settledByOwner: true };
     return { state: 'reserved', reason: `${head}. No running process carries its id, but a program it started that shows no environment can't be ruled out`, ownerSettle: turn.id };
   }
-  const group = await inspectProcessGroup(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at });
+  const group = await inspectTurnProcesses(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at, marker: turn.id });
   if (group.state === 'ended') return { state: 'clear', reason: group.reason, pending: true, turn, write };
   const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
-  return { state: 'reserved', reason: `the relay inside it has its ${turn.role} turn for pass ${turn.pass} ${group.state === 'active' ? 'still running' : 'uncertain'} (${group.reason}${listed ? `: ${listed}` : ''})` };
+  return { state: 'reserved', reason: `the relay inside it has its ${turn.role} turn for pass ${turn.pass} ${turnProcessesState(group)} (${group.reason}${listed ? `: ${listed}` : ''})` };
 }
 
 /**

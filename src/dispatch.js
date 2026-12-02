@@ -263,7 +263,11 @@ async function recoverLaneRunLocked({ rootDir, laneId, table, hooks, settleTurnI
   const reason = relayTurn
     ? `the run's process stopped during the relay's ${relayTurn.role} turn for pass ${relayTurn.pass}, whose process group has ended (${relay.reason}); that turn ${relayTurn.prompt_sent ? 'may have run partly' : 'got no prompt, so no model turn ran'}`
     : dispatchTurnUnfinished(run)
-      ? `the run's process stopped during its ${run.turn.kind} turn, whose process group has ended (${inspected.reason}); the turn ${partial ? 'may have run partly' : 'got no prompt, so no model turn ran'}`
+      ? run.stops?.length
+        // The run recorded a stop with the turn's processes still there, and
+        // left the lane reserved until they ended (D-426).
+        ? `the run stopped with its ${run.turn.kind} turn unsettled, and that turn's processes have since ended (${inspected.reason}); the turn ${partial ? 'may have run partly' : 'got no prompt, so no model turn ran'}`
+        : `the run's process stopped during its ${run.turn.kind} turn, whose process group has ended (${inspected.reason}); the turn ${partial ? 'may have run partly' : 'got no prompt, so no model turn ran'}`
       : run.step === 'relay' || relay.pending
         ? 'the run\'s process stopped inside the relay, with no turn running'
         : run.turn
@@ -1027,6 +1031,7 @@ async function ownerTextTurn(ctx) {
     args: launch.args,
     cwd: ctx.toolingRoot,
     env: dispatchTurnEnv(ctx.env, { runId: ctx.runId, turnId, laneEnv }),
+    marker: { variable: DISPATCH_TURN_VARIABLE, value: `${ctx.runId}/${turnId}` },
     input,
     timeoutMs,
     table: ctx.table,
@@ -1043,8 +1048,13 @@ async function ownerTextTurn(ctx) {
   }
   if (result.recordError) {
     await ctx.save({ turn: { ...ctx.getRun().turn, pid: result.pid, pgid: result.pgid, process_started_at: result.startedAt, prompt_sent: false, identity_recorded_late: true, ended: result.groupEnded ? { at: new Date().toISOString(), how: 'prompt never sent' } : null } }).catch(() => {});
-    if (!result.groupEnded) throw new DispatchStop('interrupted', `the builder's process couldn't be recorded (${result.recordError}) and its group was still present after SIGKILL; the lane stays reserved until \`${ctx.commands.recover()}\` finds it gone.`);
+    if (!result.groupEnded) throw new DispatchStop('interrupted', `the builder's process couldn't be recorded (${result.recordError}) and ${result.outside ? `the turn isn't over: ${result.outside.reason}${listOutside(result.outside)}` : 'its group was still present after SIGKILL'}; the lane stays reserved until \`${ctx.commands.recover()}\` finds it gone.`);
     throw new DispatchStop('failure', `the builder's process couldn't be recorded (${result.recordError}), so its stdin was closed empty: no model turn ran.`);
+  }
+  if (result.outside) {
+    // Its group ended, but a command it ran in a group of its own carries its
+    // marker (D-426): named, never signaled.
+    throw new DispatchStop('interrupted', `the builder's turn isn't over: ${result.outside.reason}${listOutside(result.outside)}. The run sends no signal outside the turn's group. The lane and conversation stay reserved; let those processes finish, or stop them, then run \`${ctx.commands.recover()}\`.`);
   }
   if (!result.groupEnded) {
     throw new DispatchStop('interrupted', `the builder's turn was ended, but its process group (${result.pgid}) was still present after SIGKILL. The lane and conversation stay reserved; when those processes are gone, run \`${ctx.commands.recover()}\`.`);
@@ -1179,4 +1189,10 @@ async function relayAfterTurn(ctx, outcome) {
   });
   const details = result.details ?? {};
   return new DispatchStop(result.kind, `the relay stopped: ${result.reason}`, { last: details.last ?? '', denials: details.denials ?? [], reported: [...(outcome.reported ?? []), ...reported] });
+}
+
+/** The processes a turn left outside its group, as a stop lists them (D-426). */
+function listOutside(outside) {
+  const listed = outside.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
+  return listed ? `: ${listed}` : '';
 }

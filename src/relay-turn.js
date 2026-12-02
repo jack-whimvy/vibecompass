@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { appendFile } from 'node:fs/promises';
 import { createInterface } from 'node:readline';
-import { inspectProcessGroup, processStartTime } from './relay-state.js';
+import { inspectProcessGroup, markedProcessesLeft, processStartTime } from './relay-state.js';
 
 // One agent turn in its own process group (D-419 item 10), shared by the
 // review relay and the dispatch (D-425 item 11).
@@ -30,12 +30,15 @@ export function formatMinutes(ms) {
  * Runs one turn in its own process group (D-419 item 10): the tool starts
  * with stdin open and the prompt unsent; `onSpawned` records its identity;
  * then the prompt is sent and stdin closed. The turn runs until every process
- * in the group has exited. `onLine` may return a reason to end the group.
+ * in the group has exited and, with `marker` ({ variable, value }), no process
+ * outside the group carries the turn's marker (D-426): one still there a kill
+ * grace after the group ended is returned in `outside`, gets no signal, and
+ * leaves `groupEnded` false. `onLine` may return a reason to end the group.
  * `deliver`, when given, makes the last check before the prompt: it is called
  * with `send` and returns null once it has sent the prompt, or the reason it
  * withheld it, and stdin then closes empty.
  */
-export async function runTurn({ command, args, cwd, env, input, timeoutMs, table, onSpawned, deliver = null, onLine = () => null, logPath, active, killGraceMs = KILL_GRACE_MS, settleMs = GROUP_SETTLE_MS, drainMs = DRAIN_MS }) {
+export async function runTurn({ command, args, cwd, env, input, timeoutMs, table, onSpawned, deliver = null, onLine = () => null, logPath, active, marker = null, killGraceMs = KILL_GRACE_MS, settleMs = GROUP_SETTLE_MS, drainMs = DRAIN_MS }) {
   let child;
   try {
     child = spawn(command, args, { cwd, env, detached: true, stdio: ['pipe', 'pipe', 'pipe'] });
@@ -66,11 +69,14 @@ export async function runTurn({ command, args, cwd, env, input, timeoutMs, table
   let pgid = null;
   let terminatedAt = null;
   let killTimer = null;
+  // Once the group is seen gone, its id is never signaled again: a new group
+  // may hold it by then, while the turn waits on processes outside it.
+  let groupGone = false;
   // Ending the group: SIGTERM now, SIGKILL after the grace period. The kill
   // timer is tracked, keeps the process alive until it fires, and is cleared
   // once the whole group is gone.
   const endGroup = () => {
-    if (pgid === null || terminatedAt !== null) return;
+    if (pgid === null || terminatedAt !== null || groupGone) return;
     terminatedAt = Date.now();
     table.killGroup(pgid, 'SIGTERM');
     killTimer = setTimeout(() => {
@@ -105,7 +111,7 @@ export async function runTurn({ command, args, cwd, env, input, timeoutMs, table
   const pid = child.pid;
   pgid = pid;
   // Ctrl-C from here on ends this group.
-  active.group = { pgid, kill: (signal) => table.killGroup(pgid, signal), terminate: endGroup };
+  active.group = { pgid, kill: (signal) => (groupGone ? false : table.killGroup(pgid, signal)), terminate: endGroup };
   const timer = setTimeout(() => {
     timedOut = true;
     endGroup();
@@ -156,14 +162,28 @@ export async function runTurn({ command, args, cwd, env, input, timeoutMs, table
   // A tool's own child can outlive it: the turn runs until its process has
   // exited and its whole group is gone. A group being ended gets SIGKILL after
   // the grace period; one still there after that is uncertain, and the caller
-  // keeps it reserved.
+  // keeps it reserved. A command the tool ran in a group of its own carries
+  // the turn's marker: after the group ends, such processes get the grace
+  // period to go, and no signal (D-426).
   let groupEnded = false;
+  let outside = null;
+  let outsideSince = null;
   for (;;) {
     if (exitInfo) {
-      const group = await inspectProcessGroup(table, { pgid, pid, startedAt });
+      const group = groupGone ? { state: 'ended' } : await inspectProcessGroup(table, { pgid, pid, startedAt });
       if (group.state === 'ended') {
-        groupEnded = true;
-        break;
+        groupGone = true;
+        if (killTimer) {
+          clearTimeout(killTimer);
+          killTimer = null;
+        }
+        outside = marker ? await markedProcessesLeft(table, marker.value, marker.variable) : null;
+        if (!outside) {
+          groupEnded = true;
+          break;
+        }
+        outsideSince ??= Date.now();
+        if (Date.now() - outsideSince > killGraceMs) break;
       }
     }
     if (terminatedAt !== null && Date.now() - terminatedAt > killGraceMs + settleMs) break;
@@ -173,7 +193,7 @@ export async function runTurn({ command, args, cwd, env, input, timeoutMs, table
     await (exitInfo ? poll : Promise.race([exited, poll]));
   }
   clearTimeout(timer);
-  if (groupEnded && killTimer) {
+  if (groupGone && killTimer) {
     clearTimeout(killTimer);
     killTimer = null;
   }
@@ -188,5 +208,5 @@ export async function runTurn({ command, args, cwd, env, input, timeoutMs, table
     child.stderr.destroy();
   }
   active.group = null;
-  return { code: exitInfo?.code ?? null, signal: exitInfo?.signal ?? null, stdout: stdoutLines.join('\n'), stderr: stderrChunks.join('').trim(), timedOut, aborted, interrupted: active.interrupted, recordError, promptSent, withheld, deliverError, groupEnded, pipesHeld: !pipesClosed, pid, pgid, startedAt };
+  return { code: exitInfo?.code ?? null, signal: exitInfo?.signal ?? null, stdout: stdoutLines.join('\n'), stderr: stderrChunks.join('').trim(), timedOut, aborted, interrupted: active.interrupted, recordError, promptSent, withheld, deliverError, groupEnded, outside: groupEnded ? null : outside, pipesHeld: !pipesClosed, pid, pgid, startedAt };
 }

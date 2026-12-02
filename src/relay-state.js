@@ -188,6 +188,39 @@ export async function inspectProcessGroup(table, { pgid, pid, startedAt }) {
   return { state: 'uncertain', processes: members, reason: 'processes remain in the group without its leader, so they can\'t be told from a reused group' };
 }
 
+/**
+ * The processes outside a turn's group that carry its marker (D-426): Claude
+ * Code runs each Bash command in a process group of its own, so a command can
+ * outlive the turn's group. Null when the table shows none; otherwise
+ * `outside` with the processes (verified and ambiguous alike), or `uncertain`
+ * when the table can't be read with environments. Nothing here signals.
+ */
+export async function markedProcessesLeft(table, marker, variable = RELAY_TURN_MARKER) {
+  const found = await findMarkedProcesses(table, marker, variable);
+  if (!found.ok) return { state: 'uncertain', processes: [], reason: `its process group has ended, but the processes carrying its marker couldn't be looked for (${found.reason})` };
+  const seen = [...found.verified, ...found.ambiguous];
+  if (seen.length === 0) return null;
+  return { state: 'outside', processes: seen, reason: `its process group has ended, but ${seen.length === 1 ? 'a process it started outside that group still carries' : `${seen.length} processes it started outside that group still carry`} its marker (${variable}=${marker})` };
+}
+
+/**
+ * A recorded turn's processes (D-419 item 10, D-426): its group as
+ * `inspectProcessGroup` reads it, and once that group has ended, the
+ * processes outside it that carry the turn's marker. Resolves the group's
+ * answer, or `outside` / `uncertain` from `markedProcessesLeft`; only `ended`
+ * means the turn's processes are all gone.
+ */
+export async function inspectTurnProcesses(table, { pgid, pid, startedAt, marker, variable = RELAY_TURN_MARKER }) {
+  const group = await inspectProcessGroup(table, { pgid, pid, startedAt });
+  if (group.state !== 'ended') return group;
+  return (await markedProcessesLeft(table, marker, variable)) ?? group;
+}
+
+/** How a turn that isn't over reads in a stop or a refusal. */
+export function turnProcessesState(inspected) {
+  return inspected.state === 'uncertain' ? 'uncertain' : 'still running';
+}
+
 function isAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
@@ -637,10 +670,10 @@ export async function inspectRelayForClose({ laneDir, laneId, table = createProc
     return `close-session is refused: the relay's ${state.turn.role} turn on lane ${laneId}, started ${since}, was never recorded with its process, so its process group can't be inspected. Run \`${recover}\` in a terminal: it looks for the turn's own processes by the id in their environment, and with none found asks you to settle the turn.`; // D-419 item 10
   }
   if (turnUnfinished(state) && state.turn.pgid) {
-    const group = await inspectProcessGroup(table, { pgid: state.turn.pgid, pid: state.turn.pid, startedAt: state.turn.process_started_at });
+    const group = await inspectTurnProcesses(table, { pgid: state.turn.pgid, pid: state.turn.pid, startedAt: state.turn.process_started_at, marker: state.turn.id });
     if (group.state !== 'ended') {
       const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
-      return `close-session is refused: the relay's ${state.turn.role} turn on lane ${laneId} is ${group.state === 'active' ? 'still running' : 'uncertain'} (${group.reason}${listed ? `: ${listed}` : ''}). Let it finish or stop those processes, then run \`${recover}\`.`; // D-419 item 10
+      return `close-session is refused: the relay's ${state.turn.role} turn on lane ${laneId} is ${turnProcessesState(group)} (${group.reason}${listed ? `: ${listed}` : ''}). Let it finish or stop those processes, then run \`${recover}\`.`; // D-419 item 10, D-426
     }
   }
   if (writeUnfinished(state)) {

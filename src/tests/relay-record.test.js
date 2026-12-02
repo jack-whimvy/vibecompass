@@ -69,6 +69,11 @@ function fakeTable(rows = []) {
     async list() {
       return table.rows;
     },
+    // A row shows an environment only when it names one (`env`), as macOS
+    // shows none for a system program.
+    async listEnvironments() {
+      return table.rows.map(({ command, env, ...row }) => ({ ...row, text: env ? `${command} ${env}` : command }));
+    },
     killGroup() {
       table.signals += 1;
       return true;
@@ -648,12 +653,17 @@ test('close-session refuses while a live relay holds the lane, or a turn is acti
   await assert.rejects(closeProjectSession({ cwd: ws.tempDir, rootDir: ws.rootDir, sessionId: lane.laneId, ...CLOSE }), /a review relay is running on lane close-refusals/);
   await releaseLaneLock(lock);
 
-  const turn = { role: 'reviewer', pass: 1, pid: 4300, pgid: 4300, process_started_at: 'Sat Nov 21 21:00:00 2026', ended: null };
+  const turn = { id: 'feed00000001', role: 'reviewer', pass: 1, pid: 4300, pgid: 4300, process_started_at: 'Sat Nov 21 21:00:00 2026', ended: null };
   await saveRelayState(lane.laneDir, { ...emptyRelayState(lane.laneId), run: { id: 'run-dead' }, step: 'reviewer-turn', turn });
   table.rows = [{ pid: 4300, pgid: 4300, startedAt: turn.process_started_at, command: 'codex exec' }];
   assert.match(await inspectRelayForClose({ laneDir: lane.laneDir, laneId: lane.laneId, table }), /reviewer turn on lane close-refusals is still running .*4300 codex exec.*review-relay --root \S+ --session close-refusals --recover/);
   table.rows = [{ pid: 4301, pgid: 4300, startedAt: 'Sat Nov 21 21:00:05 2026', command: 'child' }];
   assert.match(await inspectRelayForClose({ laneDir: lane.laneDir, laneId: lane.laneId, table }), /is uncertain/);
+  // The group is gone, but a command the turn ran in a group of its own carries its marker.
+  table.rows = [{ pid: 4310, pgid: 4310, startedAt: 'Sat Nov 21 21:00:09 2026', command: 'node server.js', env: 'HOME=/x VIBECOMPASS_RELAY_TURN_ID=feed00000001' }];
+  assert.match(await inspectRelayForClose({ laneDir: lane.laneDir, laneId: lane.laneId, table }), /reviewer turn on lane close-refusals is still running \(its process group has ended, but a process it started outside that group still carries its marker \(VIBECOMPASS_RELAY_TURN_ID=feed00000001\): 4310 node server\.js\)/);
+  table.rows = [{ pid: 4311, pgid: 4311, startedAt: 'Sat Nov 21 21:00:09 2026', command: 'node other.js', env: 'HOME=/x VIBECOMPASS_RELAY_TURN_ID=0ther0000001' }];
+  assert.equal(await inspectRelayForClose({ laneDir: lane.laneDir, laneId: lane.laneId, table }), null, 'another turn\'s marker doesn\'t hold this lane');
   table.rows = [];
   assert.equal(await inspectRelayForClose({ laneDir: lane.laneDir, laneId: lane.laneId, table }), null);
   assert.equal(table.signals, 0, 'close sends no signal');
