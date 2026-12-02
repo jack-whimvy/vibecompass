@@ -1500,11 +1500,31 @@ test('after the leader exits, a group member that stays is read once per poll in
 
 test('a timeout while the process is being recorded closes stdin empty: no prompt reaches a tool still running', async (t) => {
   const s = await setup(t, { laneId: 'late-prompt' });
-  await s.standin.setScenario({ codex: { version: '0.171.0', ignoreSigterm: true, reviewTurns: [{ answer: CLEAN_ANSWER }] } });
+  const started = path.join(s.ws.tempDir, 'reviewer-started');
+  await s.standin.setScenario({ codex: { version: '0.171.0', ignoreSigterm: true, reviewTurns: [{ answer: CLEAN_ANSWER, startedMarker: started }] } });
   await s.mark(null);
   // The record takes a second; the limit is a fraction of that. The tool keeps
   // running through SIGTERM, so it would read whatever stdin carried.
-  const result = await s.relay([...codexArgs, '--reviewer-timeout', '0.002'], { relayKillGraceMs: 4000, relayOnTurnRecord: async ({ stage }) => { if (stage === 'identity') await new Promise((resolve) => setTimeout(resolve, 1000)); } });
+  // On a loaded machine the stand-in can still be starting when the limit
+  // passes, before it can ignore SIGTERM, and would die unrecorded. So the
+  // relay's SIGTERM reaches it once it has started (its marker follows its
+  // handler), as it reaches a tool that ignores SIGTERM from its first
+  // instruction; the relay has already ended the turn by then. The kill grace
+  // outlasts any start: the stand-in exits by itself once stdin closes.
+  const real = createProcessTable();
+  const table = {
+    ...real,
+    killGroup(pgid, signal) {
+      if (signal !== 'SIGTERM') return real.killGroup(pgid, signal);
+      (async () => {
+        const until = Date.now() + 60_000;
+        while (!existsSync(started) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
+        real.killGroup(pgid, signal);
+      })();
+      return true;
+    },
+  };
+  const result = await s.relay([...codexArgs, '--reviewer-timeout', '0.002'], { relayKillGraceMs: 60_000, relayProcessTable: table, relayOnTurnRecord: async ({ stage }) => { if (stage === 'identity') await new Promise((resolve) => setTimeout(resolve, 1000)); } });
   assert.equal(result.code, 1, result.out);
   assert.match(result.out, /Stopped: the reviewer's turn reached its 1 second limit before its prompt was sent, so no model turn ran; its process group was ended, and no pass was recorded\./);
   const reviews = (await s.standin.calls()).filter((item) => item.kind === 'review');

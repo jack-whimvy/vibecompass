@@ -347,7 +347,7 @@ const STARTUP_ROOT = {
 };
 
 /** A tagged docs repo, its corpus export, label copies, and a prepared evaluation directory. */
-async function prepared(harness, dir, { link = null, heldout = HELDOUT_LABELS } = {}) {
+async function prepared(harness, dir, { link = null, heldout = HELDOUT_LABELS, latencyLimits = { warm_p50: Infinity, cold: Infinity } } = {}) {
   const repo = path.join(dir, 'docs');
   const corpus = path.join(dir, 'corpus');
   const addLink = async (root) => {
@@ -371,8 +371,10 @@ async function prepared(harness, dir, { link = null, heldout = HELDOUT_LABELS } 
   await writeFile(path.join(labelsDir, 'recall-evaluation.md'), TUNING_LABELS);
   // The held-out file lives outside every repo, under any name.
   await writeFile(path.join(labelsDir, 'held-out-set.md'), heldout);
-  const ctx = { dir: path.join(dir, 'eval'), cap: 100, concurrency: 4, quiet: true, graceMs: 300, identity: () => ({ package_commit: 'test', package_dirty: '', package_src_tree: 'test' }) };
-  // A quiet machine, whatever the test runner's real load.
+  // A quiet machine, whatever the test runner's real load: the load average
+  // is set, and the latency the test machine measures meets no limit (a
+  // loaded one runs the cold CLI past the protocol's 1,500 ms).
+  const ctx = { dir: path.join(dir, 'eval'), cap: 100, concurrency: 4, quiet: true, graceMs: 300, identity: () => ({ package_commit: 'test', package_dirty: '', package_src_tree: 'test' }), latencyLimits };
   const opts = { corpus, docsRepo: repo, tuningLabels: path.join(labelsDir, 'recall-evaluation.md'), heldout: path.join(labelsDir, 'held-out-set.md'), heldoutSha: sha256(heldout), warmRuns: 1, expectTasks: 3, tuningTasks: 2, cores: 16, loadavg: () => [1, 1, 1] };
   await harness.prepare(ctx, opts);
   return { ctx, opts };
@@ -594,6 +596,10 @@ test('the split guard uses final task means: a stage-1 dip that confirmation run
   assert.deepEqual(summary.gates.no_regression.confirmed_losses, []);
   assert.equal(summary.gates.no_regression.pass, true);
   assert.equal(summary.go, true);
+  // The latency gate holds the protocol's limits unless a test lifts them.
+  const slow = { ...manifest, latency: { warm_p50_max_ms: 200, cold_max_ms: 1501 } };
+  assert.equal(harness.summarize(finalRows, slow, {}, spend, stage1).gates.latency.pass, false);
+  assert.equal(harness.summarize(finalRows, slow, {}, spend, stage1, { warm_p50: 300, cold: 2000 }).gates.latency.pass, true);
   // The stage-1 means alone would have breached the guard.
   const stage1Drop = stage1Rows.slice(0, 9).reduce((sum, entry) => sum + entry.recall.baseline.mean - entry.recall.brief.mean, 0) / 9;
   assert.ok(stage1Drop > 0.05);
@@ -953,6 +959,17 @@ test('latency is measured only on a quiet machine: a busy one prepares nothing a
   await assert.rejects(() => harness.prepare(busy, { ...opts, loadavg: () => [8.5, 4, 2] }), /Machine busy; nothing prepared: the one-minute load average is 8\.50, above 8/);
   await assert.rejects(() => readFile(path.join(busy.dir, 'manifest.json')), /ENOENT/, 'no manifest, so no pre-run gate outcome');
   await assert.rejects(() => harness.prepare(busy, opts), /Refusing to prepare/, 'the next try uses a new, empty directory');
+});
+
+test('a latency over its limit fails the pre-run gates, and run starts nothing; the limits are the protocol\'s unless a test lifts them', async (t) => {
+  const { harness, dir } = await loadHarness(t);
+  assert.deepEqual(harness.LATENCY_LIMITS_MS, { warm_p50: 300, cold: 1500 });
+  const { ctx } = await prepared(harness, dir, { latencyLimits: { warm_p50: Infinity, cold: 0 } });
+  const manifest = JSON.parse(await readFile(path.join(ctx.dir, 'manifest.json'), 'utf8'));
+  assert.equal(manifest.pre_run_gates.pass, false);
+  assert.deepEqual(manifest.pre_run_gates.failures, [`cold CLI ${manifest.latency.cold_max_ms} ms > 0 ms`]);
+  await assert.rejects(() => harness.run(ctx), /Pre-run gates failed; the outcome is no-go and no run starts:\n- cold CLI \d+ ms > 0 ms/);
+  assert.equal(await harness.ledgerSpend(ctx.dir).then((spend) => spend.total), 0, 'no paid session started');
 });
 
 // ------------------------------------------------------- session environment and version

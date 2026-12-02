@@ -120,6 +120,14 @@ export const MAX_GRADE_ATTEMPTS = 3;
 // cores as measurement starts (the rehearsal measured warm p50 274 ms at load
 // 3.8 and 841 ms at load 31.8 on 16 cores, for the same code and corpus).
 export const LATENCY_MAX_LOAD_PER_CORE = 0.5;
+// The pre-run latency gates (A7 protocol): warm p50 and cold CLI, in ms.
+export const LATENCY_LIMITS_MS = { warm_p50: 300, cold: 1500 };
+// The limits prepare and score apply: the protocol's, unless an offline test
+// lifts them for a loaded test machine (`ctx.latencyLimits`), as it sets the
+// load average; the command line never does.
+function latencyLimits(ctx) {
+  return { ...LATENCY_LIMITS_MS, ...ctx?.latencyLimits };
+}
 // Abort: how long a child session gets after SIGTERM before SIGKILL.
 export const ABORT_GRACE_MS = 5000;
 // Isolation fingerprints: word 8-grams of normalized text with at least five
@@ -284,10 +292,11 @@ export async function prepare(ctx, opts) {
   const latency = await measureLatency(dir, corpus, tasks, opts.warmRuns ?? 10);
   latency.load_average = { before: loadBefore.map((value) => Math.round(value * 100) / 100), after: (opts.loadavg ?? os.loadavg)().map((value) => Math.round(value * 100) / 100), limit: loadLimit, logical_cores: opts.cores ?? os.availableParallelism() };
   // Pre-run gates (A7 protocol): a failure here is the outcome — no-go — and no paid run starts.
+  const limits = latencyLimits(ctx);
   const preRunGateFailures = [
     ...Object.entries(briefs).flatMap(([id, brief]) => brief.safe_overflow.map((problem) => `${id}: ${problem}`)),
-    ...(latency.warm_p50_max_ms > 300 ? [`warm p50 ${latency.warm_p50_max_ms} ms > 300 ms`] : []),
-    ...(latency.cold_max_ms > 1500 ? [`cold CLI ${latency.cold_max_ms} ms > 1,500 ms`] : []),
+    ...(latency.warm_p50_max_ms > limits.warm_p50 ? [`warm p50 ${latency.warm_p50_max_ms} ms > ${limits.warm_p50.toLocaleString('en-US')} ms`] : []),
+    ...(latency.cold_max_ms > limits.cold ? [`cold CLI ${latency.cold_max_ms} ms > ${limits.cold.toLocaleString('en-US')} ms`] : []),
   ];
   if (failures.length > 0) throw new Error(`Preflight failed; nothing prepared:\n- ${failures.join('\n- ')}`);
 
@@ -2282,7 +2291,7 @@ export async function score(ctx) {
   for (const { id } of stage1.systematic ? [] : stage1.flagged) {
     if (replicatesOf(manifest, id).length < STAGE1_REPLICATES + STAGE2_REPLICATES) throw new Error(`${id} is flagged but its confirmation runs are missing.`);
   }
-  const summary = summarize(rows, manifest, agreement, await ledgerSpend(dir), stage1);
+  const summary = summarize(rows, manifest, agreement, await ledgerSpend(dir), stage1, latencyLimits(ctx));
   await writeFile(path.join(dir, 'results.json'), `${JSON.stringify({ summary, rows }, null, 2)}\n`);
   await writeFile(path.join(dir, 'report.md'), renderReport(summary, rows, manifest));
   log(ctx, renderReport(summary, rows, manifest));
@@ -2414,7 +2423,7 @@ export function confirmedLoss(row) {
   return reasons;
 }
 
-export function summarize(rows, manifest, agreement, spend, stage1) {
+export function summarize(rows, manifest, agreement, spend, stage1, limits = LATENCY_LIMITS_MS) {
   const splits = { tuning: rows.filter((row) => row.positive && row.split === 'tuning'), heldout: rows.filter((row) => row.positive && row.split !== 'tuning') };
   const recall = {};
   for (const [split, subset] of Object.entries(splits)) {
@@ -2464,7 +2473,7 @@ export function summarize(rows, manifest, agreement, spend, stage1) {
       confirmed_losses: confirmed,
       split_drops: splitDrops,
     },
-    latency: { warm_p50_max_ms: manifest.latency.warm_p50_max_ms, cold_max_ms: manifest.latency.cold_max_ms, pass: manifest.latency.warm_p50_max_ms <= 300 && manifest.latency.cold_max_ms <= 1500 },
+    latency: { warm_p50_max_ms: manifest.latency.warm_p50_max_ms, cold_max_ms: manifest.latency.cold_max_ms, pass: manifest.latency.warm_p50_max_ms <= limits.warm_p50 && manifest.latency.cold_max_ms <= limits.cold },
   };
   return {
     recall,
