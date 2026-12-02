@@ -5,7 +5,41 @@ VibeCompass project's own decision log, which is private, not in your
 project's log. From 0.18.0 on, entries state each rule without a number, as the
 package's installed text, command output, and help do.
 
-## Unreleased
+## 0.20.0 - 2026-12-01
+
+A dispatch release: on the owner's own go, from the project manager's
+conversation, the package starts a lane's builder headless, sends it the
+owner's answers, and lets the review relay follow.
+
+Upgrading: `vibecompass dispatch` works as soon as you upgrade, on macOS
+only. A dispatched builder needs Claude Code 2.1.330 or later; a relay run in
+a terminal keeps its launch and its 2.1.318 minimum. A go is your own `!`
+line, or Claude Code's permission dialog on the exact command:
+`vibecompass dispatch ask-rules` prints three ask rules for you to add to your
+own Claude Code settings, so that the agent's own attempt at a go raises the
+dialog; the package writes no settings. A project that never dispatches sees
+three changes. `ready-for-review` says what it read: the handoff and review-log
+lines are marked as reads, and each worktree line says whether anything is
+staged and how many tracked and untracked files it read. The review relay
+names a usage limit as the reason it stopped. A relayed builder turn may run
+the lane's own commands in every builder mode, gets the lane's port and temp
+dir, and is told to re-mark with the CLI the relay runs. In a project that
+dispatches, `close-session` and a relay in a terminal refuse while a
+dispatched run is live or left a run unsettled, until `dispatch recover`
+settles it, and only the live turn of your close go may close a dispatched
+lane; `start-session` takes a closed dispatched lane's state before it reuses
+that lane's id, and refuses the id of a lane start whose builder hasn't opened
+its lane yet; and `list-sessions` shows a dispatched turn's stage. The role
+text changes at the root's next `refresh-workflow --dry-run`, then `--apply`:
+`context.md` gains the dispatch's state files, the dispatched builder's turns,
+the reviewer the relay starts inside a dispatched run (in who counts as a
+reviewer, too), and the project manager's go commands and its check of `Go:`
+lines;
+`workflows/project-manager.md` gains The dispatch, a dispatched relay's pass in
+The review rule, and how to check a dispatched lane's gos; and the `npx`
+fallback in `workflows/docs-review.md` moves to 0.20.0. The managed agent
+blocks don't change, and lifecycle commands write their project facts as
+0.19.0 does.
 
 ### Added
 - **Dispatch (macOS).** `vibecompass dispatch start --session <lane-id> --prompt
@@ -57,8 +91,8 @@ package's installed text, command output, and help do.
   `vibecompass` from your PATH. A usage limit stops it by name. Each run's
   stops are kept in `relay.json`, and the go a run records names the Claude
   Code conversation it ran in. It refuses while a dispatched run holds the
-  lane or left a run unsettled, `--recover` included. A relay run in a terminal keeps its launch and its builder minimum,
-  Claude Code 2.1.318.
+  lane or left a run unsettled, `--recover` included. A relay run in a
+  terminal keeps its launch and its builder minimum, Claude Code 2.1.318.
 - **`ready-for-review`** says what it read: the handoff and review-log lines
   are marked as reads, and a worktree line says whether anything is staged and
   how many tracked and untracked files it read, instead of "staged and working
