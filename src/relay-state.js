@@ -144,8 +144,11 @@ export async function findMarkedProcesses(table, marker, variable = RELAY_TURN_M
   for (const row of withEnvironment) {
     if (!row.text.split(' ').includes(needle)) continue;
     const seen = byPid.get(row.pid);
-    const shown = { pid: row.pid, pgid: row.pgid, command: String(seen?.command ?? '').slice(0, 200) };
-    if (!seen || seen.pgid !== row.pgid || seen.startedAt !== row.startedAt || !row.text.startsWith(`${seen.command} `)) {
+    // A process id that names another process in the second read shows no
+    // command: the second read's would be the replacement's (REL5 pass 1, R1.1).
+    const same = Boolean(seen) && seen.pgid === row.pgid && seen.startedAt === row.startedAt;
+    const shown = { pid: row.pid, pgid: row.pgid, command: same ? String(seen.command ?? '').slice(0, 200) : '' };
+    if (!same || !row.text.startsWith(`${seen.command} `)) {
       ambiguous.push(shown);
       continue;
     }
@@ -192,15 +195,31 @@ export async function inspectProcessGroup(table, { pgid, pid, startedAt }) {
  * The processes outside a turn's group that carry its marker (D-426): Claude
  * Code runs each Bash command in a process group of its own, so a command can
  * outlive the turn's group. Null when the table shows none; otherwise
- * `outside` with the processes (verified and ambiguous alike), or `uncertain`
- * when the table can't be read with environments. Nothing here signals.
+ * `outside`, or `uncertain` when the table can't be read with environments.
+ * Both kinds `findMarkedProcesses` returns keep the turn unfinished, and the
+ * reason keeps them apart, as it names them: a `verified` process shows the
+ * marker in its environment, which still can't prove it the turn's (D-419
+ * item 10); an `ambiguous` one isn't taken for the turn's (REL5 pass 1, R1.1).
+ * Nothing here signals.
  */
 export async function markedProcessesLeft(table, marker, variable = RELAY_TURN_MARKER) {
   const found = await findMarkedProcesses(table, marker, variable);
-  if (!found.ok) return { state: 'uncertain', processes: [], reason: `its process group has ended, but the processes carrying its marker couldn't be looked for (${found.reason})` };
-  const seen = [...found.verified, ...found.ambiguous];
-  if (seen.length === 0) return null;
-  return { state: 'outside', processes: seen, reason: `its process group has ended, but ${seen.length === 1 ? 'a process it started outside that group still carries' : `${seen.length} processes it started outside that group still carry`} its marker (${variable}=${marker})` };
+  if (!found.ok) return { state: 'uncertain', processes: [], verified: [], ambiguous: [], reason: `its process group has ended, but the processes carrying its marker couldn't be looked for (${found.reason})` };
+  const { verified, ambiguous } = found;
+  if (verified.length === 0 && ambiguous.length === 0) return null;
+  const parts = [];
+  if (verified.length > 0) {
+    parts.push(`${verified.length === 1 ? 'a process outside that group shows' : `${verified.length} processes outside that group show`} its marker (${variable}=${marker}) in ${verified.length === 1 ? 'its' : 'their'} environment: ${listMarked(verified)}`);
+  }
+  if (ambiguous.length > 0) {
+    const named = verified.length > 0 ? 'its marker' : `its marker (${variable}=${marker})`;
+    parts.push(`${ambiguous.length === 1 ? 'a process names' : `${ambiguous.length} processes name`} ${named} where ${ambiguous.length === 1 ? 'its' : 'their'} environment can't be told from ${ambiguous.length === 1 ? 'its' : 'their'} arguments, or changed between two reads of the process table, so ${ambiguous.length === 1 ? 'it isn\'t' : 'they aren\'t'} taken for the turn's: ${listMarked(ambiguous)}`);
+  }
+  return { state: 'outside', processes: [...verified, ...ambiguous], verified, ambiguous, reason: `its process group has ended, but ${parts.join('; and ')}` };
+}
+
+function listMarked(rows) {
+  return rows.map((row) => (row.command ? `${row.pid} ${row.command}` : `${row.pid}`)).join('; ');
 }
 
 /**
@@ -216,9 +235,33 @@ export async function inspectTurnProcesses(table, { pgid, pid, startedAt, marker
   return (await markedProcessesLeft(table, marker, variable)) ?? group;
 }
 
-/** How a turn that isn't over reads in a stop or a refusal. */
+/**
+ * How a turn that isn't over reads in a stop or a refusal: one held only by
+ * processes not taken for its own is uncertain (REL5 pass 1, R1.1).
+ */
 export function turnProcessesState(inspected) {
-  return inspected.state === 'uncertain' ? 'uncertain' : 'still running';
+  if (inspected.state === 'uncertain') return 'uncertain';
+  if (inspected.state === 'outside' && inspected.verified.length === 0) return 'uncertain';
+  return 'still running';
+}
+
+/** A turn's processes in a stop or a refusal: the reason, with the group's members listed after it. */
+export function turnProcessesText(inspected) {
+  if (inspected.state === 'outside') return inspected.reason;
+  const listed = inspected.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
+  return `${inspected.reason}${listed ? `: ${listed}` : ''}`;
+}
+
+/**
+ * What the owner can do about processes outside a turn's group that keep it
+ * unfinished (D-426, REL5 pass 1, R1.1): nothing proves one the turn's, so the
+ * owner stops only those they know to be, and waits out those not taken for
+ * the turn's. `fallback` for a turn held by its own group.
+ */
+export function turnProcessesAdvice(inspected, recover, fallback) {
+  if (inspected?.state !== 'outside') return fallback;
+  if (inspected.verified.length > 0) return `let those processes finish, or stop any you know to be this turn's, then run \`${recover}\``;
+  return `wait until ${inspected.ambiguous.length === 1 ? 'that process is' : 'those processes are'} gone, then run \`${recover}\``;
 }
 
 function isAlive(pid) {
@@ -672,8 +715,8 @@ export async function inspectRelayForClose({ laneDir, laneId, table = createProc
   if (turnUnfinished(state) && state.turn.pgid) {
     const group = await inspectTurnProcesses(table, { pgid: state.turn.pgid, pid: state.turn.pid, startedAt: state.turn.process_started_at, marker: state.turn.id });
     if (group.state !== 'ended') {
-      const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
-      return `close-session is refused: the relay's ${state.turn.role} turn on lane ${laneId} is ${turnProcessesState(group)} (${group.reason}${listed ? `: ${listed}` : ''}). Let it finish or stop those processes, then run \`${recover}\`.`; // D-419 item 10, D-426
+      const advice = turnProcessesAdvice(group, recover, `let it finish or stop those processes, then run \`${recover}\``);
+      return `close-session is refused: the relay's ${state.turn.role} turn on lane ${laneId} is ${turnProcessesState(group)} (${turnProcessesText(group)}). ${advice[0].toUpperCase()}${advice.slice(1)}.`; // D-419 item 10, D-426
     }
   }
   if (writeUnfinished(state)) {

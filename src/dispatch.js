@@ -63,6 +63,7 @@ import {
   processStartTime,
   releaseConversationLock,
   releaseLaneLock,
+  turnProcessesAdvice,
 } from './relay-state.js';
 import { formatMinutes, runTurn } from './relay-turn.js';
 import { extractReviewLogLines, parseReviewLog, resolveReviewSettings } from './review-log.js';
@@ -234,7 +235,7 @@ async function recoverLaneRunLocked({ rootDir, laneId, table, hooks, settleTurnI
     if (inspected.ownerSettle) {
       return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${inspected.reason}. The lane stays reserved until you settle that turn: \`${recoverCommand} --settle ${inspected.ownerSettle}\`. No other session's process needs stopping.` }; // pass 2, R2.2
     }
-    return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${inspected.reason}. The lane stays reserved, and nothing sends a signal: let those processes finish, or stop any you know to be the turn's, then run \`${recoverCommand}\`.` }; // D-425 item 11
+    return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${inspected.reason}. The lane stays reserved, and nothing sends a signal: ${turnProcessesAdvice(inspected.turnProcesses, recoverCommand, `let those processes finish, or stop any you know to be the turn's, then run \`${recoverCommand}\``)}.` }; // D-425 item 11, D-426
   }
   // The relay inside the run may hold a turn of its own (pass 2, R2.1), and
   // its state is settled before the run's end is recorded, so the next go can
@@ -244,7 +245,7 @@ async function recoverLaneRunLocked({ rootDir, laneId, table, hooks, settleTurnI
     if (relay.ownerSettle) {
       return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${relay.reason}. The lane and its conversation stay reserved until you settle that turn: \`${recoverCommand} --settle ${relay.ownerSettle}\`. No other session's process needs stopping.` }; // pass 3, R2.1
     }
-    return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${relay.reason}. The lane and its conversation stay reserved, and nothing sends a signal: let that turn finish, or stop its processes, then run \`${recoverCommand}\`.` }; // pass 2, R2.1
+    return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${relay.reason}. The lane and its conversation stay reserved, and nothing sends a signal: ${turnProcessesAdvice(relay.turnProcesses, recoverCommand, `let that turn finish, or stop its processes, then run \`${recoverCommand}\``)}.` }; // pass 2, R2.1, D-426
   }
   let writeNote = null;
   if (relay.pending) {
@@ -1048,13 +1049,13 @@ async function ownerTextTurn(ctx) {
   }
   if (result.recordError) {
     await ctx.save({ turn: { ...ctx.getRun().turn, pid: result.pid, pgid: result.pgid, process_started_at: result.startedAt, prompt_sent: false, identity_recorded_late: true, ended: result.groupEnded ? { at: new Date().toISOString(), how: 'prompt never sent' } : null } }).catch(() => {});
-    if (!result.groupEnded) throw new DispatchStop('interrupted', `the builder's process couldn't be recorded (${result.recordError}) and ${result.outside ? `the turn isn't over: ${result.outside.reason}${listOutside(result.outside)}` : 'its group was still present after SIGKILL'}; the lane stays reserved until \`${ctx.commands.recover()}\` finds it gone.`);
+    if (!result.groupEnded) throw new DispatchStop('interrupted', `the builder's process couldn't be recorded (${result.recordError}) and ${result.outside ? `the turn ${outsideOver(result.outside)}: ${result.outside.reason}` : 'its group was still present after SIGKILL'}; the lane stays reserved until \`${ctx.commands.recover()}\` finds it gone.`);
     throw new DispatchStop('failure', `the builder's process couldn't be recorded (${result.recordError}), so its stdin was closed empty: no model turn ran.`);
   }
   if (result.outside) {
     // Its group ended, but a command it ran in a group of its own carries its
     // marker (D-426): named, never signaled.
-    throw new DispatchStop('interrupted', `the builder's turn isn't over: ${result.outside.reason}${listOutside(result.outside)}. The run sends no signal outside the turn's group. The lane and conversation stay reserved; let those processes finish, or stop them, then run \`${ctx.commands.recover()}\`.`);
+    throw new DispatchStop('interrupted', `the builder's turn ${outsideOver(result.outside)}: ${result.outside.reason}. The run sends no signal outside the turn's group. The lane and conversation stay reserved; ${turnProcessesAdvice(result.outside, ctx.commands.recover())}.`); // D-426, REL5 pass 1, R1.1
   }
   if (!result.groupEnded) {
     throw new DispatchStop('interrupted', `the builder's turn was ended, but its process group (${result.pgid}) was still present after SIGKILL. The lane and conversation stay reserved; when those processes are gone, run \`${ctx.commands.recover()}\`.`);
@@ -1184,6 +1185,9 @@ async function relayAfterTurn(ctx, outcome) {
       ceiling: go.ceiling,
       laneLock: ctx.locks.lane,
       conversationLock: ctx.locks.conversation,
+      // The relay's stops name the run's recovery: a terminal relay's own
+      // --recover refuses while this run is unended (REL5 pass 1, R1.2).
+      recoverCommand: ctx.commands.recover(),
       report: (denials) => reported.push(...denials),
     },
   });
@@ -1191,8 +1195,7 @@ async function relayAfterTurn(ctx, outcome) {
   return new DispatchStop(result.kind, `the relay stopped: ${result.reason}`, { last: details.last ?? '', denials: details.denials ?? [], reported: [...(outcome.reported ?? []), ...reported] });
 }
 
-/** The processes a turn left outside its group, as a stop lists them (D-426). */
-function listOutside(outside) {
-  const listed = outside.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
-  return listed ? `: ${listed}` : '';
+/** Whether processes outside a turn's ended group show it isn't over, or only may not be (D-426, REL5 pass 1, R1.1). */
+function outsideOver(outside) {
+  return outside.verified.length > 0 ? 'isn\'t over' : 'may not be over';
 }

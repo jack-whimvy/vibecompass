@@ -69,7 +69,9 @@ import {
   releaseConversationLock,
   releaseLaneLock,
   saveRelayState,
+  turnProcessesAdvice,
   turnProcessesState,
+  turnProcessesText,
   turnUnfinished,
   writeUnfinished,
 } from './relay-state.js';
@@ -223,12 +225,13 @@ function groupStillRunning(ctx, role, passNumber, result, unrecorded = null) {
   const recover = ctx.commands.recover;
   if (result.outside) {
     // Its group ended, but a command it ran in a group of its own carries its
-    // marker (D-426): named, never signaled.
-    const listed = result.outside.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
-    return new RelayStop('interrupted', `the ${role} turn for pass ${passNumber} isn't over: ${result.outside.reason}${listed ? `: ${listed}` : ''}. The relay sends no signal outside the turn's group. The lane and conversation stay reserved; let those processes finish, or stop them, then run \`${recover}\`.${unrecorded ? ` relay.json couldn't record the turn's process (${unrecorded}), so run it in a terminal.` : ''}`, { reserved: true }); // D-426
+    // marker (D-426): named, never signaled, and stopped by the owner only
+    // when they know it to be the turn's (REL5 pass 1, R1.1).
+    const over = result.outside.verified.length > 0 ? 'isn\'t over' : 'may not be over';
+    return new RelayStop('interrupted', `the ${role} turn for pass ${passNumber} ${over}: ${result.outside.reason}. The relay sends no signal outside the turn's group. The lane and conversation stay reserved; ${turnProcessesAdvice(result.outside, recover)}.${unrecorded ? ` relay.json couldn't record the turn's process (${unrecorded}): ${ctx.commands.ownerSettles}.` : ''}`, { reserved: true, choices: [turnProcessesAdvice(result.outside, recover)] }); // D-426
   }
   if (unrecorded) {
-    return new RelayStop('interrupted', `the ${role} turn for pass ${passNumber} was ended, but its process group (${result.pgid}, process ${result.pid}) was still present after SIGKILL, and relay.json couldn't record it (${unrecorded}). The lane and conversation stay reserved until you settle it: check that no process in group ${result.pgid} is left (\`ps -A -o pid,pgid,command\`), stop any you find, then run \`${recover}\` in a terminal, which looks for the turn's processes by its id and, with none found, asks you to settle it.`, { reserved: true }); // D-419 item 10
+    return new RelayStop('interrupted', `the ${role} turn for pass ${passNumber} was ended, but its process group (${result.pgid}, process ${result.pid}) was still present after SIGKILL, and relay.json couldn't record it (${unrecorded}). The lane and conversation stay reserved until you settle it: check that no process in group ${result.pgid} is left (\`ps -A -o pid,pgid,command\`), stop any you find, then ${ctx.commands.ownerSettles}.`, { reserved: true }); // D-419 item 10
   }
   return new RelayStop('interrupted', `the ${role} turn for pass ${passNumber} was ended, but its process group (${result.pgid}) was still present after SIGKILL. The lane and conversation stay reserved; when those processes are gone, run \`${recover}\`.`, { reserved: true }); // D-419 item 10
 }
@@ -268,7 +271,7 @@ async function settleTurnStart(ctx, role, passNumber, result) {
   if (result.recordError) {
     const lateError = await recordLateIdentity(ctx, result);
     if (!result.groupEnded) throw groupStillRunning(ctx, role, passNumber, result, lateError);
-    throw new RelayStop(lateError ? 'interrupted' : 'failure', `the ${role}'s process couldn't be recorded (${result.recordError}), so its stdin was closed empty and its process group ended: no model turn ran.${lateError ? ` relay.json couldn't record that either (${lateError}), so the lane and conversation stay reserved: run \`${ctx.commands.recover}\` in a terminal, which looks for the turn's processes by its id and, with none found, asks you to settle it.` : ''}`);
+    throw new RelayStop(lateError ? 'interrupted' : 'failure', `the ${role}'s process couldn't be recorded (${result.recordError}), so its stdin was closed empty and its process group ended: no model turn ran.${lateError ? ` relay.json couldn't record that either (${lateError}), so the lane and conversation stay reserved: ${ctx.commands.ownerSettles}.` : ''}`);
   }
   if (!result.groupEnded) {
     // A turn stopped before its prompt went out says so in relay.json.
@@ -360,9 +363,17 @@ export async function runReviewRelay(options = {}, deps = {}) {
     reviewerTimeout: options.reviewerTimeout ?? null,
     builderTimeout: options.builderTimeout ?? null,
   };
+  // Inside a dispatched run, recovery is the run's: this relay's own
+  // --recover refuses while the run is unended, and the run's recovery
+  // settles the relay inside it (REL5 pass 1, R1.2).
+  const recover = dispatch?.recoverCommand ?? relayCommand(commandSpec, ['--recover']);
   const commands = {
     relay: (extra = []) => relayCommand(commandSpec, extra),
-    recover: relayCommand(commandSpec, ['--recover']),
+    recover,
+    // A turn recorded without its process is settled by the owner, by name.
+    ownerSettles: dispatch?.recoverCommand
+      ? `run \`${recover}\`, which looks for the turn's processes by its id and, with none found, gives the command that settles it`
+      : `run \`${recover}\` in a terminal, which looks for the turn's processes by its id and, with none found, asks you to settle it`,
     remark: (paths = []) => remarkCommand({ laneId, rootDir, paths }),
   };
 
@@ -827,9 +838,9 @@ async function recoverLane({ state, save, table, rootDir, laneDir, laneId, workt
           notes.push(`The ${turn.role} turn for pass ${turn.pass} ended before its prompt was sent: no model turn ran.`);
         }
       } else {
-        const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
         reserved = true;
-        stopReason = `the ${turn.role} turn for pass ${turn.pass} from a stopped relay is ${turnProcessesState(group)} (${group.reason}${listed ? `: ${listed}` : ''}). The lane and conversation stay reserved; the relay sends no signal. Let it finish, or stop those processes yourself, then run \`${commands.recover}\` again.`; // D-419 item 10, D-426
+        const advice = turnProcessesAdvice(group, commands.recover, `let it finish, or stop those processes yourself, then run \`${commands.recover}\``);
+        stopReason = `the ${turn.role} turn for pass ${turn.pass} from a stopped relay is ${turnProcessesState(group)} (${turnProcessesText(group)}). The lane and conversation stay reserved; the relay sends no signal. ${advice[0].toUpperCase()}${advice.slice(1)} again.`; // D-419 item 10, D-426
         notes.push(stopReason);
       }
     }

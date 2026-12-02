@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { writeFileAtomic } from './relay-mark.js';
-import { findMarkedProcesses, inspectTurnProcesses, lockHolderAlive, processStartTime, readRelayState, turnProcessesState, turnUnfinished, writeUnfinished } from './relay-state.js';
+import { findMarkedProcesses, inspectTurnProcesses, lockHolderAlive, processStartTime, readRelayState, turnProcessesState, turnProcessesText, turnUnfinished, writeUnfinished } from './relay-state.js';
 import { withMemoryRootLock } from './serialization.js';
 
 // D-425 item 11: a dispatched run's state lives under the memory root's
@@ -242,10 +242,13 @@ export function dispatchTurnUnfinished(run) {
  * table, without sending any signal (D-425 item 11):
  * - `ended`: the run recorded its end;
  * - `settleable`: no turn of it is unfinished, or its turn's process group
- *   has ended, so recovery may record its end;
- * - `reserved`: its turn's group is active or uncertain, the table can't be
- *   read, or the turn was recorded without a process and something carrying
- *   its id may still run; nothing may take the lane.
+ *   has ended and no process outside it carries its marker (D-426), so
+ *   recovery may record its end;
+ * - `reserved`: its turn's group is active or uncertain, processes outside
+ *   its ended group carry its marker (`turnProcesses` is that inspection, for
+ *   the advice), the table can't be read, or the turn was recorded without a
+ *   process and something carrying its id may still run; nothing may take
+ *   the lane.
  */
 export async function inspectStoppedRun(run, table, { settleTurnId = null } = {}) {
   if (!run) return { state: 'ended', reason: 'no run' };
@@ -273,8 +276,7 @@ export async function inspectStoppedRun(run, table, { settleTurnId = null } = {}
   // The turn's commands may run in groups of their own, carrying its id (D-426).
   const group = await inspectTurnProcesses(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at, marker: `${run.id}/${turn.id}`, variable: 'VIBECOMPASS_DISPATCH_TURN' });
   if (group.state === 'ended') return { state: 'settleable', reason: group.reason, partial: Boolean(turn.prompt_sent) };
-  const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
-  return { state: 'reserved', reason: `its ${turn.kind} turn is ${turnProcessesState(group)} (${group.reason}${listed ? `: ${listed}` : ''})` };
+  return { state: 'reserved', reason: `its ${turn.kind} turn is ${turnProcessesState(group)} (${turnProcessesText(group)})`, turnProcesses: group };
 }
 
 /**
@@ -282,7 +284,9 @@ export async function inspectStoppedRun(run, table, { settleTurnId = null } = {}
  * relay.json (pass 2, R2.1): the run's own record names only the turn that
  * carried the owner's text, so a relayed turn that outlives the run's process
  * is found here. `reserved` while that turn's group is active or uncertain,
- * or while it was recorded without its process and something carrying its id
+ * while processes outside its ended group carry its marker (D-426;
+ * `turnProcesses` is that inspection), or while it was recorded without its
+ * process and something carrying its id
  * may still run (`ownerSettle` names the turn when nothing is found, as for
  * the run's own turn); `clear` otherwise. `pending` says the relay's state
  * still needs settling before the run's end is recorded: a turn whose group
@@ -319,8 +323,7 @@ export async function inspectEmbeddedRelay({ rootDir, laneId, runId, table, sett
   }
   const group = await inspectTurnProcesses(table, { pgid: turn.pgid, pid: turn.pid, startedAt: turn.process_started_at, marker: turn.id });
   if (group.state === 'ended') return { state: 'clear', reason: group.reason, pending: true, turn, write };
-  const listed = group.processes.map((row) => `${row.pid} ${row.command}`.trim()).join('; ');
-  return { state: 'reserved', reason: `the relay inside it has its ${turn.role} turn for pass ${turn.pass} ${turnProcessesState(group)} (${group.reason}${listed ? `: ${listed}` : ''})` };
+  return { state: 'reserved', reason: `the relay inside it has its ${turn.role} turn for pass ${turn.pass} ${turnProcessesState(group)} (${turnProcessesText(group)})`, turnProcesses: group };
 }
 
 /**

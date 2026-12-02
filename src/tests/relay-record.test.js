@@ -661,7 +661,17 @@ test('close-session refuses while a live relay holds the lane, or a turn is acti
   assert.match(await inspectRelayForClose({ laneDir: lane.laneDir, laneId: lane.laneId, table }), /is uncertain/);
   // The group is gone, but a command the turn ran in a group of its own carries its marker.
   table.rows = [{ pid: 4310, pgid: 4310, startedAt: 'Sat Nov 21 21:00:09 2026', command: 'node server.js', env: 'HOME=/x VIBECOMPASS_RELAY_TURN_ID=feed00000001' }];
-  assert.match(await inspectRelayForClose({ laneDir: lane.laneDir, laneId: lane.laneId, table }), /reviewer turn on lane close-refusals is still running \(its process group has ended, but a process it started outside that group still carries its marker \(VIBECOMPASS_RELAY_TURN_ID=feed00000001\): 4310 node server\.js\)/);
+  // Shown in its environment: named, and stopped only by an owner who knows it to be the turn's.
+  assert.match(await inspectRelayForClose({ laneDir: lane.laneDir, laneId: lane.laneId, table }), /reviewer turn on lane close-refusals is still running \(its process group has ended, but a process outside that group shows its marker \(VIBECOMPASS_RELAY_TURN_ID=feed00000001\) in its environment: 4310 node server\.js\)\. Let those processes finish, or stop any you know to be this turn's, then run `.+ review-relay --root \S+ --session close-refusals --recover`\.$/);
+  // The marker only where no environment shows (a system program's arguments):
+  // it holds the lane, isn't taken for the turn's, and is waited out (REL5 pass 1, R1.1).
+  table.rows = [{ pid: 4312, pgid: 4312, startedAt: 'Sat Nov 21 21:00:09 2026', command: 'sh -c tail VIBECOMPASS_RELAY_TURN_ID=feed00000001' }];
+  const ambiguous = await inspectRelayForClose({ laneDir: lane.laneDir, laneId: lane.laneId, table });
+  assert.match(ambiguous, /reviewer turn on lane close-refusals is uncertain \(its process group has ended, but a process names its marker \(VIBECOMPASS_RELAY_TURN_ID=feed00000001\) where its environment can't be told from its arguments, or changed between two reads of the process table, so it isn't taken for the turn's: 4312 sh -c tail VIBECOMPASS_RELAY_TURN_ID=feed00000001\)\. Wait until that process is gone, then run `.+ --recover`\.$/);
+  assert.doesNotMatch(ambiguous, /stop/i, 'nothing suggests stopping a process not taken for the turn\'s');
+  // A marker that only begins with this turn's id isn't this turn's.
+  table.rows = [{ pid: 4313, pgid: 4313, startedAt: 'Sat Nov 21 21:00:09 2026', command: 'node next.js', env: 'VIBECOMPASS_RELAY_TURN_ID=feed000000012' }];
+  assert.equal(await inspectRelayForClose({ laneDir: lane.laneDir, laneId: lane.laneId, table }), null);
   table.rows = [{ pid: 4311, pgid: 4311, startedAt: 'Sat Nov 21 21:00:09 2026', command: 'node other.js', env: 'HOME=/x VIBECOMPASS_RELAY_TURN_ID=0ther0000001' }];
   assert.equal(await inspectRelayForClose({ laneDir: lane.laneDir, laneId: lane.laneId, table }), null, 'another turn\'s marker doesn\'t hold this lane');
   table.rows = [];

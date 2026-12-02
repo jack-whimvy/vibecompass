@@ -108,8 +108,10 @@ blocks don't change, and lifecycle commands write their project facts as
   once the tool has exited, the relay or the run waits a few seconds for such
   processes, then stops with the lane and conversation reserved and names
   them; recovery and `close-session` wait for them the same way. Nothing sends
-  them a signal. macOS doesn't show the environment of a system program, such
-  as `/bin/zsh` or a command under `/usr/bin`, so a command made only of those
+  them a signal, and a process that names the marker only where its
+  environment can't be told from its arguments is waited out, not called the
+  turn's. macOS doesn't show the environment of a system program, such as
+  `/bin/zsh` or a command under `/usr/bin`, so a command made only of those
   isn't seen.
 - **`ready-for-review`** says what it read: the handoff and review-log lines
   are marked as reads, and a worktree line says whether anything is staged and

@@ -937,8 +937,8 @@ test('a command the turn ran in a process group of its own keeps the turn unfini
   const child = Number(await readFile(pidFile, 'utf8'));
   assert.equal(result.code, 1, result.out);
   assert.ok(Date.now() - started < 15_000, 'the relay waited a grace period, not for the command');
-  const named = `its process group has ended, but a process it started outside that group still carries its marker \\(VIBECOMPASS_RELAY_TURN_ID=[0-9a-f]+\\): ${child} `;
-  assert.match(result.out, new RegExp(`Stopped: the reviewer turn for pass 1 isn't over: ${named}.*The relay sends no signal outside the turn's group\\. The lane and conversation stay reserved`));
+  const named = `its process group has ended, but a process outside that group shows its marker \\(VIBECOMPASS_RELAY_TURN_ID=[0-9a-f]+\\) in its environment: ${child} `;
+  assert.match(result.out, new RegExp(`Stopped: the reviewer turn for pass 1 isn't over: ${named}.*The relay sends no signal outside the turn's group\\. The lane and conversation stay reserved; let those processes finish, or stop any you know to be this turn's, then run \`.+ --recover\``));
   assert.equal(isRunning(child), true, 'the command outside the group got no signal');
   assert.equal((await readRelayState(s.lane.laneDir)).turn.ended, null, 'the turn stays unfinished');
   assert.equal(parse(await s.wip()).passCount, 0, 'no pass is written from a turn that isn\'t over');
@@ -948,7 +948,7 @@ test('a command the turn ran in a process group of its own keeps the turn unfini
   const counting = { list: () => real.list(), listEnvironments: () => real.listEnvironments(), killGroup: () => { signals.count += 1; return true; } };
   const reserved = await s.relay(['--recover'], { relayProcessTable: counting });
   assert.equal(reserved.code, 1);
-  assert.match(reserved.out, new RegExp(`the reviewer turn for pass 1 from a stopped relay is still running \\(${named}.*The lane and conversation stay reserved; the relay sends no signal`));
+  assert.match(reserved.out, new RegExp(`the reviewer turn for pass 1 from a stopped relay is still running \\(${named}.*The lane and conversation stay reserved; the relay sends no signal\\. Let those processes finish, or stop any you know to be this turn's, then run \`.+ --recover\` again\\.`));
   await assert.rejects(closeProjectSession({ cwd: s.ws.tempDir, rootDir: s.ws.rootDir, sessionId: s.lane.laneId, ...CLOSE, relayProcessTable: counting }), new RegExp(`reviewer turn on lane relay-lane is still running \\(${named}`));
   const blind = { list: () => real.list(), killGroup: () => { signals.count += 1; return true; } };
   const uncertain = await s.relay(['--recover'], { relayProcessTable: blind });
@@ -966,43 +966,61 @@ test('a command the turn ran in a process group of its own keeps the turn unfini
   assert.equal(signals.count, 0);
 });
 
-test('a turn waiting on a marked process outside its ended group never signals that group\'s id again, even when its timeout fires, and returns the process', async () => {
+test('a turn waiting on a marked process outside its ended group never signals that group\'s id again, on Ctrl-C or when its timeout fires, and returns the process', async () => {
   const { runTurn } = await import('../relay-turn.js');
   const real = createProcessTable();
   const marker = { variable: 'VIBECOMPASS_RELAY_TURN_ID', value: 'feedfeedfeed' };
   const outsider = { pid: 999_993, pgid: 999_993, startedAt: 'Fri Dec 31 23:59:59 2099', command: 'node outside' };
   const signals = [];
+  const active = {};
+  const timeoutMs = 400;
+  const begun = Date.now();
+  // How many signals had been sent when the outside check began. The table
+  // is read with environments only once the group has been seen gone, so
+  // the stops come from that read, after the group's end however loaded the
+  // machine is (REL5 pass 1, R1.3). A timeout that fired before it ended the live
+  // group, as it should, and counts before this mark.
+  let atOutsideCheck = null;
   const table = {
     list: async () => [...(await real.list()), outsider],
-    listEnvironments: async () => [...(await real.listEnvironments()), { ...outsider, text: `${outsider.command} ${marker.variable}=${marker.value}` }],
+    listEnvironments: async () => {
+      if (atOutsideCheck === null) {
+        atOutsideCheck = signals.length;
+        active.group.terminate(); // Ctrl-C's and the relay's own end of the turn
+        active.group.kill('SIGKILL');
+        const left = begun + timeoutMs + 100 - Date.now();
+        if (left > 0) await new Promise((resolve) => setTimeout(resolve, left)); // and the timeout
+      }
+      return [...(await real.listEnvironments()), { ...outsider, text: `${outsider.command} ${marker.variable}=${marker.value}` }];
+    },
     killGroup: (pgid, signal) => {
       signals.push([pgid, signal]);
       return true;
     },
   };
-  // The tool exits as soon as its stdin closes; the timeout fires while the
-  // turn waits out the grace on the process outside its group.
+  // The tool exits as soon as its stdin closes.
   const result = await runTurn({
     command: process.execPath,
     args: ['-e', 'process.stdin.resume(); process.stdin.on("end", () => process.exit(0));'],
     cwd: os.tmpdir(),
     env: process.env,
     input: 'x',
-    timeoutMs: 400,
+    timeoutMs,
     table,
     onSpawned: async () => {},
-    active: {},
+    active,
     marker,
     killGraceMs: 1500,
     settleMs: 100,
     drainMs: 100,
   });
   assert.equal(result.code, 0);
-  assert.equal(result.timedOut, true, 'the timeout fired during the wait');
+  assert.equal(result.timedOut, true, 'the timeout fired');
   assert.equal(result.groupEnded, false);
   assert.equal(result.outside.state, 'outside');
   assert.deepEqual(result.outside.processes.map((row) => row.pid), [999_993]);
-  assert.deepEqual(signals, [], 'no signal to the ended group\'s id, and none outside it');
+  assert.notEqual(atOutsideCheck, null, 'the outside check ran');
+  assert.deepEqual(signals.slice(atOutsideCheck), [], 'no signal to the ended group\'s id once it was seen gone, and none outside it');
 });
 
 // ---------------------------------------------------------------------------
@@ -1365,9 +1383,44 @@ test('a turn\'s process is one seen twice the same way with its id among its env
   assert.equal(found.ok, true);
   assert.deepEqual(found.verified.map((row) => row.pid), [10, 16]);
   assert.deepEqual(found.ambiguous.map((row) => row.pid), [12, 13, 14, 15]);
+  // A process id that names another process, or none, by the second read
+  // shows no command: the second read's would be the replacement's.
+  assert.deepEqual(found.ambiguous.map((row) => row.command), [`sh -c sleep ${marker}`, '', '', '']);
   const failed = await findMarkedProcesses({ listEnvironments: async () => withEnvironment, list: async () => { throw new Error('no ps'); } }, id);
   assert.equal(failed.ok, false);
   assert.match(failed.reason, /no ps/);
+});
+
+test('processes outside an ended group that carry the turn\'s marker keep it unfinished, named as what the table shows: one not taken for the turn\'s is waited out, and none is called the turn\'s', async () => {
+  const { markedProcessesLeft, turnProcessesAdvice, turnProcessesState, turnProcessesText } = await import('../relay-state.js');
+  const id = 'feedc0ffee01';
+  const marker = `VIBECOMPASS_RELAY_TURN_ID=${id}`;
+  const at = 'Mon Nov 23 17:10:02 2026';
+  const table = (plain, withEnvironment) => ({ list: async () => plain, listEnvironments: async () => withEnvironment });
+  // The marker only in a command's arguments, with no environment shown.
+  const argOnly = await markedProcessesLeft(table([{ pid: 20, pgid: 20, startedAt: at, command: `sh -c tail ${marker}` }], [{ pid: 20, pgid: 20, startedAt: at, text: `sh -c tail ${marker}` }]), id);
+  assert.equal(argOnly.state, 'outside');
+  assert.deepEqual(argOnly.verified, []);
+  assert.equal(argOnly.reason, `its process group has ended, but a process names its marker (${marker}) where its environment can't be told from its arguments, or changed between two reads of the process table, so it isn't taken for the turn's: 20 sh -c tail ${marker}`);
+  assert.equal(turnProcessesState(argOnly), 'uncertain');
+  assert.equal(turnProcessesText(argOnly), argOnly.reason);
+  assert.equal(turnProcessesAdvice(argOnly, 'recover', 'fallback'), 'wait until that process is gone, then run `recover`');
+  // The id names another process by the second read: that one's command isn't shown.
+  const reused = await markedProcessesLeft(table([{ pid: 21, pgid: 21, startedAt: 'Mon Nov 23 17:11:00 2026', command: 'node unrelated.js' }], [{ pid: 21, pgid: 21, startedAt: at, text: `node turn.js ${marker}` }]), id);
+  assert.equal(reused.ambiguous[0].command, '');
+  assert.match(reused.reason, /so it isn't taken for the turn's: 21$/);
+  // One shown in its environment, beside one not taken for the turn's.
+  const both = await markedProcessesLeft(table(
+    [{ pid: 22, pgid: 22, startedAt: at, command: 'node server.js' }, { pid: 20, pgid: 20, startedAt: at, command: `sh -c tail ${marker}` }],
+    [{ pid: 22, pgid: 22, startedAt: at, text: `node server.js HOME=/h ${marker}` }, { pid: 20, pgid: 20, startedAt: at, text: `sh -c tail ${marker}` }],
+  ), id);
+  assert.equal(both.reason, `its process group has ended, but a process outside that group shows its marker (${marker}) in its environment: 22 node server.js; and a process names its marker where its environment can't be told from its arguments, or changed between two reads of the process table, so it isn't taken for the turn's: 20 sh -c tail ${marker}`);
+  assert.equal(turnProcessesState(both), 'still running');
+  assert.equal(turnProcessesAdvice(both, 'recover', 'fallback'), 'let those processes finish, or stop any you know to be this turn\'s, then run `recover`');
+  for (const result of [argOnly, reused, both]) assert.doesNotMatch(result.reason, /started|carries|stop/, 'no process is called the turn\'s or offered for stopping in the reason');
+  // A group still running keeps its caller's advice; a longer id is another turn's.
+  assert.equal(turnProcessesAdvice({ state: 'active', processes: [] }, 'recover', 'fallback'), 'fallback');
+  assert.equal(await markedProcessesLeft(table([{ pid: 23, pgid: 23, startedAt: at, command: 'node next.js' }], [{ pid: 23, pgid: 23, startedAt: at, text: `node next.js ${marker}7` }]), id), null);
 });
 
 test('recovery whose look for a turn\'s processes fails keeps the reservation and asks nothing', async (t) => {
@@ -1590,21 +1643,18 @@ test('a timeout while the process is being recorded closes stdin empty: no promp
   // The record takes a second; the limit is a fraction of that. The tool keeps
   // running through SIGTERM, so it would read whatever stdin carried.
   // On a loaded machine the stand-in can still be starting when the limit
-  // passes, before it can ignore SIGTERM, and would die unrecorded. So the
-  // relay's SIGTERM reaches it once it has started (its marker follows its
-  // handler), as it reaches a tool that ignores SIGTERM from its first
-  // instruction; the relay has already ended the turn by then. The kill grace
-  // outlasts any start: the stand-in exits by itself once stdin closes.
+  // passes, before it can ignore SIGTERM, and would die unrecorded. A tool
+  // that ignores SIGTERM is one the signal doesn't stop, so the relay's
+  // SIGTERM is recorded here and not sent: no signal is left to reach a
+  // reused group after the test (REL5 pass 1, R1.4). The kill grace outlasts any
+  // start: the stand-in exits by itself once stdin closes.
   const real = createProcessTable();
+  const terms = [];
   const table = {
     ...real,
     killGroup(pgid, signal) {
       if (signal !== 'SIGTERM') return real.killGroup(pgid, signal);
-      (async () => {
-        const until = Date.now() + 60_000;
-        while (!existsSync(started) && Date.now() < until) await new Promise((resolve) => setTimeout(resolve, 20));
-        real.killGroup(pgid, signal);
-      })();
+      terms.push(pgid);
       return true;
     },
   };
@@ -1615,6 +1665,7 @@ test('a timeout while the process is being recorded closes stdin empty: no promp
   assert.equal(reviews.length, 1);
   assert.equal(reviews[0].prompt, '', 'the tool read an empty stdin');
   const state = await readRelayState(s.lane.laneDir);
+  assert.deepEqual(terms, [state.turn.pgid], 'the relay ended the turn\'s group');
   assert.equal(state.turn.prompt_sent, false);
   assert.equal(state.turn.possibly_partial, false);
   assert.equal(parse(await s.wip()).passCount, 0);
