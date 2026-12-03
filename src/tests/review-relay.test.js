@@ -966,6 +966,71 @@ test('a command the turn ran in a process group of its own keeps the turn unfini
   assert.equal(signals.count, 0);
 });
 
+/** The real process table, with rows added and signals counted, never sent. */
+function tableWith({ extra = [], environments = true } = {}) {
+  const real = createProcessTable();
+  const table = {
+    signals: [],
+    list: async () => [...(await real.list()), ...extra.map(({ env, ...row }) => row)],
+    killGroup: (pgid, signal) => {
+      table.signals.push([pgid, signal]);
+      return true;
+    },
+  };
+  // A row shows an environment only when it names one, as macOS shows none for a system program.
+  if (environments) table.listEnvironments = async () => [...(await real.listEnvironments()), ...extra.map(({ env, command, ...row }) => ({ ...row, text: env ? `${command} ${env}` : command }))];
+  return table;
+}
+
+/** A relay's output with the memory root and the command's spelling as placeholders. */
+function placeholders(s, text) {
+  return text.split(s.ws.rootDir).join('<root>').replace(/`[^`\n]*?(?= (?:review-relay|dispatch) --root)/g, '`<cli>').trim();
+}
+
+test('recovery of a turn held only by a process that names its marker in its arguments: the reason and the choices both say to wait, and nothing offers a stop (REL5 pass 2, R1.1)', async (t) => {
+  const s = await setup(t, { laneId: 'arg-only' });
+  await s.mark(null);
+  const turnId = 'feed0000a0b1';
+  const gone = 'Fri Dec 31 23:59:59 2099';
+  const argOnly = { pid: 999_994, pgid: 999_994, startedAt: gone, command: `sh -c tail -f build.log VIBECOMPASS_RELAY_TURN_ID=${turnId}` };
+  const table = tableWith({ extra: [argOnly] });
+  // The turn's group (999995) is gone: no process holds that id.
+  await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.lane.laneId), run: { id: 'dead-run', go: { kind: 'normal', ceiling: 3, mode: 'one-pass' }, stopped: null }, step: 'reviewer-turn', turn: { id: turnId, role: 'reviewer', pass: 1, pid: 999_995, pgid: 999_995, process_started_at: gone, prompt_sent: true, ended: null } });
+  const result = await s.relay(['--recover'], { relayProcessTable: table });
+  assert.equal(result.code, 1);
+  const recover = '`<cli> review-relay --root <root> --session arg-only --recover`';
+  assert.equal(placeholders(s, result.out), [
+    `Stopped: the reviewer turn for pass 1 from a stopped relay is uncertain (its process group has ended, but a process names its marker (VIBECOMPASS_RELAY_TURN_ID=${turnId}) where its environment can't be told from its arguments, or changed between two reads of the process table, so it isn't taken for the turn's: 999994 ${argOnly.command}). The lane and conversation stay reserved; the relay sends no signal. Wait until that process is gone, then run ${recover} again.`,
+    'Open findings:',
+    '- none',
+    'Choices:',
+    `- wait until that process is gone, then run ${recover} again`,
+  ].join('\n'));
+  assert.deepEqual(table.signals, []);
+});
+
+test('a live turn whose process table shows no environments: the stop keeps the lane reserved and says to recover once the table can be read (REL5 pass 2, R2.1)', async (t) => {
+  const s = await setup(t, { laneId: 'blind-live' });
+  await s.standin.setScenario({ codex: { version: '0.171.0', reviewTurns: [{ answer: CLEAN_ANSWER }] } });
+  await s.mark(null);
+  const table = tableWith({ environments: false });
+  const result = await s.relay(codexArgs, { relayProcessTable: table, relayKillGraceMs: 300 });
+  assert.equal(result.code, 1);
+  const recover = '`<cli> review-relay --root <root> --session blind-live --recover`';
+  const stop = placeholders(s, result.out).split('\n\n').at(-1);
+  assert.equal(stop, [
+    `Stopped: the reviewer turn for pass 1 may not be over: its process group has ended, but the processes carrying its marker couldn't be looked for (this process table shows no environments). The relay sends no signal outside the turn's group. The lane and conversation stay reserved; run ${recover} once the process table can be read.`,
+    'Open findings:',
+    '- none',
+    'Choices:',
+    `- run ${recover} once the process table can be read`,
+  ].join('\n'));
+  assert.doesNotMatch(result.out, /undefined/);
+  assert.equal((await readRelayState(s.lane.laneDir)).turn.ended, null, 'the turn stays unfinished');
+  assert.equal(parse(await s.wip()).passCount, 0);
+  assert.deepEqual(table.signals, [], 'nothing signals a group seen gone');
+});
+
 test('a turn waiting on a marked process outside its ended group never signals that group\'s id again, on Ctrl-C or when its timeout fires, and returns the process', async () => {
   const { runTurn } = await import('../relay-turn.js');
   const real = createProcessTable();
@@ -1404,7 +1469,7 @@ test('processes outside an ended group that carry the turn\'s marker keep it unf
   assert.equal(argOnly.reason, `its process group has ended, but a process names its marker (${marker}) where its environment can't be told from its arguments, or changed between two reads of the process table, so it isn't taken for the turn's: 20 sh -c tail ${marker}`);
   assert.equal(turnProcessesState(argOnly), 'uncertain');
   assert.equal(turnProcessesText(argOnly), argOnly.reason);
-  assert.equal(turnProcessesAdvice(argOnly, 'recover', 'fallback'), 'wait until that process is gone, then run `recover`');
+  assert.equal(turnProcessesAdvice(argOnly, 'recover', { fallback: 'fallback' }), 'wait until that process is gone, then run `recover`');
   // The id names another process by the second read: that one's command isn't shown.
   const reused = await markedProcessesLeft(table([{ pid: 21, pgid: 21, startedAt: 'Mon Nov 23 17:11:00 2026', command: 'node unrelated.js' }], [{ pid: 21, pgid: 21, startedAt: at, text: `node turn.js ${marker}` }]), id);
   assert.equal(reused.ambiguous[0].command, '');
@@ -1416,10 +1481,17 @@ test('processes outside an ended group that carry the turn\'s marker keep it unf
   ), id);
   assert.equal(both.reason, `its process group has ended, but a process outside that group shows its marker (${marker}) in its environment: 22 node server.js; and a process names its marker where its environment can't be told from its arguments, or changed between two reads of the process table, so it isn't taken for the turn's: 20 sh -c tail ${marker}`);
   assert.equal(turnProcessesState(both), 'still running');
-  assert.equal(turnProcessesAdvice(both, 'recover', 'fallback'), 'let those processes finish, or stop any you know to be this turn\'s, then run `recover`');
+  assert.equal(turnProcessesAdvice(both, 'recover', { fallback: 'fallback' }), 'let those processes finish, or stop any you know to be this turn\'s, then run `recover`');
   for (const result of [argOnly, reused, both]) assert.doesNotMatch(result.reason, /started|carries|stop/, 'no process is called the turn\'s or offered for stopping in the reason');
   // A group still running keeps its caller's advice; a longer id is another turn's.
-  assert.equal(turnProcessesAdvice({ state: 'active', processes: [] }, 'recover', 'fallback'), 'fallback');
+  assert.equal(turnProcessesAdvice({ state: 'active', processes: [] }, 'recover', { fallback: 'fallback' }), 'fallback');
+  // Never empty: without a fallback, a default; a table that can't be read is read again (REL5 pass 2, R2.1).
+  assert.equal(turnProcessesAdvice({ state: 'active', processes: [] }, 'recover'), 'let those processes finish, then run `recover`');
+  const blind = await markedProcessesLeft({ list: async () => [] }, id);
+  assert.equal(blind.state, 'uncertain');
+  assert.equal(turnProcessesAdvice(blind, 'recover'), 'run `recover` once the process table can be read');
+  assert.equal(turnProcessesAdvice(blind, 'recover', { again: true }), 'run `recover` again once the process table can be read');
+  assert.equal(turnProcessesAdvice(argOnly, 'recover', { again: true }), 'wait until that process is gone, then run `recover` again');
   assert.equal(await markedProcessesLeft(table([{ pid: 23, pgid: 23, startedAt: at, command: 'node next.js' }], [{ pid: 23, pgid: 23, startedAt: at, text: `node next.js ${marker}7` }]), id), null);
 });
 

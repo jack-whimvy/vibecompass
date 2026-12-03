@@ -235,7 +235,7 @@ async function recoverLaneRunLocked({ rootDir, laneId, table, hooks, settleTurnI
     if (inspected.ownerSettle) {
       return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${inspected.reason}. The lane stays reserved until you settle that turn: \`${recoverCommand} --settle ${inspected.ownerSettle}\`. No other session's process needs stopping.` }; // pass 2, R2.2
     }
-    return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${inspected.reason}. The lane stays reserved, and nothing sends a signal: ${turnProcessesAdvice(inspected.turnProcesses, recoverCommand, `let those processes finish, or stop any you know to be the turn's, then run \`${recoverCommand}\``)}.` }; // D-425 item 11, D-426
+    return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${inspected.reason}. The lane stays reserved, and nothing sends a signal: ${turnProcessesAdvice(inspected.turnProcesses, recoverCommand, { fallback: `let those processes finish, or stop any you know to be the turn's, then run \`${recoverCommand}\`` })}.` }; // D-425 item 11, D-426
   }
   // The relay inside the run may hold a turn of its own (pass 2, R2.1), and
   // its state is settled before the run's end is recorded, so the next go can
@@ -245,7 +245,7 @@ async function recoverLaneRunLocked({ rootDir, laneId, table, hooks, settleTurnI
     if (relay.ownerSettle) {
       return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${relay.reason}. The lane and its conversation stay reserved until you settle that turn: \`${recoverCommand} --settle ${relay.ownerSettle}\`. No other session's process needs stopping.` }; // pass 3, R2.1
     }
-    return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${relay.reason}. The lane and its conversation stay reserved, and nothing sends a signal: ${turnProcessesAdvice(relay.turnProcesses, recoverCommand, `let that turn finish, or stop its processes, then run \`${recoverCommand}\``)}.` }; // pass 2, R2.1, D-426
+    return { record, settled: null, reserved: `run ${run.id} on lane ${laneId} stopped without recording its end, and ${relay.reason}. The lane and its conversation stay reserved, and nothing sends a signal: ${turnProcessesAdvice(relay.turnProcesses, recoverCommand, { fallback: `let that turn finish, or stop its processes, then run \`${recoverCommand}\`` })}.` }; // pass 2, R2.1, D-426
   }
   let writeNote = null;
   if (relay.pending) {

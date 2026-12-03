@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
@@ -1005,7 +1005,7 @@ test('a turn recorded without its process stays reserved while a process carries
   await new Promise((resolve) => setTimeout(resolve, 300));
   const held = await recover(['--settle', 'beef00000001']);
   assert.equal(held.code, 1);
-  assert.match(held.out, new RegExp(`a process names its id \\(VIBECOMPASS_DISPATCH_TURN=feed00000001/beef00000001\\): process ${holder.pid}`));
+  assert.match(held.out, new RegExp(`was never recorded with its process, so its prompt was never sent and no model turn ran, and a process shows its marker \\(VIBECOMPASS_DISPATCH_TURN=feed00000001/beef00000001\\) in its environment: ${holder.pid} .*\\. The lane stays reserved, and nothing sends a signal: let those processes finish, or stop any you know to be this turn's, then run \`[^\`]+ dispatch recover `));
   holder.kill('SIGKILL');
   await new Promise((resolve) => setTimeout(resolve, 300));
   assert.equal((await recover(['--settle', 'aaaa00000000'])).code, 1, 'settling another turn settles nothing');
@@ -1015,6 +1015,94 @@ test('a turn recorded without its process stays reserved while a process carries
   assert.equal((await s.record()).runs.find((item) => item.id === 'feed00000001').turn.ended.how, 'prompt never sent; settled by the owner');
   const next = await s.answer('Carry on.');
   await s.wait(s.runIdOf(next));
+});
+
+/** The real process table, with rows added and signals counted, never sent. */
+async function tableWith({ extra = [], environments = true } = {}) {
+  const { createProcessTable } = await import('../relay-state.js');
+  const real = createProcessTable();
+  const table = {
+    signals: [],
+    list: async () => [...(await real.list()), ...extra.map(({ env, ...row }) => row)],
+    listParents: () => real.listParents(),
+    killGroup: (pgid, signal) => {
+      table.signals.push([pgid, signal]);
+      return true;
+    },
+  };
+  if (environments) table.listEnvironments = async () => [...(await real.listEnvironments()), ...extra.map(({ env, command, ...row }) => ({ ...row, text: env ? `${command} ${env}` : command }))];
+  return table;
+}
+
+/** Output with the memory root and the command's spelling as placeholders. */
+function placeholders(s, text) {
+  return text.split(realpathSync(s.ws.rootDir)).join('<root>').split(s.ws.rootDir).join('<root>').replace(/`[^`\n]*?(?= (?:review-relay|dispatch recover) --root)/g, '`<cli>').trim();
+}
+
+test('the relay inside a run left a turn recorded without its process, held only by a process that names its marker in its arguments: recovery waits and offers no stop (REL5 pass 2, R1.1)', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)] }] } });
+  await s.wait(s.runIdOf(await s.start()));
+  const record = await s.record();
+  const at = new Date().toISOString();
+  const run = { id: 'feed00000002', go_id: record.gos[0].id, recorded_at: at, started_at: at, runner: { pid: await deadPid(), process_started_at: 'Thu Jan  1 00:00:00 1970' }, step: 'relay', turn: { id: 'beef00000002', kind: 'answer', pid: 999_995, pgid: 999_995, process_started_at: 'Fri Dec 31 23:59:59 2099', prompt_sent: true, started_at: at, ended: { at, how: 'exited' } }, turns: [], stops: [], ended: null };
+  await saveDispatchRecord(s.ws.rootDir, s.laneId, { ...record, runs: [...record.runs, run] });
+  const relayTurn = { id: 'cafe00000001', role: 'reviewer', pass: 1, pid: null, pgid: null, process_started_at: null, prompt_sent: false, started_at: at, ended: null };
+  const { emptyRelayState, saveRelayState } = await import('../relay-state.js');
+  await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.laneId), run: { id: 'relay-run', go: { kind: 'normal', ceiling: 3, mode: 'auto', dispatch_run: run.id }, stopped: null }, step: 'reviewer-turn', turn: relayTurn });
+  const argOnly = { pid: 999_994, pgid: 999_994, startedAt: 'Fri Dec 31 23:59:59 2099', command: 'sh -c tail -f build.log VIBECOMPASS_RELAY_TURN_ID=cafe00000001' };
+  const table = await tableWith({ extra: [argOnly] });
+  const result = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId], { runtime: { relayProcessTable: table } });
+  assert.equal(result.code, 1, result.error?.message);
+  assert.equal(placeholders(s, result.out), `run feed00000002 on lane disp-lane stopped without recording its end, and the relay inside it left its reviewer turn cafe00000001 for pass 1 recorded without its process, so that turn's prompt was never sent and no model turn ran, and a process names its marker (VIBECOMPASS_RELAY_TURN_ID=cafe00000001) where its environment can't be told from its arguments, or changed between two reads of the process table, so it isn't taken for the turn's: 999994 ${argOnly.command}. The lane and its conversation stay reserved, and nothing sends a signal: wait until that process is gone, then run \`<cli> dispatch recover --root <root> --session disp-lane\`.`);
+  assert.deepEqual(table.signals, []);
+  // One shown in its environment is named as such, and stopped only by an owner who knows it to be the turn's.
+  const shown = await tableWith({ extra: [{ ...argOnly, command: 'node build.js', env: 'HOME=/h VIBECOMPASS_RELAY_TURN_ID=cafe00000001' }] });
+  const held = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId], { runtime: { relayProcessTable: shown } });
+  assert.match(placeholders(s, held.out), /and a process shows its marker \(VIBECOMPASS_RELAY_TURN_ID=cafe00000001\) in its environment: 999994 node build\.js\. The lane and its conversation stay reserved, and nothing sends a signal: let those processes finish, or stop any you know to be this turn's, then run `<cli> dispatch recover --root <root> --session disp-lane`\.$/);
+  // A table without environments: recover again once it can be read.
+  const blind = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId], { runtime: { relayProcessTable: await tableWith({ environments: false }) } });
+  assert.match(placeholders(s, blind.out), /and the processes carrying its id couldn't be looked for \(this process table shows no environments\)\. The lane and its conversation stay reserved, and nothing sends a signal: run `<cli> dispatch recover --root <root> --session disp-lane` once the process table can be read\.$/);
+});
+
+test('the builder\'s live turn with a process table that shows no environments: the stop keeps the lane reserved and says to recover once the table can be read (REL5 pass 2, R2.1)', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)] }] } });
+  // The run in this process, with the table injected, as its runner would run it.
+  const runId = 'abcdefabcd01';
+  const goId = '0123456789ac';
+  const token = 'e'.repeat(32);
+  const scratch = path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'runs', runId);
+  await mkdir(scratch, { recursive: true });
+  await writeFile(path.join(scratch, 'prompt.txt'), PROMPT, 'utf8');
+  const go = { id: goId, at: new Date().toISOString(), kind: 'lane', lane: s.laneId, run_id: runId, builder_conversation: 'bb11cc22-3333-4444-8555-666677778889', options: { mode: 'auto', reviewer: null, reviewer_model: null, close: false, allow: [], builder_timeout_minutes: 1 }, prompt: { file: s.promptPath, sha256: digestOf(PROMPT), bytes: PROMPT.length }, ceiling: null, conversation: null };
+  await saveDispatchRecord(s.ws.rootDir, s.laneId, { format: 1, lane: s.laneId, conversation_id: go.builder_conversation, mode: 'auto', gos: [go], runs: [{ id: runId, go_id: goId, recorded_at: go.at, started_at: null, runner: { pid: process.pid, process_started_at: null }, step: 'starting', turn: null, turns: [], stops: [], ended: null }] });
+  await writeFile(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'lock.json'), JSON.stringify({ lane: s.laneId, run_id: runId, token, pid: process.pid, process_started_at: null }), 'utf8');
+  const table = await tableWith({ environments: false });
+  const code = await runDispatchedRun({ rootDir: s.ws.rootDir, laneId: s.laneId, runId, token, lockHome: s.home }, { env: s.standin.env, table });
+  assert.equal(code, 1);
+  // The run's process here is this test's: record it gone, as a runner is once it exits, so the wait renders the stop.
+  const gone = await deadPid();
+  const after = await s.record();
+  await saveDispatchRecord(s.ws.rootDir, s.laneId, { ...after, runs: after.runs.map((item) => ({ ...item, runner: { pid: gone, process_started_at: 'Thu Jan  1 00:00:00 1970' } })) });
+  const lockPath = path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'lock.json');
+  if (existsSync(lockPath)) await writeFile(lockPath, JSON.stringify({ ...JSON.parse(await readFile(lockPath, 'utf8')), pid: gone, process_started_at: 'Thu Jan  1 00:00:00 1970' }), 'utf8');
+  const stop = await s.wait(runId);
+  assert.equal(stop.code, 1, stop.out);
+  const recover = '`<cli> dispatch recover --root <root> --session disp-lane`';
+  const lines = placeholders(s, stop.out).split('\n');
+  const first = lines.findIndex((line) => line.startsWith(`Run ${runId} `));
+  assert.equal(lines.slice(first, first + 5).join('\n'), [
+    `Run ${runId} on lane disp-lane stopped: the builder's turn may not be over: its process group has ended, but the processes carrying its marker couldn't be looked for (this process table shows no environments). The run sends no signal outside the turn's group. The lane and conversation stay reserved; run ${recover} once the process table can be read.`,
+    'Open findings:',
+    '- none',
+    'Choices:',
+    `- settle it: ${recover}, then give a new go`,
+  ].join('\n'));
+  assert.doesNotMatch(stop.out, /undefined/);
+  const run = (await s.record()).runs.at(-1);
+  assert.equal(run.turn.ended, null, 'the turn stays unfinished');
+  assert.deepEqual(table.signals, [], 'nothing signals a group seen gone');
 });
 
 test('a go refuses a lane where a terminal one-pass relay died with its reviewer still reading, until the relay\'s recovery settles that turn (pass 4, R4.1)', async (t) => {

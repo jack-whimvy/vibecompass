@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, open, readFile, readdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { writeFileAtomic } from './relay-mark.js';
-import { findMarkedProcesses, inspectTurnProcesses, lockHolderAlive, processStartTime, readRelayState, turnProcessesState, turnProcessesText, turnUnfinished, writeUnfinished } from './relay-state.js';
+import { describeMarkedProcesses, findMarkedProcesses, inspectTurnProcesses, lockHolderAlive, processStartTime, readRelayState, RELAY_TURN_MARKER, turnProcessesState, turnProcessesText, turnUnfinished, writeUnfinished } from './relay-state.js';
 import { withMemoryRootLock } from './serialization.js';
 
 // D-425 item 11: a dispatched run's state lives under the memory root's
@@ -245,10 +245,10 @@ export function dispatchTurnUnfinished(run) {
  *   has ended and no process outside it carries its marker (D-426), so
  *   recovery may record its end;
  * - `reserved`: its turn's group is active or uncertain, processes outside
- *   its ended group carry its marker (`turnProcesses` is that inspection, for
- *   the advice), the table can't be read, or the turn was recorded without a
- *   process and something carrying its id may still run; nothing may take
- *   the lane.
+ *   its ended group carry its marker (D-426), the table can't be read, or
+ *   the turn was recorded without a process and something carrying its id
+ *   may still run; nothing may take the lane. `turnProcesses` says what was
+ *   seen, for `turnProcessesAdvice` (REL5 pass 1, R1.1; pass 2, R2.1).
  */
 export async function inspectStoppedRun(run, table, { settleTurnId = null } = {}) {
   if (!run) return { state: 'ended', reason: 'no run' };
@@ -265,10 +265,11 @@ export async function inspectStoppedRun(run, table, { settleTurnId = null } = {}
     const marker = `${run.id}/${turn.id}`;
     const found = await findMarkedProcesses(table, marker, 'VIBECOMPASS_DISPATCH_TURN');
     const head = `its ${turn.kind} turn ${turn.id}, started ${turn.started_at ?? 'at an unknown time'}, was never recorded with its process, so its prompt was never sent and no model turn ran`;
-    if (!found.ok) return { state: 'reserved', reason: `${head}, and the processes carrying its id couldn't be looked for (${found.reason})` };
-    const seen = [...found.verified, ...found.ambiguous];
-    if (seen.length > 0) {
-      return { state: 'reserved', reason: `${head}, and ${seen.length === 1 ? 'a process names' : `${seen.length} processes name`} its id (VIBECOMPASS_DISPATCH_TURN=${marker}): ${seen.map((row) => `process ${row.pid}${row.command ? ` (${row.command})` : ''}`).join('; ')}` };
+    if (!found.ok) return { state: 'reserved', reason: `${head}, and the processes carrying its id couldn't be looked for (${found.reason})`, turnProcesses: { unreadable: true } };
+    if (found.verified.length + found.ambiguous.length > 0) {
+      // Named as the table shows them, as for a turn's group (REL5 pass 1, R1.1).
+      const marked = describeMarkedProcesses(found, { variable: 'VIBECOMPASS_DISPATCH_TURN', marker, lead: `${head}, and ` });
+      return { state: 'reserved', reason: marked.reason, turnProcesses: marked };
     }
     if (settleTurnId === turn.id) return { state: 'settleable', reason: 'no process carries its id, and the owner settled it', partial: false, settledByOwner: true };
     return { state: 'reserved', reason: `${head}. No running process carries its id, but a program it started that shows no environment can't be ruled out`, ownerSettle: turn.id };
@@ -284,11 +285,11 @@ export async function inspectStoppedRun(run, table, { settleTurnId = null } = {}
  * relay.json (pass 2, R2.1): the run's own record names only the turn that
  * carried the owner's text, so a relayed turn that outlives the run's process
  * is found here. `reserved` while that turn's group is active or uncertain,
- * while processes outside its ended group carry its marker (D-426;
- * `turnProcesses` is that inspection), or while it was recorded without its
- * process and something carrying its id
+ * while processes outside its ended group carry its marker (D-426), or
+ * while it was recorded without its process and something carrying its id
  * may still run (`ownerSettle` names the turn when nothing is found, as for
- * the run's own turn); `clear` otherwise. `pending` says the relay's state
+ * the run's own turn; `turnProcesses` says what was seen, for the advice);
+ * `clear` otherwise. `pending` says the relay's state
  * still needs settling before the run's end is recorded: a turn whose group
  * has ended, a write with no end state, or a relay run with no stop. The
  * run's recovery settles it with the relay's own recovery, without a signal
@@ -313,10 +314,10 @@ export async function inspectEmbeddedRelay({ rootDir, laneId, runId, table, sett
     // carry its id in their environment.
     const found = await findMarkedProcesses(table, turn.id);
     const head = `the relay inside it left its ${turn.role} turn ${turn.id} for pass ${turn.pass} recorded without its process, so that turn's prompt was never sent and no model turn ran`;
-    if (!found.ok) return { state: 'reserved', reason: `${head}, and the processes carrying its id couldn't be looked for (${found.reason})` };
-    const seen = [...found.verified, ...found.ambiguous];
-    if (seen.length > 0) {
-      return { state: 'reserved', reason: `${head}, and ${seen.length === 1 ? 'a process names' : `${seen.length} processes name`} its id: ${seen.map((row) => `process ${row.pid}${row.command ? ` (${row.command})` : ''}`).join('; ')}` };
+    if (!found.ok) return { state: 'reserved', reason: `${head}, and the processes carrying its id couldn't be looked for (${found.reason})`, turnProcesses: { unreadable: true } };
+    if (found.verified.length + found.ambiguous.length > 0) {
+      const marked = describeMarkedProcesses(found, { variable: RELAY_TURN_MARKER, marker: turn.id, lead: `${head}, and ` });
+      return { state: 'reserved', reason: marked.reason, turnProcesses: marked };
     }
     if (settleTurnId === turn.id) return { state: 'clear', reason: 'no process carries its id, and the owner settled it', pending: true, turn, write, settledByOwner: true };
     return { state: 'reserved', reason: `${head}. No running process carries its id, but a program it started that shows no environment can't be ruled out`, ownerSettle: turn.id };

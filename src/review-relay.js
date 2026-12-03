@@ -69,6 +69,7 @@ import {
   releaseConversationLock,
   releaseLaneLock,
   saveRelayState,
+  adviceSentence,
   turnProcessesAdvice,
   turnProcessesState,
   turnProcessesText,
@@ -839,8 +840,10 @@ async function recoverLane({ state, save, table, rootDir, laneDir, laneId, workt
         }
       } else {
         reserved = true;
-        const advice = turnProcessesAdvice(group, commands.recover, `let it finish, or stop those processes yourself, then run \`${commands.recover}\``);
-        stopReason = `the ${turn.role} turn for pass ${turn.pass} from a stopped relay is ${turnProcessesState(group)} (${turnProcessesText(group)}). The lane and conversation stay reserved; the relay sends no signal. ${advice[0].toUpperCase()}${advice.slice(1)} again.`; // D-419 item 10, D-426
+        const advice = turnProcessesAdvice(group, commands.recover, { again: true, fallback: `let it finish, or stop those processes yourself, then run \`${commands.recover}\` again` });
+        stopReason = `the ${turn.role} turn for pass ${turn.pass} from a stopped relay is ${turnProcessesState(group)} (${turnProcessesText(group)}). The lane and conversation stay reserved; the relay sends no signal. ${adviceSentence(advice)}`; // D-419 item 10, D-426
+        // The choices say what the reason does (REL5 pass 2, R1.1).
+        choices = [advice];
         notes.push(stopReason);
       }
     }

@@ -175,7 +175,7 @@ export async function inspectProcessGroup(table, { pgid, pid, startedAt }) {
   try {
     rows = await table.list();
   } catch (error) {
-    return { state: 'uncertain', processes: [], reason: `the process table couldn't be read (${error instanceof Error ? error.message : String(error)})` };
+    return { state: 'uncertain', processes: [], unreadable: true, reason: `the process table couldn't be read (${error instanceof Error ? error.message : String(error)})` };
   }
   const members = rows.filter((row) => row.pgid === pgid);
   const leader = rows.find((row) => row.pid === pid);
@@ -195,27 +195,38 @@ export async function inspectProcessGroup(table, { pgid, pid, startedAt }) {
  * The processes outside a turn's group that carry its marker (D-426): Claude
  * Code runs each Bash command in a process group of its own, so a command can
  * outlive the turn's group. Null when the table shows none; otherwise
- * `outside`, or `uncertain` when the table can't be read with environments.
- * Both kinds `findMarkedProcesses` returns keep the turn unfinished, and the
- * reason keeps them apart, as it names them: a `verified` process shows the
- * marker in its environment, which still can't prove it the turn's (D-419
- * item 10); an `ambiguous` one isn't taken for the turn's (REL5 pass 1, R1.1).
- * Nothing here signals.
+ * `outside`, as `describeMarkedProcesses` names them, or `uncertain` and
+ * `unreadable` when the table can't be read with environments. Nothing here
+ * signals.
  */
 export async function markedProcessesLeft(table, marker, variable = RELAY_TURN_MARKER) {
   const found = await findMarkedProcesses(table, marker, variable);
-  if (!found.ok) return { state: 'uncertain', processes: [], verified: [], ambiguous: [], reason: `its process group has ended, but the processes carrying its marker couldn't be looked for (${found.reason})` };
+  if (!found.ok) return { state: 'uncertain', processes: [], verified: [], ambiguous: [], unreadable: true, reason: `its process group has ended, but the processes carrying its marker couldn't be looked for (${found.reason})` };
+  if (found.verified.length === 0 && found.ambiguous.length === 0) return null;
+  return describeMarkedProcesses(found, { variable, marker, lead: 'its process group has ended, but ', outsideGroup: true });
+}
+
+/**
+ * The processes `findMarkedProcesses` found carrying a turn's marker, named
+ * as what the table shows (D-426, REL5 pass 1, R1.1). Both kinds keep the
+ * turn unfinished, and the reason keeps them apart: a `verified` process
+ * shows the marker in its environment, which still can't prove it the
+ * turn's (D-419 item 10); an `ambiguous` one isn't taken for the turn's.
+ * `lead` begins the reason; `outsideGroup` says the turn's group has ended.
+ * `turnProcessesAdvice` reads the result.
+ */
+export function describeMarkedProcesses(found, { variable, marker, lead = '', outsideGroup = false }) {
   const { verified, ambiguous } = found;
-  if (verified.length === 0 && ambiguous.length === 0) return null;
+  const where = outsideGroup ? ' outside that group' : '';
   const parts = [];
   if (verified.length > 0) {
-    parts.push(`${verified.length === 1 ? 'a process outside that group shows' : `${verified.length} processes outside that group show`} its marker (${variable}=${marker}) in ${verified.length === 1 ? 'its' : 'their'} environment: ${listMarked(verified)}`);
+    parts.push(`${verified.length === 1 ? `a process${where} shows` : `${verified.length} processes${where} show`} its marker (${variable}=${marker}) in ${verified.length === 1 ? 'its' : 'their'} environment: ${listMarked(verified)}`);
   }
   if (ambiguous.length > 0) {
     const named = verified.length > 0 ? 'its marker' : `its marker (${variable}=${marker})`;
     parts.push(`${ambiguous.length === 1 ? 'a process names' : `${ambiguous.length} processes name`} ${named} where ${ambiguous.length === 1 ? 'its' : 'their'} environment can't be told from ${ambiguous.length === 1 ? 'its' : 'their'} arguments, or changed between two reads of the process table, so ${ambiguous.length === 1 ? 'it isn\'t' : 'they aren\'t'} taken for the turn's: ${listMarked(ambiguous)}`);
   }
-  return { state: 'outside', processes: [...verified, ...ambiguous], verified, ambiguous, reason: `its process group has ended, but ${parts.join('; and ')}` };
+  return { state: 'outside', processes: [...verified, ...ambiguous], verified, ambiguous, reason: `${lead}${parts.join('; and ')}` };
 }
 
 function listMarked(rows) {
@@ -253,15 +264,24 @@ export function turnProcessesText(inspected) {
 }
 
 /**
- * What the owner can do about processes outside a turn's group that keep it
- * unfinished (D-426, REL5 pass 1, R1.1): nothing proves one the turn's, so the
+ * What the owner can do about a turn that isn't over, from what was seen
+ * (D-426, REL5 pass 1, R1.1 and R2.1): a table that couldn't be read is read
+ * again; nothing proves a process carrying the marker the turn's, so the
  * owner stops only those they know to be, and waits out those not taken for
- * the turn's. `fallback` for a turn held by its own group.
+ * the turn's. `fallback` for a turn held by its own group; a default
+ * otherwise, so the advice is never empty.
  */
-export function turnProcessesAdvice(inspected, recover, fallback) {
-  if (inspected?.state !== 'outside') return fallback;
-  if (inspected.verified.length > 0) return `let those processes finish, or stop any you know to be this turn's, then run \`${recover}\``;
-  return `wait until ${inspected.ambiguous.length === 1 ? 'that process is' : 'those processes are'} gone, then run \`${recover}\``;
+export function turnProcessesAdvice(inspected, recover, { fallback = null, again = false } = {}) {
+  const run = `run \`${recover}\`${again ? ' again' : ''}`;
+  if (inspected?.unreadable) return `${run} once the process table can be read`;
+  if (inspected?.verified?.length > 0) return `let those processes finish, or stop any you know to be this turn's, then ${run}`;
+  if (inspected?.ambiguous?.length > 0) return `wait until ${inspected.ambiguous.length === 1 ? 'that process is' : 'those processes are'} gone, then ${run}`;
+  return fallback ?? `let those processes finish, then ${run}`;
+}
+
+/** Advice as a sentence. */
+export function adviceSentence(text) {
+  return `${text[0].toUpperCase()}${text.slice(1)}.`;
 }
 
 function isAlive(pid) {
@@ -715,8 +735,8 @@ export async function inspectRelayForClose({ laneDir, laneId, table = createProc
   if (turnUnfinished(state) && state.turn.pgid) {
     const group = await inspectTurnProcesses(table, { pgid: state.turn.pgid, pid: state.turn.pid, startedAt: state.turn.process_started_at, marker: state.turn.id });
     if (group.state !== 'ended') {
-      const advice = turnProcessesAdvice(group, recover, `let it finish or stop those processes, then run \`${recover}\``);
-      return `close-session is refused: the relay's ${state.turn.role} turn on lane ${laneId} is ${turnProcessesState(group)} (${turnProcessesText(group)}). ${advice[0].toUpperCase()}${advice.slice(1)}.`; // D-419 item 10, D-426
+      const advice = turnProcessesAdvice(group, recover, { fallback: `let it finish or stop those processes, then run \`${recover}\`` });
+      return `close-session is refused: the relay's ${state.turn.role} turn on lane ${laneId} is ${turnProcessesState(group)} (${turnProcessesText(group)}). ${adviceSentence(advice)}`; // D-419 item 10, D-426
     }
   }
   if (writeUnfinished(state)) {
