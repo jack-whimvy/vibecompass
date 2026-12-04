@@ -139,7 +139,11 @@ test('inside a builder turn a failed read of the process table is read again: th
   const unreadable = [];
   const seen = [];
   const started = Date.now();
-  const left = await waitForSuiteProcesses(suiteId, { table, waitMs: Infinity, pollMs: 100, retryUnreadable: true, onUnreadable: (found) => unreadable.push(found.reason), onWait: (found) => seen.push(found.processes.map((row) => Number(row.pid))) });
+  // The fixture reads failed tables again, as the runner does inside a turn,
+  // but with a deadline of its own: a table whose plain read keeps failing
+  // ends the wait as unreadable and fails the assertions below, instead of
+  // polling forever (REL6 pass 2, R1.4). The runner's own wait stays unlimited.
+  const left = await waitForSuiteProcesses(suiteId, { table, waitMs: 60_000, pollMs: 100, retryUnreadable: true, onUnreadable: (found) => unreadable.push(found.reason), onWait: (found) => seen.push(found.processes.map((row) => Number(row.pid))) });
   assert.equal(left, null, 'it returns once a successful read shows nothing left');
   assert.equal(failures, 0);
   assert.equal(unreadable.length, 1, 'the failed reads are reported once');
