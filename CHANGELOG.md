@@ -43,16 +43,19 @@ package's installed text, command output, and help do.
   so a builder can name, read, stage, and test the relay's own files. Every
   spelling of the CLI still matches, alone or in a compound command. Claude
   Code removes quotes before it matches a rule, so a search whose pattern is
-  exactly the words is still refused, quoted or not; in a dispatched or relayed
-  turn the run counts that refusal as an ordinary one, not a step out of
-  bounds. If you added the earlier ask rules, replace them with the ones
+  exactly the words is still refused, quoted or not. In a dispatched or relayed
+  turn the run counts a quoted search's refusal as an ordinary one, and a bare
+  one's, which the package's own check also matches, as a step out of bounds
+  that stops the run. If you added the earlier ask rules, replace them with the ones
   `dispatch ask-rules` prints now.
 - Tests: the inline-masking bound reads CPU time, and two push stall tests
   time their budget from the stalled request, so a loaded machine doesn't fail
   them; the push tests remove the temporary roots they make; and `npm test`
   run inside a dispatched or relayed builder turn hides the turn's markers
   from the code under test while the suite's processes still show them to the
-  process table, so the dispatch keeps finding them as the turn's.
+  process table, so the dispatch keeps finding them as the turn's; it then
+  waits for any process a test left behind, and fails the run if one is still
+  there after two minutes.
 
 ## 0.20.0 - 2026-12-01
 

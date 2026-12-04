@@ -501,7 +501,8 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
   `gh release`, running the relay, and running the go commands are denied
   (the rules match running them, as the ask rules do, so the builder can still
   work on files that name them; a search whose pattern is exactly the words is
-  still refused, and the run counts it as an ordinary refusal); go commands
+  still refused: quoted, the run counts it as an ordinary refusal, and bare,
+  as a step out of bounds that stops the run); go commands
   also refuse inside any
   dispatched or relayed turn. `bypassPermissions` is never passed.
 - **Effort levels.** A go may name `--reviewer-effort <level>` with its

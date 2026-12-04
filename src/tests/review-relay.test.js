@@ -167,6 +167,17 @@ test('a restarted go keeps the reviewer effort it recorded, for the launch, the 
   assert.equal(parse(await s.wip()).passes[0].reviewer, 'Codex 0.171.0 (gpt-test requested, effort xhigh requested) via the relay');
 });
 
+test('a restarted go\'s recorded level is checked against the model the restart names, and one that model lacks starts nothing (pass 2, R1.2)', async (t) => {
+  const s = await setup(t, { scenario: { codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING, threadId: 'thread-1' }] } } });
+  await s.mark(null);
+  await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.lane.laneId), run: { id: 'deadbeef0002', started_at: new Date().toISOString(), go: { at: new Date().toISOString(), mode: 'one-pass', kind: 'normal', ceiling: 3, pass_count_at_go: 0, conversation: null, reviewer_effort: 'ultra' }, stopped: null }, step: 'running' });
+  // gpt-small takes low to xhigh in the stand-in's catalog: no ultra.
+  const refused = await s.relay(['--reviewer-model', 'gpt-small']);
+  assert.match(refused.out, /the restarted go keeps the reviewer effort it recorded, ultra, and gpt-small doesn't advertise effort ultra: it takes low, medium, high, xhigh \(default medium\)\. Restart with a --reviewer-model that takes ultra\. Nothing was started\./);
+  assert.equal((await s.standin.calls()).filter((item) => item.kind === 'review').length, 0, 'no reviewer started');
+  assert.equal(parse(await s.wip()).passCount, 0);
+});
+
 test('one pass with findings stops for the builder; a second run on the same round runs no second pass', async (t) => {
   const s = await setup(t, { scenario: { codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING }] } } });
   await s.mark(null);

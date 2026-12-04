@@ -11,6 +11,7 @@ import { DROP_MARKERS_MODULE, TURN_MARKERS, testArguments, withoutTurnMarkers } 
 
 const RUNNER = fileURLToPath(new URL('./run-tests.js', import.meta.url));
 const PROBE = fileURLToPath(new URL('./fixtures/marker-probe.js', import.meta.url));
+const LEFTOVER_PROBE = fileURLToPath(new URL('./fixtures/leftover-probe.js', import.meta.url));
 const MARKER = `${randomBytes(6).toString('hex')}/${randomBytes(6).toString('hex')}`;
 const TURN_ENV = { ...process.env, VIBECOMPASS_DISPATCH_TURN: MARKER, MARKER_PROBE_VALUE: MARKER, VIBECOMPASS_RELAY_TURN: 'token', VIBECOMPASS_RELAY_TURN_ID: 'kept', VIBECOMPASS_LANE_ID: 'kept' };
 // A `node --test` started from inside a test reports to this one instead of
@@ -25,6 +26,37 @@ test('the runner preloads the module that drops the markers, and passes the envi
   assert.equal(env.VIBECOMPASS_DISPATCH_TURN, undefined);
   assert.equal(env.VIBECOMPASS_RELAY_TURN, undefined);
   assert.equal(env.VIBECOMPASS_RELAY_TURN_ID, 'kept');
+});
+
+test('a child a test leaves behind keeps the turn findable after its worker exits: the runner waits for it carrying the turn\'s marker, then ends (pass 2, R1.1)', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { createProcessTable, markedProcessesLeft } = await import('../relay-state.js');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vibecompass-runner-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const pidFile = path.join(dir, 'child.pid');
+  const lifetime = 4000;
+  const started = Date.now();
+  const runner = spawn(process.execPath, [RUNNER, LEFTOVER_PROBE], { env: { ...TURN_ENV, LEFTOVER_PROBE_PID_FILE: pidFile, LEFTOVER_PROBE_MS: String(lifetime) }, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  runner.stderr.on('data', (chunk) => { stderr += chunk; });
+  runner.stdout.resume();
+  const exited = new Promise((resolve) => runner.on('exit', (code) => resolve(code)));
+  // The worker has exited once the runner says it is waiting for what the tests left.
+  for (let index = 0; index < 200 && !/Waiting for 1 process the tests left/.test(stderr); index += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  assert.match(stderr, /Waiting for 1 process the tests left \(\d+\) to end, up to 120 s\./);
+  const childPid = Number(await readFile(pidFile, 'utf8'));
+  assert.doesNotThrow(() => process.kill(childPid, 0), 'the leftover child is still running');
+  // The dispatch's own lookup for the turn's processes outside its group finds the waiting runner.
+  const found = await markedProcessesLeft(createProcessTable(), MARKER, 'VIBECOMPASS_DISPATCH_TURN');
+  assert.ok(found?.processes.some((row) => Number(row.pid) === runner.pid), `the runner (${runner.pid}) carries the turn's marker while the child runs`);
+  assert.equal(await exited, 0, stderr);
+  assert.ok(Date.now() - started >= lifetime - 500, 'the runner ended only after the child');
+  assert.throws(() => process.kill(childPid, 0), 'the child has ended');
 });
 
 test('through the runner, a test sees no marker while the process table still finds it and its parent by the marker; node --test alone passes the marker to the code', () => {

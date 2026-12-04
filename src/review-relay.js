@@ -516,6 +516,19 @@ export async function runReviewRelay(options = {}, deps = {}) {
       if ((options.reviewerEffort ?? null) !== null && options.reviewerEffort !== recorded) {
         out(`The restarted go keeps the reviewer effort it recorded (${recorded ?? 'none named, the model\'s default'}); --reviewer-effort ${options.reviewerEffort} applies to a new go after it stops.`);
       }
+      // The recorded level is checked against the model this restart names
+      // before anything starts, as a new go's is (pass 2, R1.2).
+      if (recorded && recorded !== reviewerEffort) {
+        const restartGate = checkReviewerEffort({
+          tool: reviewerTool,
+          model: options.reviewerModel,
+          effort: recorded,
+          catalog: reviewerTool === 'codex' ? await (deps.readCodexModelCatalog ?? readCodexModelCatalog)('codex', { env }) : null,
+        });
+        if (!restartGate.ok) {
+          throw new RelayStop('refused', `the restarted go keeps the reviewer effort it recorded, ${recorded}, and ${restartGate.message} Restart with a --reviewer-model that takes ${recorded}. Nothing was started.`);
+        }
+      }
       reviewerEffort = recorded;
       commandSpec.reviewerEffort = recorded;
     } else if (dispatch) {
