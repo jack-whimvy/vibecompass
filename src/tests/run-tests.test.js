@@ -106,6 +106,44 @@ test('inside a builder turn the runner outlasts its limit and a SIGTERM while a 
   assert.match(outside.out.stderr, new RegExp(`The tests left 1 process running past 0 s: ${leftover}\\.`));
 });
 
+test('inside a builder turn a failed read of the process table is read again: the wait ends only when a read that succeeds shows the child has ended (pass 4, R1.1)', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const { createProcessTable } = await import('../relay-state.js');
+  const { SUITE_MARKER, waitForSuiteProcesses } = await import('./run-tests.js');
+  const suiteId = randomBytes(8).toString('hex');
+  const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 2500)'], { env: { ...process.env, [SUITE_MARKER]: suiteId }, detached: true, stdio: 'ignore' });
+  child.unref();
+  t.after(() => { try { process.kill(child.pid); } catch {} });
+  const real = createProcessTable();
+  // The first two environment reads fail, as a busy or refused ps would.
+  let failures = 2;
+  const table = { ...real, listEnvironments: async () => { if (failures > 0) { failures -= 1; throw new Error('ps was busy'); } return real.listEnvironments(); } };
+  const unreadable = [];
+  const seen = [];
+  const started = Date.now();
+  const left = await waitForSuiteProcesses(suiteId, { table, waitMs: Infinity, pollMs: 100, retryUnreadable: true, onUnreadable: (found) => unreadable.push(found.reason), onWait: (found) => seen.push(found.processes.map((row) => Number(row.pid))) });
+  assert.equal(left, null, 'it returns once a successful read shows nothing left');
+  assert.equal(failures, 0);
+  assert.equal(unreadable.length, 1, 'the failed reads are reported once');
+  assert.match(unreadable[0], /ps was busy/);
+  assert.ok(seen.some((pids) => pids.includes(child.pid)), 'a later read found the child');
+  assert.ok(Date.now() - started >= 2000, 'it waited for the child to end');
+  assert.throws(() => process.kill(child.pid, 0), 'the child has ended');
+
+  // Outside a turn, a failed read still ends the wait, reported as unreadable.
+  failures = 1;
+  const outside = await waitForSuiteProcesses(randomBytes(8).toString('hex'), { table, waitMs: 1000, pollMs: 100 });
+  assert.equal(outside.unreadable, true);
+
+  // The runner's own settings: inside either turn, no limit and a retried read; elsewhere neither.
+  const { leftoverWaitOptions } = await import('./run-tests.js');
+  for (const env of [{ VIBECOMPASS_DISPATCH_TURN: MARKER }, { VIBECOMPASS_RELAY_TURN_ID: 'turn-id' }]) {
+    assert.deepEqual(leftoverWaitOptions(env), { inTurn: true, waitMs: Infinity, retryUnreadable: true }, JSON.stringify(env));
+  }
+  assert.deepEqual(leftoverWaitOptions({}), { inTurn: false, waitMs: 120_000, retryUnreadable: false });
+  assert.deepEqual(leftoverWaitOptions({ VIBECOMPASS_TEST_LEFTOVER_WAIT_MS: '300' }), { inTurn: false, waitMs: 300, retryUnreadable: false });
+});
+
 test('through the runner, a test sees no marker while the process table still finds it and its parent by the marker; node --test alone passes the marker to the code', () => {
   const run = spawnSync(process.execPath, [RUNNER, PROBE], { env: TURN_ENV, encoding: 'utf8' });
   assert.equal(run.status, 0, run.stdout + run.stderr);

@@ -54,21 +54,32 @@ export function testArguments(args, files) {
 
 /**
  * Waits while any process carries the suite's marker, up to `waitMs`.
- * Returns null once none is left, the processes still left at the limit, or
- * `{ unreadable: true, reason }` when the process table can't be read.
+ * Returns null once a read of the process table shows none left, the
+ * processes still left at the limit, or `{ unreadable: true, reason }` when
+ * the table can't be read. With `retryUnreadable` (inside a builder turn), a
+ * failed read is read again, since only a read that succeeds can show the
+ * leftovers have ended (pass 4, R1.1).
  */
-export async function waitForSuiteProcesses(suiteId, { table = createProcessTable(), waitMs = LEFTOVER_WAIT_MS, pollMs = 250, remindMs = 30_000, onWait = () => {} } = {}) {
+export async function waitForSuiteProcesses(suiteId, { table = createProcessTable(), waitMs = LEFTOVER_WAIT_MS, pollMs = 250, remindMs = 30_000, retryUnreadable = false, onWait = () => {}, onUnreadable = () => {} } = {}) {
   const deadline = Date.now() + waitMs;
   let announcedAt = null;
+  let unreadableAt = null;
   for (;;) {
     const found = await markedProcessesLeft(table, suiteId, SUITE_MARKER);
     if (!found) return null;
-    if (found.unreadable) return { unreadable: true, reason: found.reason };
-    if (announcedAt === null || Date.now() - announcedAt >= remindMs) {
-      onWait(found, announcedAt !== null);
-      announcedAt = Date.now();
+    if (found.unreadable) {
+      if (!retryUnreadable || Date.now() >= deadline) return { unreadable: true, reason: found.reason };
+      if (unreadableAt === null || Date.now() - unreadableAt >= remindMs) {
+        onUnreadable(found);
+        unreadableAt = Date.now();
+      }
+    } else {
+      if (announcedAt === null || Date.now() - announcedAt >= remindMs) {
+        onWait(found, announcedAt !== null);
+        announcedAt = Date.now();
+      }
+      if (Date.now() >= deadline) return found;
     }
-    if (Date.now() >= deadline) return found;
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
 }
@@ -76,6 +87,16 @@ export async function waitForSuiteProcesses(suiteId, { table = createProcessTabl
 /** Whether the runner runs inside a builder turn whose processes the dispatch or the relay looks for by marker. */
 export function insideBuilderTurn(env = process.env) {
   return Boolean(env.VIBECOMPASS_DISPATCH_TURN || env.VIBECOMPASS_RELAY_TURN_ID);
+}
+
+/**
+ * How the runner waits for what the tests left: inside a builder turn with no
+ * limit, reading a failed process table again (passes 3 and 4, R1.1);
+ * elsewhere up to the limit, reporting a failed read.
+ */
+export function leftoverWaitOptions(env = process.env) {
+  const inTurn = insideBuilderTurn(env);
+  return { inTurn, waitMs: inTurn ? Infinity : Number(env.VIBECOMPASS_TEST_LEFTOVER_WAIT_MS) || LEFTOVER_WAIT_MS, retryUnreadable: inTurn };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -86,7 +107,7 @@ if (isMain) {
     ? []
     : readdirSync(here).filter((name) => name.endsWith('.test.js')).sort().map((name) => path.join(here, name));
   const suiteId = randomBytes(8).toString('hex');
-  const inTurn = insideBuilderTurn();
+  const { inTurn, waitMs, retryUnreadable } = leftoverWaitOptions();
   // Inside a turn, a signal is held until what the tests left has ended.
   let signalled = null;
   if (inTurn) {
@@ -101,9 +122,10 @@ if (isMain) {
   // turn's markers stay visible to the process table, and the preload hides
   // them from the code under test.
   const result = spawnSync(process.execPath, testArguments(args, files), { stdio: 'inherit', env: { ...process.env, [SUITE_MARKER]: suiteId } });
-  const waitMs = inTurn ? Infinity : Number(process.env.VIBECOMPASS_TEST_LEFTOVER_WAIT_MS) || LEFTOVER_WAIT_MS;
   const left = await waitForSuiteProcesses(suiteId, {
     waitMs,
+    retryUnreadable,
+    onUnreadable: (found) => process.stderr.write(`The process table couldn't be read (${found.reason}); reading it again, since the processes the tests left may still run.\n`),
     onWait: (found, again) => process.stderr.write(`${again ? 'Still waiting' : 'Waiting'} for ${found.processes.length} process${found.processes.length === 1 ? '' : 'es'} the tests left (${found.processes.map((row) => row.pid).join(', ')}) to end, ${inTurn ? 'with no limit inside a builder turn' : `up to ${Math.round(waitMs / 1000)} s`}.\n`),
   });
   if (signalled) process.exit(signalled === 'SIGINT' ? 130 : signalled === 'SIGTERM' ? 143 : 129);
