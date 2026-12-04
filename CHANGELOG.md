@@ -54,8 +54,10 @@ package's installed text, command output, and help do.
   run inside a dispatched or relayed builder turn hides the turn's markers
   from the code under test while the suite's processes still show them to the
   process table, so the dispatch keeps finding them as the turn's; it then
-  waits for any process a test left behind, and fails the run if one is still
-  there after two minutes.
+  waits for any process a test left behind, carrying the turn's marker while
+  it does: inside a builder turn with no limit, holding Ctrl-C and SIGTERM
+  until they end, and elsewhere for up to two minutes before it fails the run
+  naming them.
 
 ## 0.20.0 - 2026-12-01
 

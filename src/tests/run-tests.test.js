@@ -48,7 +48,7 @@ test('a child a test leaves behind keeps the turn findable after its worker exit
   for (let index = 0; index < 200 && !/Waiting for 1 process the tests left/.test(stderr); index += 1) {
     await new Promise((resolve) => setTimeout(resolve, 50));
   }
-  assert.match(stderr, /Waiting for 1 process the tests left \(\d+\) to end, up to 120 s\./);
+  assert.match(stderr, /Waiting for 1 process the tests left \(\d+\) to end, with no limit inside a builder turn\./);
   const childPid = Number(await readFile(pidFile, 'utf8'));
   assert.doesNotThrow(() => process.kill(childPid, 0), 'the leftover child is still running');
   // The dispatch's own lookup for the turn's processes outside its group finds the waiting runner.
@@ -57,6 +57,53 @@ test('a child a test leaves behind keeps the turn findable after its worker exit
   assert.equal(await exited, 0, stderr);
   assert.ok(Date.now() - started >= lifetime - 500, 'the runner ended only after the child');
   assert.throws(() => process.kill(childPid, 0), 'the child has ended');
+});
+
+test('inside a builder turn the runner outlasts its limit and a SIGTERM while a test\'s child runs, so the dispatch finds the turn until the child ends; outside one, the limit fails the run (pass 3, R1.1)', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const { mkdtemp, readFile, rm } = await import('node:fs/promises');
+  const os = await import('node:os');
+  const path = await import('node:path');
+  const { createProcessTable, markedProcessesLeft } = await import('../relay-state.js');
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vibecompass-runner-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const runWith = (env, pidFile, lifetime) => {
+    const runner = spawn(process.execPath, [RUNNER, LEFTOVER_PROBE], { env: { ...env, LEFTOVER_PROBE_PID_FILE: pidFile, LEFTOVER_PROBE_MS: String(lifetime), VIBECOMPASS_TEST_LEFTOVER_WAIT_MS: '300' }, stdio: ['ignore', 'pipe', 'pipe'] });
+    const out = { stderr: '' };
+    runner.stderr.on('data', (chunk) => { out.stderr += chunk; });
+    runner.stdout.resume();
+    const exited = new Promise((resolve) => runner.on('exit', (code) => resolve(code)));
+    return { runner, out, exited };
+  };
+  const waitFor = async (out, pattern) => {
+    for (let index = 0; index < 200 && !pattern.test(out.stderr); index += 1) await sleep(50);
+    assert.match(out.stderr, pattern);
+  };
+
+  // Inside a turn: past the 300 ms limit, and after a SIGTERM, the runner still runs and carries the marker.
+  const inPid = path.join(dir, 'in.pid');
+  const inside = runWith(TURN_ENV, inPid, 5000);
+  await waitFor(inside.out, /Waiting for 1 process the tests left/);
+  const child = Number(await readFile(inPid, 'utf8'));
+  await sleep(800);
+  inside.runner.kill('SIGTERM');
+  await waitFor(inside.out, /SIGTERM: the runner ends once the processes the tests left have ended/);
+  await sleep(300);
+  assert.doesNotThrow(() => process.kill(child, 0), 'the child still runs');
+  const found = await markedProcessesLeft(createProcessTable(), MARKER, 'VIBECOMPASS_DISPATCH_TURN');
+  assert.ok(found?.processes.some((row) => Number(row.pid) === inside.runner.pid), 'past its limit and after SIGTERM, the runner still carries the turn\'s marker');
+  assert.equal(await inside.exited, 143, 'it ends with the held signal once the child has ended');
+  assert.throws(() => process.kill(child, 0), 'the child had ended first');
+
+  // Outside a turn: the limit fails the run and names the process.
+  const outPid = path.join(dir, 'out.pid');
+  const outside = runWith(withoutTurnMarkers({ ...TURN_ENV, VIBECOMPASS_RELAY_TURN_ID: '' }), outPid, 5000);
+  const code = await outside.exited;
+  const leftover = Number(await readFile(outPid, 'utf8'));
+  t.after(() => { try { process.kill(leftover); } catch {} });
+  assert.equal(code, 1, outside.out.stderr);
+  assert.match(outside.out.stderr, new RegExp(`The tests left 1 process running past 0 s: ${leftover}\\.`));
 });
 
 test('through the runner, a test sees no marker while the process table still finds it and its parent by the marker; node --test alone passes the marker to the code', () => {

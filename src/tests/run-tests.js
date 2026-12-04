@@ -13,10 +13,16 @@
 //
 // A process a test starts inherits instead the suite's own marker,
 // VIBECOMPASS_TEST_SUITE, which the preload leaves alone. Once `node --test`
-// exits, the runner waits while any process still carries it, up to a
-// limit, and fails the run if one outlives that: while it waits, the runner
-// itself still carries the turn's marker, so the dispatch keeps the turn
-// unfinished while a test's leftover process runs (pass 2, R1.1).
+// exits, the runner waits while any process still carries it: while it
+// waits, the runner itself still carries the turn's marker, so the dispatch
+// keeps the turn unfinished while a test's leftover process runs (pass 2,
+// R1.1). Inside a builder turn (a dispatched turn's marker, or a relayed
+// turn's VIBECOMPASS_RELAY_TURN_ID, which every process inherits anyway) it
+// waits with no limit and holds SIGINT, SIGTERM, and SIGHUP until the
+// leftovers have ended, so nothing a test left runs while no process carries
+// the turn's marker; only a SIGKILL of the runner alone opens that gap, as
+// for any process (pass 3, R1.1). Outside a turn it waits up to a limit and
+// then fails the run naming them.
 // Arguments go to `node --test`; with no test file named, every
 // src/tests/*.test.js runs.
 import { spawnSync } from 'node:child_process';
@@ -51,20 +57,25 @@ export function testArguments(args, files) {
  * Returns null once none is left, the processes still left at the limit, or
  * `{ unreadable: true, reason }` when the process table can't be read.
  */
-export async function waitForSuiteProcesses(suiteId, { table = createProcessTable(), waitMs = LEFTOVER_WAIT_MS, pollMs = 250, onWait = () => {} } = {}) {
+export async function waitForSuiteProcesses(suiteId, { table = createProcessTable(), waitMs = LEFTOVER_WAIT_MS, pollMs = 250, remindMs = 30_000, onWait = () => {} } = {}) {
   const deadline = Date.now() + waitMs;
-  let announced = false;
+  let announcedAt = null;
   for (;;) {
     const found = await markedProcessesLeft(table, suiteId, SUITE_MARKER);
     if (!found) return null;
     if (found.unreadable) return { unreadable: true, reason: found.reason };
-    if (!announced) {
-      onWait(found);
-      announced = true;
+    if (announcedAt === null || Date.now() - announcedAt >= remindMs) {
+      onWait(found, announcedAt !== null);
+      announcedAt = Date.now();
     }
     if (Date.now() >= deadline) return found;
     await new Promise((resolve) => setTimeout(resolve, pollMs));
   }
+}
+
+/** Whether the runner runs inside a builder turn whose processes the dispatch or the relay looks for by marker. */
+export function insideBuilderTurn(env = process.env) {
+  return Boolean(env.VIBECOMPASS_DISPATCH_TURN || env.VIBECOMPASS_RELAY_TURN_ID);
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -75,15 +86,27 @@ if (isMain) {
     ? []
     : readdirSync(here).filter((name) => name.endsWith('.test.js')).sort().map((name) => path.join(here, name));
   const suiteId = randomBytes(8).toString('hex');
+  const inTurn = insideBuilderTurn();
+  // Inside a turn, a signal is held until what the tests left has ended.
+  let signalled = null;
+  if (inTurn) {
+    for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+      process.on(signal, () => {
+        signalled ??= signal;
+        process.stderr.write(`${signal}: the runner ends once the processes the tests left have ended, since it carries the turn's marker for them.\n`);
+      });
+    }
+  }
   // The environment passes through whole, with the suite's marker added: the
   // turn's markers stay visible to the process table, and the preload hides
   // them from the code under test.
   const result = spawnSync(process.execPath, testArguments(args, files), { stdio: 'inherit', env: { ...process.env, [SUITE_MARKER]: suiteId } });
-  const waitMs = Number(process.env.VIBECOMPASS_TEST_LEFTOVER_WAIT_MS) || LEFTOVER_WAIT_MS;
+  const waitMs = inTurn ? Infinity : Number(process.env.VIBECOMPASS_TEST_LEFTOVER_WAIT_MS) || LEFTOVER_WAIT_MS;
   const left = await waitForSuiteProcesses(suiteId, {
     waitMs,
-    onWait: (found) => process.stderr.write(`Waiting for ${found.processes.length} process${found.processes.length === 1 ? '' : 'es'} the tests left (${found.processes.map((row) => row.pid).join(', ')}) to end, up to ${Math.round(waitMs / 1000)} s.\n`),
+    onWait: (found, again) => process.stderr.write(`${again ? 'Still waiting' : 'Waiting'} for ${found.processes.length} process${found.processes.length === 1 ? '' : 'es'} the tests left (${found.processes.map((row) => row.pid).join(', ')}) to end, ${inTurn ? 'with no limit inside a builder turn' : `up to ${Math.round(waitMs / 1000)} s`}.\n`),
   });
+  if (signalled) process.exit(signalled === 'SIGINT' ? 130 : signalled === 'SIGTERM' ? 143 : 129);
   if (left?.unreadable) {
     process.stderr.write(`The processes the tests left couldn't be looked for: ${left.reason}.\n`);
   } else if (left) {
