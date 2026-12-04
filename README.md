@@ -509,8 +509,9 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
   reviewer (as the relay takes it) and `--builder-effort <level>` (`low`,
   `medium`, `high`, `xhigh`, or `max`, Claude Code's `--effort`) for every
   builder turn of its run, relayed turns included. Each is checked before
-  anything is recorded or started; Claude Code would run an unknown level at
-  its default without saying so. With none named, the builder follows your own
+  anything is recorded or started: Claude Code would only warn about an
+  unknown level and run at its default, so the dispatch refuses it first. With
+  none named, the builder follows your own
   Claude Code settings and Codex the model's default. An answer that names no
   level takes the lane start's, as with `--mode`. The run's line and the note's
   `Go:` lines name the levels.

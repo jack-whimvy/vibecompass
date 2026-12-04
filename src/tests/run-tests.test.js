@@ -4,6 +4,7 @@ import { randomBytes } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import { DROP_MARKERS_MODULE, TURN_MARKERS, testArguments, withoutTurnMarkers } from './run-tests.js';
+import { createProcessTable } from '../relay-state.js';
 
 // PM14: `npm test` inside a dispatched or relayed builder turn runs the code
 // under test without the turn's markers, while the suite's processes still
@@ -18,6 +19,16 @@ const TURN_ENV = { ...process.env, VIBECOMPASS_DISPATCH_TURN: MARKER, MARKER_PRO
 // exiting with its own status; the spawned runs are top-level runs.
 delete TURN_ENV.NODE_TEST_CONTEXT;
 
+// These tests start runners inside a synthetic builder turn, and inside a turn
+// the runner waits, with no limit, for a read of the process table that
+// succeeds. A host that can't read process environments (macOS `ps -wwE`; a
+// sandbox may refuse it) would hold them forever, so they run only where a
+// read succeeds, and each is bounded (REL6 pass 1, R1.4).
+const TABLE_REFUSED = await createProcessTable().listEnvironments().then(() => null, (error) => String(error instanceof Error ? error.message : error).split('\n')[0]);
+const NEEDS_TABLE = TABLE_REFUSED ? `process environments can't be read here (${TABLE_REFUSED}), and a runner inside a builder turn waits until a read succeeds` : false;
+const BOUND_MS = 120_000;
+const BOUNDED = { skip: NEEDS_TABLE, timeout: BOUND_MS };
+
 test('the runner preloads the module that drops the markers, and passes the environment through', () => {
   assert.deepEqual([...TURN_MARKERS], ['VIBECOMPASS_DISPATCH_TURN', 'VIBECOMPASS_RELAY_TURN']);
   assert.deepEqual(testArguments(['--test-reporter=tap'], ['a.test.js']).slice(0, 2), ['--import', new URL(`file://${DROP_MARKERS_MODULE}`).href]);
@@ -28,7 +39,7 @@ test('the runner preloads the module that drops the markers, and passes the envi
   assert.equal(env.VIBECOMPASS_RELAY_TURN_ID, 'kept');
 });
 
-test('a child a test leaves behind keeps the turn findable after its worker exits: the runner waits for it carrying the turn\'s marker, then ends (pass 2, R1.1)', async (t) => {
+test('a child a test leaves behind keeps the turn findable after its worker exits: the runner waits for it carrying the turn\'s marker, then ends (pass 2, R1.1)', BOUNDED, async (t) => {
   const { spawn } = await import('node:child_process');
   const { mkdtemp, readFile, rm } = await import('node:fs/promises');
   const os = await import('node:os');
@@ -44,6 +55,8 @@ test('a child a test leaves behind keeps the turn findable after its worker exit
   runner.stderr.on('data', (chunk) => { stderr += chunk; });
   runner.stdout.resume();
   const exited = new Promise((resolve) => runner.on('exit', (code) => resolve(code)));
+  // The runner holds SIGTERM inside a turn, so a test that fails early ends it outright.
+  t.after(() => { if (runner.exitCode === null && runner.signalCode === null) runner.kill('SIGKILL'); });
   // The worker has exited once the runner says it is waiting for what the tests left.
   for (let index = 0; index < 200 && !/Waiting for 1 process the tests left/.test(stderr); index += 1) {
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -59,7 +72,7 @@ test('a child a test leaves behind keeps the turn findable after its worker exit
   assert.throws(() => process.kill(childPid, 0), 'the child has ended');
 });
 
-test('inside a builder turn the runner outlasts its limit and a SIGTERM while a test\'s child runs, so the dispatch finds the turn until the child ends; outside one, the limit fails the run (pass 3, R1.1)', async (t) => {
+test('inside a builder turn the runner outlasts its limit and a SIGTERM while a test\'s child runs, so the dispatch finds the turn until the child ends; outside one, the limit fails the run (pass 3, R1.1)', BOUNDED, async (t) => {
   const { spawn } = await import('node:child_process');
   const { mkdtemp, readFile, rm } = await import('node:fs/promises');
   const os = await import('node:os');
@@ -74,6 +87,7 @@ test('inside a builder turn the runner outlasts its limit and a SIGTERM while a 
     runner.stderr.on('data', (chunk) => { out.stderr += chunk; });
     runner.stdout.resume();
     const exited = new Promise((resolve) => runner.on('exit', (code) => resolve(code)));
+    t.after(() => { if (runner.exitCode === null && runner.signalCode === null) runner.kill('SIGKILL'); });
     return { runner, out, exited };
   };
   const waitFor = async (out, pattern) => {
@@ -106,7 +120,7 @@ test('inside a builder turn the runner outlasts its limit and a SIGTERM while a 
   assert.match(outside.out.stderr, new RegExp(`The tests left 1 process running past 0 s: ${leftover}\\.`));
 });
 
-test('inside a builder turn a failed read of the process table is read again: the wait ends only when a read that succeeds shows the child has ended (pass 4, R1.1)', async (t) => {
+test('inside a builder turn a failed read of the process table is read again: the wait ends only when a read that succeeds shows the child has ended (pass 4, R1.1)', BOUNDED, async (t) => {
   const { spawn } = await import('node:child_process');
   const { createProcessTable } = await import('../relay-state.js');
   const { SUITE_MARKER, waitForSuiteProcesses } = await import('./run-tests.js');
@@ -117,7 +131,11 @@ test('inside a builder turn a failed read of the process table is read again: th
   const real = createProcessTable();
   // The first two environment reads fail, as a busy or refused ps would.
   let failures = 2;
-  const table = { ...real, listEnvironments: async () => { if (failures > 0) { failures -= 1; throw new Error('ps was busy'); } return real.listEnvironments(); } };
+  // A bounded stand-in: past 300 reads (30 s at this poll) it shows nothing,
+  // so the wait ends and the assertions below report it, instead of reading
+  // a table that never answers forever (REL6 pass 1, R1.4).
+  let reads = 0;
+  const table = { ...real, listEnvironments: async () => { reads += 1; if (failures > 0) { failures -= 1; throw new Error('ps was busy'); } if (reads > 300) return []; return real.listEnvironments(); } };
   const unreadable = [];
   const seen = [];
   const started = Date.now();
@@ -144,8 +162,9 @@ test('inside a builder turn a failed read of the process table is read again: th
   assert.deepEqual(leftoverWaitOptions({ VIBECOMPASS_TEST_LEFTOVER_WAIT_MS: '300' }), { inTurn: false, waitMs: 300, retryUnreadable: false });
 });
 
-test('through the runner, a test sees no marker while the process table still finds it and its parent by the marker; node --test alone passes the marker to the code', () => {
-  const run = spawnSync(process.execPath, [RUNNER, PROBE], { env: TURN_ENV, encoding: 'utf8' });
+test('through the runner, a test sees no marker while the process table still finds it and its parent by the marker; node --test alone passes the marker to the code', BOUNDED, () => {
+  // SIGKILL at the bound: inside a turn the runner holds SIGTERM.
+  const run = spawnSync(process.execPath, [RUNNER, PROBE], { env: TURN_ENV, encoding: 'utf8', timeout: BOUND_MS, killSignal: 'SIGKILL' });
   assert.equal(run.status, 0, run.stdout + run.stderr);
   const direct = spawnSync(process.execPath, ['--test', PROBE], { env: TURN_ENV, encoding: 'utf8' });
   assert.notEqual(direct.status, 0, 'the probe sees the marker in process.env when nothing drops it');

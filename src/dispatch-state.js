@@ -655,7 +655,10 @@ export function renderGoLines({ record, relayRuns = [], formatTime }) {
   for (const run of relayRuns) {
     if (!run?.go || run.go.dispatch_run) continue;
     const kind = run.go.kind === 'past-cap' ? 'one pass past the cap' : `up to ${run.go.ceiling} passes`;
-    entries.push({ at: run.go.at, line: `relay go, run ${run.id}: ${run.go.mode === 'loop' ? 'loop' : 'one pass'}, ${kind}; conversation ${run.go.conversation ?? 'none'}` });
+    // A terminal relay go's requested reviewer effort, which its go recorded
+    // whether or not a pass followed (D-427 item 5; REL6 pass 1, R1.3).
+    const effort = run.go.reviewer_effort ? `; reviewer effort ${run.go.reviewer_effort}` : '';
+    entries.push({ at: run.go.at, line: `relay go, run ${run.id}: ${run.go.mode === 'loop' ? 'loop' : 'one pass'}, ${kind}${effort}; conversation ${run.go.conversation ?? 'none'}` });
   }
   entries.sort((left, right) => Date.parse(left.at) - Date.parse(right.at));
   return entries.map((entry) => `Go: ${formatTime(new Date(entry.at))} — ${entry.line}`);

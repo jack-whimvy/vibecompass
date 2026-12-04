@@ -5,7 +5,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { runCli } from '../cli.js';
-import { readDispatchRecord, readRunHistory, saveDispatchRecord } from '../dispatch-state.js';
+import { readDispatchRecord, readRunHistory, renderGoLines, saveDispatchRecord } from '../dispatch-state.js';
 import { runDispatchGo, runDispatchedRun } from '../dispatch.js';
 import { cliSpelling, matchesDenyRule } from '../relay-adapters.js';
 import { CLI_PATH, captureIo, createWorkspace, installStandins } from './fixtures/relay-fixtures.js';
@@ -499,6 +499,22 @@ test('the printed ask rules match each go command\'s spellings', async (t) => {
   assert.match(printed.out, /Only the package's own check of a refusal reads the raw text, quotes included\./);
   assert.doesNotMatch(printed.out, /quoted text that names them doesn't ask/);
   assert.doesNotMatch(printed.out, /\bD-\d{3}\b/);
+});
+
+test('a terminal relay go\'s Go: line names the reviewer effort it requested, and one that named none stays as it was (REL6 pass 1, R1.3)', () => {
+  const record = {
+    gos: [{ kind: 'lane', at: '2026-12-04T10:00:00.000Z', run_id: 'aaaaaaaaaaaa', ceiling: 5, conversation: 'pm', options: { mode: 'auto', reviewer: 'codex', reviewer_model: 'gpt-test', reviewer_effort: 'xhigh' }, prompt: { sha256: '0'.repeat(64) } }],
+  };
+  const relayRuns = [
+    { id: 'bbbbbbbbbbbb', go: { at: '2026-12-04T10:01:00.000Z', mode: 'loop', kind: 'normal', ceiling: 5, conversation: 'owner', reviewer_effort: 'xhigh' } },
+    { id: 'cccccccccccc', go: { at: '2026-12-04T10:02:00.000Z', mode: 'one-pass', kind: 'past-cap', ceiling: 6, conversation: null, reviewer_effort: null } },
+    { id: 'dddddddddddd', go: { at: '2026-12-04T10:03:00.000Z', mode: 'loop', kind: 'normal', ceiling: 5, conversation: null, dispatch_run: 'aaaaaaaaaaaa', reviewer_effort: 'xhigh' } },
+  ];
+  const lines = renderGoLines({ record, relayRuns, formatTime: (date) => date.toISOString() });
+  assert.equal(lines.length, 3, 'a relay inside a dispatched run is covered by its run\'s go');
+  assert.match(lines[0], /— lane start, run aaaaaaaaaaaa: mode auto; reviewer codex \(gpt-test, effort xhigh\), ceiling 5; prompt sha256 0{64}; conversation pm$/);
+  assert.equal(lines[1], 'Go: 2026-12-04T10:01:00.000Z — relay go, run bbbbbbbbbbbb: loop, up to 5 passes; reviewer effort xhigh; conversation owner');
+  assert.equal(lines[2], 'Go: 2026-12-04T10:02:00.000Z — relay go, run cccccccccccc: one pass, one pass past the cap; conversation none');
 });
 
 // Review pass 1's findings, each with a test that fails without its fix.

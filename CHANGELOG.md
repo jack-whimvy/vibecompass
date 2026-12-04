@@ -11,15 +11,17 @@ A dispatch patch: a per-run reasoning effort for the relay's reviewer and a
 dispatched builder, `dispatch wait`'s exit status, and rules for the relay
 and the go commands that match running them.
 
-Upgrading: everything here works as soon as you upgrade, and a run that names
-no level runs as it did. With the Codex reviewer, `review-relay`,
+Upgrading: everything here works as soon as you upgrade, and a lane whose
+gos name no level runs as it did. With the Codex reviewer, `review-relay`,
 `dispatch start`, and `dispatch answer` take `--reviewer-effort <level>`: one
 of the levels the reviewer's model lists in the installed Codex's bundled
-catalog (`codex debug models --bundled`), checked before anything starts; with
-none, the reviewer runs at its model's default. `dispatch start` and
-`dispatch answer` take `--builder-effort` with one of Claude Code's five
-levels, `low`, `medium`, `high`, `xhigh`, or `max`; with none, a dispatched
-builder follows your own Claude Code settings. `dispatch wait` exits 0
+catalog (`codex debug models --bundled`), checked before anything starts.
+`dispatch start` and `dispatch answer` take `--builder-effort` with one of
+Claude Code's five levels, `low`, `medium`, `high`, `xhigh`, or `max`. With no
+level named, the relay and a lane start run the reviewer at its model's
+default and the dispatched builder on your own Claude Code settings, while a
+`dispatch answer` takes the lane start's levels, so name a level on the
+answer to change it for that run. `dispatch wait` exits 0
 whenever it printed a stop the run recorded, 2 at its own `--timeout`, and 1
 only when there was no recorded stop to print, so a script that read 1 as an
 ordinary stop now reads 0. `vibecompass dispatch ask-rules` prints six ask
@@ -56,7 +58,8 @@ blocks don't change, and lifecycle commands write their project facts as
 - **Answers keep the lane start's levels.** An answer that names no level
   takes the lane start's, as `--mode` does; a level an answer names holds for
   its own run. `--reviewer-effort` needs a reviewer in the same go. The
-  "Dispatched run" line and the note's `Go:` lines name the levels.
+  "Dispatched run" line and the note's `Go:` lines name the levels, a relay
+  go run in a terminal included, whether or not a pass followed it.
 - **`dispatch wait`'s exit status.** It exits 0 whenever it printed a stop the
   run recorded, whatever the stop (a question, a refusal, a lane that wasn't
   opened, a turn left running outside its group), 2 at its own `--timeout`, and
