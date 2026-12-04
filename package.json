@@ -17,7 +17,7 @@
     "src/workflows/**/*.js"
   ],
   "scripts": {
-    "test": "node --test src/tests/*.test.js",
+    "test": "node src/tests/run-tests.js",
     "test:source-inventory-stress": "node --test --test-concurrency=8 src/tests/source-inventory.test.js",
     "prepublishOnly": "npm test && npm run test:source-inventory-stress"
   },
