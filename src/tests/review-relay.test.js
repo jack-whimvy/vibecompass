@@ -152,6 +152,21 @@ test('a named reviewer effort (D-427): checked against the catalog first, passed
   assert.ok(calls.findIndex((item) => item.kind === 'catalog') < calls.findIndex((item) => item.kind === 'review'), 'the catalog was read before the reviewer started');
 });
 
+test('a restarted go keeps the reviewer effort it recorded, for the launch, the pass label, and the printed command (pass 1, R1.2)', async (t) => {
+  const s = await setup(t, { scenario: { codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING, threadId: 'thread-1' }] } } });
+  await s.mark(null);
+  // A relay that died after recording its go at xhigh and before its pass: the run has no stop.
+  await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.lane.laneId), run: { id: 'deadbeef0001', started_at: new Date().toISOString(), go: { at: new Date().toISOString(), mode: 'one-pass', kind: 'normal', ceiling: 3, pass_count_at_go: 0, conversation: null, reviewer_effort: 'xhigh' }, stopped: null }, step: 'running' });
+  const restarted = await s.relay([...codexArgs, '--reviewer-effort', 'medium']);
+  assert.match(restarted.out, /Restarting run deadbeef0001's go/);
+  assert.match(restarted.out, /The restarted go keeps the reviewer effort it recorded \(xhigh\); --reviewer-effort medium applies to a new go after it stops\./);
+  assert.match(restarted.out, /reviewer Codex 0\.171\.0 \(gpt-test, effort xhigh\)/);
+  assert.match(restarted.out, /--reviewer-model gpt-test --reviewer-effort xhigh/, 'the printed command carries the recorded level');
+  const [call] = (await s.standin.calls()).filter((item) => item.kind === 'review');
+  assert.equal(call.args[call.args.indexOf('-c') + 1], 'model_reasoning_effort="xhigh"');
+  assert.equal(parse(await s.wip()).passes[0].reviewer, 'Codex 0.171.0 (gpt-test requested, effort xhigh requested) via the relay');
+});
+
 test('one pass with findings stops for the builder; a second run on the same round runs no second pass', async (t) => {
   const s = await setup(t, { scenario: { codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING }] } } });
   await s.mark(null);

@@ -480,9 +480,10 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
   `dispatch start` and `dispatch answer`) you can add to your own settings, so
   an attempt by the project manager raises the permission dialog; the package
   writes no settings. They match the command's words as words of the command
-  line, so a path such as `review-relay.md` or a quoted search for the words
-  doesn't ask; if you added the earlier rules, which match any text that holds
-  the words, replace them. Nothing on the machine
+  line, so a path such as `review-relay.md` doesn't ask. Claude Code removes
+  quotes before it matches a rule, so a search whose pattern is exactly the
+  words still asks, quoted or not. If you added the earlier rules, which match
+  any text that holds the words, replace them. Nothing on the machine
   can tell your `!` from the agent's own command, so a go record proves that a
   go command ran, from which conversation, not who ran it.
 - **Each go** checks first (the digest, Claude Code 2.1.330 or later, the
@@ -499,7 +500,9 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
   commands are allowed in every mode, and `npm publish`, `gh pr merge`,
   `gh release`, running the relay, and running the go commands are denied
   (the rules match running them, as the ask rules do, so the builder can still
-  work on files that name them); go commands also refuse inside any
+  work on files that name them; a search whose pattern is exactly the words is
+  still refused, and the run counts it as an ordinary refusal); go commands
+  also refuse inside any
   dispatched or relayed turn. `bypassPermissions` is never passed.
 - **Effort levels.** A go may name `--reviewer-effort <level>` with its
   reviewer (as the relay takes it) and `--builder-effort <level>` (`low`,

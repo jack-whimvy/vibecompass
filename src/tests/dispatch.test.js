@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { runCli } from '../cli.js';
 import { readDispatchRecord, readRunHistory, saveDispatchRecord } from '../dispatch-state.js';
-import { runDispatchedRun } from '../dispatch.js';
+import { runDispatchGo, runDispatchedRun } from '../dispatch.js';
 import { cliSpelling, matchesDenyRule } from '../relay-adapters.js';
 import { CLI_PATH, captureIo, createWorkspace, installStandins } from './fixtures/relay-fixtures.js';
 
@@ -721,6 +721,39 @@ test('an answer whose reviewer model doesn\'t take the lane start\'s level is re
   const refused = await s.answer('This one.', ['--reviewer-model', 'gpt-small']);
   assert.match(refused.error?.message ?? '', /dispatch answer is refused: gpt-small doesn't advertise effort max: .* The level is the lane start's; name another with --reviewer-effort\. Nothing was recorded or started\./);
   assert.deepEqual((await s.record()).gos.length, before.gos.length, 'nothing recorded');
+});
+
+test('an answer whose record changes between the levels\' check and its admission is refused, recording nothing (pass 1, R1.3)', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ hooksBefore: 1, actions: [startLane(s.ws, s.laneId)], lastText: 'Which file?' }] } });
+  const first = s.runIdOf(await s.start(['--reviewer-model', 'gpt-test', '--reviewer-effort', 'max', '--builder-effort', 'high']));
+  assert.equal((await s.wait(first)).code, 0);
+  const catalog = { ok: true, error: null, models: [{ slug: 'gpt-test', defaultLevel: 'low', levels: ['low', 'medium', 'max'] }] };
+  for (const [label, change] of [
+    ['the lane start\'s level', (record) => ({ ...record, reviewer_effort: 'medium' })],
+    ['the builder level', (record) => ({ ...record, builder_effort: 'low' })],
+    ['the conversation', (record) => ({ ...record, conversation_id: '11111111-2222-4333-8444-555555555555' })],
+  ]) {
+    const before = await s.record();
+    const capture = captureIo();
+    // The catalog read comes after the levels were taken from the record and
+    // before admission; the record changes on disk in between.
+    const go = runDispatchGo({ action: 'answer', rootDir: s.ws.rootDir, sessionId: s.laneId, text: 'This one.', reviewer: 'codex', reviewerModel: 'gpt-test' }, {
+      io: capture.io,
+      env: s.standin.env,
+      platform: 'darwin',
+      userInfo: { homedir: s.home },
+      readCodexModelCatalog: async () => {
+        await saveDispatchRecord(s.ws.rootDir, s.laneId, change(await s.record()));
+        return catalog;
+      },
+    });
+    await assert.rejects(go, /dispatch answer is refused: lane disp-lane's dispatch record changed while the go was being checked, so the levels it takes from the lane start can't be confirmed\. Give the go again\. Nothing was recorded or started\./, label);
+    const after = await s.record();
+    assert.equal(after.gos.length, before.gos.length, `${label}: nothing recorded`);
+    await saveDispatchRecord(s.ws.rootDir, s.laneId, before);
+  }
+  assert.equal((await s.standin.calls()).filter((call) => call.kind === 'builder').length, 1, 'no answer turn ran');
 });
 
 test('a lane start to its first mark, then the relay\'s loop in the same run to a clean pass', async (t) => {

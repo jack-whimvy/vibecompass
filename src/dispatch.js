@@ -443,6 +443,17 @@ export async function runDispatchGo(options, deps = {}) {
       throw new Error(`dispatch answer is refused: lane ${laneId} has no dispatched builder conversation. Start it with dispatch start, or answer in the builder's own window. Nothing was recorded or started.`);
     }
     const mode = validateDispatchMode(options.mode, action === 'answer' ? (current?.mode ?? DEFAULT_DISPATCH_MODE) : DEFAULT_DISPATCH_MODE);
+    // The levels an answer takes from the lane start were read, and checked
+    // against the catalog, before this lock: the record admitted here must be
+    // the same conversation's and give the same levels, or the go is refused
+    // (pass 1, R1.3).
+    if (action === 'answer') {
+      const admittedReviewer = reviewer ? namedReviewerEffort ?? current?.reviewer_effort ?? null : null;
+      const admittedBuilder = namedBuilderEffort ?? current?.builder_effort ?? null;
+      if ((laneStartRecord?.conversation_id ?? null) !== (current?.conversation_id ?? null) || admittedReviewer !== reviewerEffort || admittedBuilder !== builderEffort) {
+        throw new Error(`dispatch answer is refused: lane ${laneId}'s dispatch record changed while the go was being checked, so the levels it takes from the lane start can't be confirmed. Give the go again. Nothing was recorded or started.`);
+      }
+    }
 
     // The last run: settled if its process is gone and its turn ended; a turn
     // still running keeps the lane reserved. No signal is sent.

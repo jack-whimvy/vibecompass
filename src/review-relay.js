@@ -342,7 +342,8 @@ export async function runReviewRelay(options = {}, deps = {}) {
   // A named reviewer effort is checked against the model's entry in Codex's
   // bundled catalog before anything is recorded or started (D-427 item 2);
   // inside a dispatched run the go checked it before it was recorded.
-  const reviewerEffort = options.recover ? null : validateReviewerEffortWord(options.reviewerEffort);
+  // A restarted go keeps the level it recorded (below; pass 1, R1.2).
+  let reviewerEffort = options.recover ? null : validateReviewerEffortWord(options.reviewerEffort);
   if (reviewerEffort && !dispatch) {
     const effortGate = checkReviewerEffort({
       tool: reviewerTool,
@@ -508,6 +509,15 @@ export async function runReviewRelay(options = {}, deps = {}) {
     if (restart) {
       go = state.run.go;
       out(`Restarting run ${state.run.id}'s go: ${go.kind === 'past-cap' ? 'one pass past the cap' : `up to ${go.ceiling} passes`}.`);
+      // The restarted go's level is the one it recorded and was checked
+      // with, for the launch, the pass label, and each printed command, whatever this
+      // command line names (pass 1, R1.2).
+      const recorded = go.reviewer_effort ?? null;
+      if ((options.reviewerEffort ?? null) !== null && options.reviewerEffort !== recorded) {
+        out(`The restarted go keeps the reviewer effort it recorded (${recorded ?? 'none named, the model\'s default'}); --reviewer-effort ${options.reviewerEffort} applies to a new go after it stops.`);
+      }
+      reviewerEffort = recorded;
+      commandSpec.reviewerEffort = recorded;
     } else if (dispatch) {
       go = { at: new Date().toISOString(), mode, kind: 'normal', ceiling: dispatch.ceiling ?? cap, pass_count_at_go: parsedAtGo.passCount, dispatch_run: dispatch.runId, dispatch_go: dispatch.goId, conversation: null, reviewer_effort: reviewerEffort };
     } else if (options.pastCap) {
