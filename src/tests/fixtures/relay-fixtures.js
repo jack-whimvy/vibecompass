@@ -165,6 +165,9 @@ export async function installStandins(t, ws, lane, scenario) {
   const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, RELAY_STANDIN_DIR: dir };
   delete env.VIBECOMPASS_RELAY_TURN;
   delete env.CLAUDE_CODE_SESSION_ID;
+  // A suite run from inside a dispatched turn: the go commands under test
+  // would refuse under its marker.
+  delete env.VIBECOMPASS_DISPATCH_TURN;
   return {
     dir,
     env,

@@ -1,9 +1,9 @@
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import http from 'node:http';
-import { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -28,8 +28,14 @@ const CLI_PATH = fileURLToPath(new URL('../cli.js', import.meta.url));
 const TOKEN_VAR = 'PUSH_UPLOAD_TEST_TOKEN';
 const TOKEN = ['test', 'upload', 'credential'].join('-');
 
+// Every root a test makes is removed when the file's tests end, so a full run
+// leaves no vibecompass-push-upload-* folder behind.
+const createdDirs = [];
+after(() => Promise.all(createdDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true }))));
+
 async function createRoot(apiUrl, options = {}) {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'vibecompass-push-upload-'));
+  createdDirs.push(tempDir);
   const rootDir = path.join(tempDir, '.compass');
   await initializeProjectMemory({
     cwd: tempDir,
@@ -694,9 +700,13 @@ test('after a lost commit reply, the upload\'s replayed refusal reports its orig
 
 test('a commit answer that sends its headers and then stalls ends as an unknown outcome within the budget', async () => {
   let commits = 0;
+  // The budget is timed from the first commit request, not the push's start:
+  // compressing and sending 4.4 MB first takes seconds on a loaded machine.
+  let firstCommitAt = null;
   const standIn = await startStandIn({
     commit: ({ send, response }) => {
       commits += 1;
+      firstCommitAt ??= Date.now();
       if (commits === 1) return send(409, { error: 'in progress', code: 'upload_in_progress' }, { 'retry-after': '1' });
       response.writeHead(202, { 'content-type': 'application/json' });
       response.write('{"run_id":');
@@ -706,12 +716,11 @@ test('a commit answer that sends its headers and then stalls ends as an unknown 
     const { tempDir, rootDir } = await createRoot(standIn.url);
     await addDocument(rootDir, 'a', 2_200_000);
     await addDocument(rootDir, 'b', 2_200_000);
-    const started = Date.now();
     await assert.rejects(
       pushProjectMemory({ rootDir: '.compass' }, environment(tempDir, { pushBudgets: { commitMs: 1_500 } })),
       (error) => error.outcome === 'unknown' && /time budget/.test(error.message),
     );
-    assert.ok(Date.now() - started < 6_000, `ended after ${Date.now() - started} ms`);
+    assert.ok(firstCommitAt !== null && Date.now() - firstCommitAt < 6_000, `the commit phase ended after ${Date.now() - firstCommitAt} ms`);
     assert.equal(commits, 2);
     assert.notEqual((await readManifestSync(rootDir))?.last_sync_direction, 'push');
   } finally {
@@ -724,9 +733,13 @@ test('a details read that stalls after a valid 202 keeps the push, its run id an
     projection: { counts: {}, warnings: [{ code: 'unknown_status', message: 'short', message_truncated: true, message_bytes: 900 }], warnings_total: 3 },
     details_truncated: true,
   });
+  // The budget is timed from the first details request, not the push's start:
+  // compressing and sending 4.4 MB first takes seconds on a loaded machine.
+  let firstDetailsAt = null;
   const standIn = await startStandIn({
     commit: ({ send }) => send(202, answer),
     details: ({ response }) => {
+      firstDetailsAt ??= Date.now();
       response.writeHead(200, { 'content-type': 'application/json' });
       response.write('{"items":[');
     },
@@ -735,9 +748,8 @@ test('a details read that stalls after a valid 202 keeps the push, its run id an
     const { tempDir, rootDir } = await createRoot(standIn.url);
     await addDocument(rootDir, 'a', 2_200_000);
     await addDocument(rootDir, 'b', 2_200_000);
-    const started = Date.now();
     const result = await pushProjectMemory({ rootDir: '.compass' }, environment(tempDir, { pushBudgets: { detailsMs: 1_000 } }));
-    assert.ok(Date.now() - started < 6_000, `ended after ${Date.now() - started} ms`);
+    assert.ok(firstDetailsAt !== null && Date.now() - firstDetailsAt < 6_000, `the details reads ended after ${Date.now() - firstDetailsAt} ms`);
     assert.equal(result.runId, answer.run_id);
     assert.deepEqual(result.detailsIncomplete, { runId: answer.run_id, warnings: 2, cutWarnings: 1, applied_proposal_ids: 0, stale_proposal_ids: 0 });
     assert.equal((await readManifestSync(rootDir)).last_successful_remote_revision, answer.remote_revision_id);

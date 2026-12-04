@@ -512,10 +512,15 @@ test('inline masking stays bounded on adversarial unmatched backtick runs', () =
     parts.push('`'.repeat(length), ' x ');
   }
   const adversarial = parts.join('');
-  const startedAt = process.hrtime.bigint();
+  // The process's CPU time, not the wall clock: a loaded machine (a load of
+  // 15 to 140 beside a full run) stretches the wall clock while the work
+  // stays the same, and the bound is about the work. About 85 ms here; a
+  // closer scan per backtick instead of per run takes many seconds.
+  const startedAt = process.cpuUsage();
   detectChangelogShapedLines(adversarial);
-  const elapsedMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
-  assert.ok(elapsedMs < 1500, `adversarial masking took ${elapsedMs}ms`);
+  const used = process.cpuUsage(startedAt);
+  const cpuMs = (used.user + used.system) / 1000;
+  assert.ok(cpuMs < 1500, `adversarial masking took ${cpuMs}ms of CPU time`);
 });
 
 test('explicit non-string or empty content_mode warns instead of silently passing', async () => {
