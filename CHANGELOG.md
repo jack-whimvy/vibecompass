@@ -5,7 +5,35 @@ VibeCompass project's own decision log, which is private, not in your
 project's log. From 0.18.0 on, entries state each rule without a number, as the
 package's installed text, command output, and help do.
 
-## Unreleased
+## 0.20.1 - 2026-12-04
+
+A dispatch patch: a per-run reasoning effort for the relay's reviewer and a
+dispatched builder, `dispatch wait`'s exit status, and rules for the relay
+and the go commands that match running them.
+
+Upgrading: everything here works as soon as you upgrade, and a run that names
+no level runs as it did. With the Codex reviewer, `review-relay`,
+`dispatch start`, and `dispatch answer` take `--reviewer-effort <level>`: one
+of the levels the reviewer's model lists in the installed Codex's bundled
+catalog (`codex debug models --bundled`), checked before anything starts; with
+none, the reviewer runs at its model's default. `dispatch start` and
+`dispatch answer` take `--builder-effort` with one of Claude Code's five
+levels, `low`, `medium`, `high`, `xhigh`, or `max`; with none, a dispatched
+builder follows your own Claude Code settings. `dispatch wait` exits 0
+whenever it printed a stop the run recorded, 2 at its own `--timeout`, and 1
+only when there was no recorded stop to print, so a script that read 1 as an
+ordinary stop now reads 0. `vibecompass dispatch ask-rules` prints six ask
+rules, which match running the relay and the go commands, in place of 0.20.0's
+three (`Bash(*review-relay*)`, `Bash(*dispatch start*)`, and
+`Bash(*dispatch answer*)`), which match any text that holds the words, a file
+path such as `review-relay.md` included. If you added the three, replace them
+with the six in your own Claude Code settings; the package writes no
+settings. A root's next `refresh-workflow --dry-run`, then `--apply`, changes
+only the `npx` fallback in `workflows/docs-review.md`, which moves to 0.20.1,
+the package stamp in `project.yaml` with `--update-package-stamp`, and
+`state/`. `context.md`, the other workflow guides, and the managed agent
+blocks don't change, and lifecycle commands write their project facts as
+0.20.0 does.
 
 - **The reviewer's effort.** `review-relay`, `dispatch start`, and
   `dispatch answer` take `--reviewer-effort <level>`, passed to the Codex
@@ -46,7 +74,10 @@ package's installed text, command output, and help do.
   exactly the words is still refused, quoted or not. In a dispatched or relayed
   turn the run counts a quoted search's refusal as an ordinary one, and a bare
   one's, which the package's own check also matches, as a step out of bounds
-  that stops the run. If you added the earlier ask rules, replace them with the ones
+  that stops the run. `dispatch ask-rules` says the same: a path that names
+  the words doesn't ask, a search that holds them as a separate word still
+  does, quoted or not, and only the package's own check of a refusal reads
+  the raw text. If you added the earlier ask rules, replace them with the ones
   `dispatch ask-rules` prints now.
 - Tests: the inline-masking bound reads CPU time, and two push stall tests
   time their budget from the stalled request, so a loaded machine doesn't fail
@@ -55,8 +86,8 @@ package's installed text, command output, and help do.
   from the code under test while the suite's processes still show them to the
   process table, so the dispatch keeps finding them as the turn's; it then
   waits for any process a test left behind, carrying the turn's marker while
-  it does: inside a builder turn with no limit, holding Ctrl-C and SIGTERM
-  until they end, and elsewhere for up to two minutes before it fails the run
+  it does: inside a builder turn with no limit, holding Ctrl-C, SIGTERM, and
+  SIGHUP until they end, and elsewhere for up to two minutes before it fails the run
   naming them.
 
 ## 0.20.0 - 2026-12-01
