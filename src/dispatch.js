@@ -97,7 +97,10 @@ const RUNNER_RELEASE_GRACE_MS = 10_000;
 
 /** The ask rules the package prints for the owner to add (D-424 item 3). */
 export function dispatchAskRules() {
-  // Running the relay or a go command, not a path or quoted text that names them (D-427 item 7).
+  // Running the relay or a go command, not a path that names them (D-427
+  // item 7). Claude Code removes quotes before it matches a rule, so a search
+  // that holds the words as a separate word still asks, quoted or not; only
+  // the package's own check of a refusal reads the raw text (D-428).
   return [...RELAY_COMMAND_RULES, ...GO_COMMAND_RULES];
 }
 

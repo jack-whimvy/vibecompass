@@ -69,7 +69,12 @@ export const CLAUDE_REVIEWER_ANSWER_TOOLS = ['StructuredOutput'];
  * words as words of the command line, at its end or with more after, so every
  * spelling of the CLI matches (`vibecompass …`, `node <path>/cli.js …`,
  * `npx vibecompass@<version> …`, `node "$CLI" …`), alone or in a compound
- * command, while a path or quoted text that contains them doesn't.
+ * command, while a path that contains them (`review-relay.md`) doesn't.
+ * Claude Code removes quotes before it matches a rule, so it also matches a
+ * search that holds the words as a separate word, quoted or not. Only the
+ * package's own check (`matchesDenyRule`) reads the raw text, where a quoted
+ * search doesn't match, so the run counts Claude Code's refusal of one as an
+ * ordinary refusal (D-428).
  */
 export function commandWordRules(words) {
   return [`Bash(* ${words})`, `Bash(* ${words} *)`];
@@ -109,7 +114,7 @@ export const BUILDER_DENY_LIST = Object.freeze([
  * lane start or an answer): commands no builder turn runs in a dispatched
  * lane (D-425 item 5). Such a turn may otherwise push a branch or open a pull
  * request, as its prompt allows. The relay's and the go commands' rules match
- * running them, not text that names them (D-427 item 7).
+ * running them, not a path that names them (D-427 item 7, D-428).
  */
 export const DISPATCH_FLOOR_DENY_LIST = Object.freeze([
   'Bash(npm publish:*)',

@@ -642,7 +642,7 @@ test('the relay command a stop prints carries the run\'s reviewer effort', () =>
   assert.doesNotMatch(relayCommand({ laneId: 'l', rootDir: '/r', reviewerModel: 'gpt-test', reviewerEffort: 'xhigh' }, ['--recover']), /--reviewer-effort/);
 });
 
-test('the relay and go-command rules match running them, as Claude Code reads a rule, and not a path or quoted text', () => {
+test('the relay and go-command rules match running them, as Claude Code reads a rule, and the package\'s raw-text check matches no path or quoted text', () => {
   const relay = ['Bash(* review-relay)', 'Bash(* review-relay *)'];
   const any = (command, rules) => rules.some((rule) => matchesDenyRule(command, rule));
   for (const command of ['vibecompass review-relay --session x', 'node /a/src/cli.js review-relay', 'cd /w && vibecompass review-relay --recover', 'vibecompass review-relay; echo done', 'npx -y vibecompass@0.20.1 review-relay --session x', 'node "$CLI" review-relay']) {

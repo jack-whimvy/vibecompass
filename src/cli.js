@@ -1977,7 +1977,8 @@ function renderAskRulesText() {
   return [
     'Ask rules for the go commands, for you to add to your own Claude Code settings (permissions.ask). The package writes no settings.',
     'With them, a go command the project manager tries raises Claude Code\'s permission dialog instead of running; your own `!` line runs it as typed.',
-    'Each matches the command\'s words as words of the command line, so a path or quoted text that names them doesn\'t ask.',
+    'Each matches the command\'s words as words of the command line, so a path that names them, such as review-relay.md, doesn\'t ask.',
+    'Claude Code removes quotes before it matches a rule, so a search that holds the words as a separate word still asks, quoted or not. Only the package\'s own check of a refusal reads the raw text, quotes included.',
     'A rule covers the spellings Claude Code usually produces and isn\'t a boundary around the program: a go is still only your own act on the exact command.',
     '',
     JSON.stringify({ permissions: { ask: rules } }, null, 2),

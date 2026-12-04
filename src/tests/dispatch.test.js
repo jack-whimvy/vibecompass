@@ -479,8 +479,10 @@ test('the printed ask rules match each go command\'s spellings', async (t) => {
   for (const command of spellings.start) assert.ok(matched(command).some((rule) => rule.includes('dispatch start')), command);
   for (const command of spellings.answer) assert.ok(matched(command).some((rule) => rule.includes('dispatch answer')), command);
   for (const command of spellings.relay) assert.ok(matched(command).some((rule) => rule.includes('review-relay')), command);
-  // A path, a file name, or quoted text that names them matches none, and
-  // neither do the read-only commands, which the project manager runs itself.
+  // Read by the package's own check, which reads the raw text, a path, a file
+  // name, or quoted text that names them matches none, and neither do the
+  // read-only commands, which the project manager runs itself. Claude Code
+  // removes quotes first, so it still asks on the quoted searches below.
   for (const command of [
     `${cliSpelling()} dispatch wait 0123456789ab`, 'vibecompass list-sessions', 'vibecompass review-check --session x',
     'node vibecompass/src/cli.js start-session --root r --id x --architecture-doc architecture/platform/project-memory/review-relay.md',
@@ -489,6 +491,13 @@ test('the printed ask rules match each go command\'s spellings', async (t) => {
   ]) {
     assert.deepEqual(matched(command), [], command);
   }
+  // The printed text says what each reading does: a path doesn't ask, a
+  // search holding the words still does, quoted or not, and only the
+  // package's own check reads the raw text.
+  assert.match(printed.out, /so a path that names them, such as review-relay\.md, doesn't ask\./);
+  assert.match(printed.out, /Claude Code removes quotes before it matches a rule, so a search that holds the words as a separate word still asks, quoted or not\./);
+  assert.match(printed.out, /Only the package's own check of a refusal reads the raw text, quotes included\./);
+  assert.doesNotMatch(printed.out, /quoted text that names them doesn't ask/);
   assert.doesNotMatch(printed.out, /\bD-\d{3}\b/);
 });
 
