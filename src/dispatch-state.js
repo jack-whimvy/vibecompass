@@ -644,7 +644,9 @@ export function renderGoLines({ record, relayRuns = [], formatTime }) {
   const entries = [];
   for (const go of record.gos) {
     const parts = [`mode ${go.options.mode}`];
-    if (go.options.reviewer) parts.push(`reviewer ${go.options.reviewer}${go.options.reviewer_model ? ` (${go.options.reviewer_model})` : ''}, ceiling ${go.ceiling}`);
+    if (go.options.reviewer) parts.push(`reviewer ${go.options.reviewer}${go.options.reviewer_model ? ` (${go.options.reviewer_model}${go.options.reviewer_effort ? `, effort ${go.options.reviewer_effort}` : ''})` : ''}, ceiling ${go.ceiling}`);
+    // The levels a go named or took from the lane start (D-427 item 5).
+    if (go.options.builder_effort) parts.push(`builder effort ${go.options.builder_effort}`);
     if (go.options.allow?.length) parts.push(`allowing ${go.options.allow.join(', ')}`);
     if (go.prompt) parts.push(`prompt sha256 ${go.prompt.sha256}`);
     if (go.text) parts.push(`text sha256 ${go.text.sha256}`);

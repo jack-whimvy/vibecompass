@@ -65,6 +65,22 @@ export const CLAUDE_REVIEWER_DENIED = ['mcp__*', 'Edit', 'Write', 'NotebookEdit'
 export const CLAUDE_REVIEWER_ANSWER_TOOLS = ['StructuredOutput'];
 
 /**
+ * The rules for running a command whose words are `words` (D-427 item 7): the
+ * words as words of the command line, at its end or with more after, so every
+ * spelling of the CLI matches (`vibecompass …`, `node <path>/cli.js …`,
+ * `npx vibecompass@<version> …`, `node "$CLI" …`), alone or in a compound
+ * command, while a path or quoted text that contains them doesn't.
+ */
+export function commandWordRules(words) {
+  return [`Bash(* ${words})`, `Bash(* ${words} *)`];
+}
+
+/** The relay's own rules (D-427 item 7). */
+export const RELAY_COMMAND_RULES = Object.freeze(commandWordRules('review-relay'));
+/** The dispatch's go commands' rules (D-424 item 7, D-427 item 7). */
+export const GO_COMMAND_RULES = Object.freeze([...commandWordRules('dispatch start'), ...commandWordRules('dispatch answer')]);
+
+/**
  * The builder turn's deny list (D-419 item 8): close, push, merge, publish,
  * release, the relay itself, and the package's commands that upload or change
  * hosted memory. It beats a project's committed allow list.
@@ -77,7 +93,7 @@ export const BUILDER_DENY_LIST = Object.freeze([
   'Bash(npm publish:*)',
   'Bash(*close-session*)',
   'Bash(*end-session*)',
-  'Bash(*review-relay*)',
+  ...RELAY_COMMAND_RULES,
   'Bash(*vibecompass push*)',
   'Bash(*cli.js push*)',
   'Bash(*promote-hosted*)',
@@ -85,23 +101,22 @@ export const BUILDER_DENY_LIST = Object.freeze([
   'Bash(*connect-hosted*)',
   'Bash(*sync-adopt*)',
   // The dispatch's go commands (D-424 item 7).
-  'Bash(*dispatch start*)',
-  'Bash(*dispatch answer*)',
+  ...GO_COMMAND_RULES,
 ]);
 
 /**
  * The floor deny list of a dispatched turn that carries the owner's text (a
  * lane start or an answer): commands no builder turn runs in a dispatched
  * lane (D-425 item 5). Such a turn may otherwise push a branch or open a pull
- * request, as its prompt allows.
+ * request, as its prompt allows. The relay's and the go commands' rules match
+ * running them, not text that names them (D-427 item 7).
  */
 export const DISPATCH_FLOOR_DENY_LIST = Object.freeze([
   'Bash(npm publish:*)',
   'Bash(gh pr merge:*)',
   'Bash(gh release:*)',
-  'Bash(*review-relay*)',
-  'Bash(*dispatch start*)',
-  'Bash(*dispatch answer*)',
+  ...RELAY_COMMAND_RULES,
+  ...GO_COMMAND_RULES,
 ]);
 
 /** The lane's own commands a builder turn may run in every mode (D-425 item 4). */
@@ -124,20 +139,29 @@ export function laneCommandAllowRules(cli = cliSpelling()) {
 }
 
 /**
- * Whether a refused command matches a deny rule. The match is broader than
- * Claude Code's own: `Bash(<prefix>:*)` matches a command that contains the
- * prefix anywhere, as `Bash(*<text>*)` does its text, so a refusal inside a
- * compound command or another spelling still counts as one of the deny
- * list's, which stops the run (D-425 item 6).
+ * Whether a refused command matches a deny rule. `Bash(<prefix>:*)` matches a
+ * command that contains the prefix anywhere, as `Bash(*<text>*)` does its
+ * text, so a refusal inside a compound command or another spelling still
+ * counts as one of the deny list's, which stops the run (D-425 item 6). Any
+ * other rule with a `*` is a pattern for a whole command, as Claude Code reads
+ * it, tried on the command and on each part between `&&`, `||`, `;`, `|`, and
+ * line breaks (D-427 item 7).
  */
 export function matchesDenyRule(command, rule) {
   const inner = /^Bash\((.*)\)$/.exec(rule)?.[1];
   if (inner === undefined) return false;
   const text = String(command ?? '');
-  const needle = inner.startsWith('*') && inner.endsWith('*')
-    ? inner.slice(1, -1)
-    : inner.endsWith(':*') ? inner.slice(0, -2) : inner.replace(/ \*$/, '');
-  return needle !== '' && text.includes(needle);
+  if (inner.endsWith(':*')) {
+    const needle = inner.slice(0, -2);
+    return needle !== '' && text.includes(needle);
+  }
+  if (inner.length > 2 && inner.startsWith('*') && inner.endsWith('*') && !inner.slice(1, -1).includes('*') && !inner.slice(1, -1).startsWith(' ')) {
+    return text.includes(inner.slice(1, -1));
+  }
+  if (!inner.includes('*')) return text.includes(inner);
+  const pattern = new RegExp(`^${inner.split('*').map((part) => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&')).join('[\\s\\S]*')}$`);
+  const parts = [text, ...text.split(/&&|\|\||;|\||\n/)].map((part) => part.trim()).filter(Boolean);
+  return parts.some((part) => pattern.test(part));
 }
 
 /** Whether a `permission_denials` entry matches any of the deny rules. */
@@ -254,18 +278,131 @@ export function validateBuilderMode(mode) {
 // ---------------------------------------------------------------------------
 // Launches. The fixed text always goes on stdin.
 
+// ---------------------------------------------------------------------------
+// Effort levels (D-427 items 1–4).
+
+/** The Codex configuration key a reviewer's named effort sets. */
+export const CODEX_EFFORT_CONFIG_KEY = 'model_reasoning_effort';
+
+/**
+ * The levels Claude Code's `--effort` takes, from 2.1.330's help, the newest
+ * version checked with the dispatch. 2.1.330 ignores any other value with a
+ * warning and runs at its default, so the dispatch refuses it first.
+ */
+export const CLAUDE_EFFORT_LEVELS = Object.freeze(['low', 'medium', 'high', 'xhigh', 'max']);
+
+/** A dispatched builder's named effort, or null when none is named. */
+export function validateBuilderEffort(level) {
+  if (level === undefined || level === null) return null;
+  const value = String(level);
+  if (!CLAUDE_EFFORT_LEVELS.includes(value)) {
+    throw new Error(`--builder-effort must be one of ${CLAUDE_EFFORT_LEVELS.join(', ')} (Claude Code ${DISPATCH_BUILDER_NEWEST_CHECKED}'s levels); got "${value}". Claude Code runs an unknown level at its default without a stop, so the dispatch checks first.`); // D-427 item 3
+  }
+  return value;
+}
+
+/** A reviewer's named effort, or null: a non-empty word, checked against the model's catalog entry before use. */
+export function validateReviewerEffortWord(level) {
+  if (level === undefined || level === null) return null;
+  const value = String(level).trim();
+  if (!/^[a-z][a-z0-9_-]*$/.test(value)) {
+    throw new Error(`--reviewer-effort takes one of the levels the reviewer's model advertises, such as medium or xhigh; got "${level}".`);
+  }
+  return value;
+}
+
+/**
+ * Reads the Codex version's bundled model catalog (`codex debug models
+ * --bundled`): each model's slug, default level, and advertised levels. It
+ * uses no network and runs no model turn (D-427 item 2).
+ */
+export function readCodexModelCatalog(command = 'codex', { env = process.env, timeoutMs = 20_000 } = {}) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      child = spawn(command, ['debug', 'models', '--bundled'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (error) {
+      resolve({ ok: false, models: [], error: error instanceof Error ? error.message : String(error) });
+      return;
+    }
+    let out = '';
+    let err = '';
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs);
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      if (out.length < 4_000_000) out += chunk;
+    });
+    child.stderr.on('data', (chunk) => {
+      if (err.length < 4096) err += chunk;
+    });
+    child.on('error', (error) => {
+      clearTimeout(timer);
+      resolve({ ok: false, models: [], error: error?.code === 'ENOENT' ? `${command} wasn't found on PATH` : (error instanceof Error ? error.message : String(error)) });
+    });
+    child.on('close', (code, signal) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        resolve({ ok: false, models: [], error: signal ? `ended by ${signal}` : `exit ${code}${err.trim() ? `: ${err.trim().split('\n')[0].slice(0, 200)}` : ''}` });
+        return;
+      }
+      try {
+        const parsed = JSON.parse(out);
+        const list = Array.isArray(parsed) ? parsed : Array.isArray(parsed?.models) ? parsed.models : null;
+        if (!list) throw new Error('no model list');
+        const models = list.filter((entry) => entry && typeof entry.slug === 'string').map((entry) => ({
+          slug: entry.slug,
+          defaultLevel: typeof entry.default_reasoning_level === 'string' ? entry.default_reasoning_level : null,
+          levels: (Array.isArray(entry.supported_reasoning_levels) ? entry.supported_reasoning_levels : [])
+            .map((level) => (typeof level === 'string' ? level : level?.effort))
+            .filter((level) => typeof level === 'string'),
+        }));
+        resolve({ ok: true, models, error: null });
+      } catch (error) {
+        resolve({ ok: false, models: [], error: `its output isn't the catalog JSON (${error.message})` });
+      }
+    });
+  });
+}
+
+/**
+ * Whether the reviewer's model advertises the named effort (D-427 item 2).
+ * Only Codex: the Claude Code reviewer has no listed version.
+ */
+export function checkReviewerEffort({ tool, model, effort, catalog }) {
+  if (tool !== 'codex') {
+    return { ok: false, levels: [], message: `--reviewer-effort is for the Codex reviewer: the ${TOOL_NAMES[tool] ?? tool} reviewer has no listed version, so no level of it is checked.` };
+  }
+  if (!catalog?.ok) {
+    return { ok: false, levels: [], message: `Codex's bundled model catalog couldn't be read (\`codex debug models --bundled\`: ${catalog?.error ?? 'no answer'}), so effort ${effort} can't be checked for ${model}.` };
+  }
+  const entry = catalog.models.find((item) => item.slug === model);
+  if (!entry) {
+    return { ok: false, levels: [], message: `${model} isn't in this Codex version's bundled model catalog, so effort ${effort} can't be checked for it. Name a model the catalog lists, or run without --reviewer-effort.` };
+  }
+  if (!entry.levels.includes(effort)) {
+    return { ok: false, levels: entry.levels, message: `${model} doesn't advertise effort ${effort}: it takes ${entry.levels.length > 0 ? entry.levels.join(', ') : 'no named level'}${entry.defaultLevel ? ` (default ${entry.defaultLevel})` : ''}.` };
+  }
+  return { ok: true, levels: entry.levels, message: null };
+}
+
 // Codex features a reviewer turn turns off: hooks (the user's hooks.json
 // still loads under --ignore-user-config), apps and plugins (connected tools,
 // with plugin-bundled MCP servers), and the browser and computer-use tools.
 export const CODEX_REVIEWER_DISABLED_FEATURES = Object.freeze(['hooks', 'apps', 'plugins', 'browser_use', 'in_app_browser', 'computer_use']);
 
-export function codexReviewerLaunch({ model, schemaPath, outputPath, threadId = null, gitRepository = true, extraConfig = [] }) {
+/**
+ * The Codex reviewer's launch (D-419 item 5). A named reasoning effort goes in
+ * as `-c model_reasoning_effort="<level>"` on fresh and resumed turns, while
+ * `--ignore-user-config` keeps the owner's own configuration out (D-427 item 1).
+ */
+export function codexReviewerLaunch({ model, schemaPath, outputPath, threadId = null, gitRepository = true, extraConfig = [], effort = null }) {
   const common = [
     '--ignore-user-config', '--ignore-rules',
     ...CODEX_REVIEWER_DISABLED_FEATURES.flatMap((feature) => ['--disable', feature]),
     '-m', model, '--output-schema', schemaPath, '-o', outputPath, '--json',
   ];
-  const config = extraConfig.flatMap((item) => ['-c', item]);
+  const config = [...extraConfig, ...(effort ? [`${CODEX_EFFORT_CONFIG_KEY}=${JSON.stringify(effort)}`] : [])].flatMap((item) => ['-c', item]);
   const skip = gitRepository ? [] : ['--skip-git-repo-check'];
   // A resumed thread keeps the read-only policy it started with; resume takes no -s.
   const args = threadId
@@ -306,7 +443,7 @@ export function claudeReviewerLaunch({ model = null, schemaJson, conversationId 
  * included (D-425 items 3 and 5). In every mode the turn allows the lane's own
  * commands (D-425 item 4).
  */
-export function claudeBuilderLaunch({ conversationId, mode, cli = cliSpelling(), dispatched = false }) {
+export function claudeBuilderLaunch({ conversationId, mode, cli = cliSpelling(), dispatched = false, effort = null }) {
   return {
     command: 'claude',
     args: [
@@ -314,6 +451,8 @@ export function claudeBuilderLaunch({ conversationId, mode, cli = cliSpelling(),
       '--resume', conversationId,
       '--permission-mode', validateBuilderMode(mode),
       ...(dispatched ? ['--permission-prompts', 'none'] : []),
+      // A dispatched run's builder effort reaches its relayed turns too (D-427 item 3).
+      ...(dispatched && effort ? ['--effort', validateBuilderEffort(effort)] : []),
       '--output-format', 'stream-json',
       '--verbose',
       '--allowedTools', ...laneCommandAllowRules(cli),
@@ -330,7 +469,7 @@ export function claudeBuilderLaunch({ conversationId, mode, cli = cliSpelling(),
  * stream-json --verbose`, the lane's own commands allowed, and the floor deny
  * list. `extraAllowed` is the allow rules an answer go names for its turn.
  */
-export function dispatchBuilderLaunch({ conversationId, first, mode, cli = cliSpelling(), extraAllowed = [] }) {
+export function dispatchBuilderLaunch({ conversationId, first, mode, cli = cliSpelling(), extraAllowed = [], effort = null }) {
   return {
     command: 'claude',
     args: [
@@ -338,6 +477,8 @@ export function dispatchBuilderLaunch({ conversationId, first, mode, cli = cliSp
       ...(first ? ['--session-id', conversationId] : ['--resume', conversationId]),
       '--permission-mode', validateBuilderMode(mode),
       '--permission-prompts', 'none',
+      // The go's builder effort, when it names one (D-427 item 3).
+      ...(effort ? ['--effort', validateBuilderEffort(effort)] : []),
       '--output-format', 'stream-json',
       '--verbose',
       '--allowedTools', ...laneCommandAllowRules(cli), ...extraAllowed,
@@ -699,12 +840,13 @@ export function remarkCommand({ laneId, rootDir, paths = [], cli = cliSpelling()
  * started, and a stop prints the command that reopens it. `--past-cap` is
  * added only by the stop that offers it.
  */
-export function relayCommand({ laneId, rootDir, reviewerTool = 'codex', reviewerModel = null, onePass = false, confirmEachRound = false, freshReviewer = false, builderMode = null, reviewerTimeout = null, builderTimeout = null }, extra = []) {
+export function relayCommand({ laneId, rootDir, reviewerTool = 'codex', reviewerModel = null, reviewerEffort = null, onePass = false, confirmEachRound = false, freshReviewer = false, builderMode = null, reviewerTimeout = null, builderTimeout = null }, extra = []) {
   const words = ['vibecompass', 'review-relay', '--root', shellWord(rootDir), '--session', shellWord(laneId)];
   if (extra.includes('--recover')) return [...words, ...extra].join(' ');
   words.push('--reviewer', reviewerTool);
   if (reviewerModel) words.push('--reviewer-model', shellWord(reviewerModel));
   else if (reviewerTool === 'codex') words.push('--reviewer-model', '<model>');
+  if (reviewerEffort) words.push('--reviewer-effort', shellWord(reviewerEffort));
   if (onePass && !extra.includes('--one-pass')) words.push('--one-pass');
   if (confirmEachRound) words.push('--confirm-each-round');
   if (freshReviewer) words.push('--fresh-reviewer');

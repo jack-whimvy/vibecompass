@@ -10,12 +10,15 @@ import {
   DISPATCH_BUILDER_MIN_VERSION,
   DISPATCH_FLOOR_DENY_LIST,
   DISPATCH_TURN_VARIABLE,
+  GO_COMMAND_RULES,
+  RELAY_COMMAND_RULES,
   REVIEWER_TOOLS,
   SUPPORTED_REVIEWER_VERSIONS,
   TOOL_NAMES,
   answerFrame,
   checkBuilderInit,
   checkDispatchBuilderVersion,
+  checkReviewerEffort,
   checkReviewerVersion,
   claudeUsageLimit,
   cliSpelling,
@@ -23,8 +26,11 @@ import {
   dispatchBuilderLaunch,
   dispatchTurnEnv,
   readClaudeStream,
+  readCodexModelCatalog,
   readToolVersion,
   shellWord,
+  validateBuilderEffort,
+  validateReviewerEffortWord,
   withoutClaudeVariables,
 } from './relay-adapters.js';
 import {
@@ -91,7 +97,8 @@ const RUNNER_RELEASE_GRACE_MS = 10_000;
 
 /** The ask rules the package prints for the owner to add (D-424 item 3). */
 export function dispatchAskRules() {
-  return ['Bash(*review-relay*)', 'Bash(*dispatch start*)', 'Bash(*dispatch answer*)'];
+  // Running the relay or a go command, not a path or quoted text that names them (D-427 item 7).
+  return [...RELAY_COMMAND_RULES, ...GO_COMMAND_RULES];
 }
 
 /**
@@ -200,7 +207,7 @@ export function stopCommands(spec) {
     answer: (extra = []) => goWords(spec, 'answer', ['--text', "'<your answer>'", ...extra]),
     answerWithRelay: () => goWords(spec, 'answer', ['--text', "'<your answer>'", ...reviewerWords(reviewer, model)]),
     close: () => goWords(spec, 'answer', ['--close', '--text', "'<your close request>'"]),
-    relay: (extra = []) => [spec.cli, 'review-relay', '--root', shellWord(spec.rootDir), '--session', shellWord(spec.laneId), ...reviewerWords(reviewer, model), ...(spec.mode && spec.mode !== 'default' ? ['--builder-mode', spec.mode] : []), '--conversation-closed', ...extra].join(' '),
+    relay: (extra = []) => [spec.cli, 'review-relay', '--root', shellWord(spec.rootDir), '--session', shellWord(spec.laneId), ...reviewerWords(reviewer, model), ...(spec.reviewerEffort ? ['--reviewer-effort', shellWord(spec.reviewerEffort)] : []), ...(spec.mode && spec.mode !== 'default' ? ['--builder-mode', spec.mode] : []), '--conversation-closed', ...extra].join(' '),
     recover: () => [spec.cli, 'dispatch', 'recover', '--root', shellWord(spec.rootDir), '--session', shellWord(spec.laneId)].join(' '),
     wait: (runId) => [spec.cli, 'dispatch', 'wait', runId, '--root', shellWord(spec.rootDir)].join(' '),
   };
@@ -347,6 +354,14 @@ export async function runDispatchGo(options, deps = {}) {
     if (!/^[A-Za-z][A-Za-z0-9_]*(\(.*\))?$/.test(rule)) throw new Error(`--allow takes a Claude Code permission rule such as "Bash(npm test *)"; got "${rule}".`);
     if (/bypass|dangerous/i.test(rule)) throw new Error(`--allow ${rule} is refused.`);
   }
+  // The effort levels (D-427 items 1–4), each from the command line only: a
+  // named builder level is one Claude Code takes, and a reviewer level needs
+  // a reviewer in the same go.
+  const namedBuilderEffort = validateBuilderEffort(options.builderEffort);
+  const namedReviewerEffort = validateReviewerEffortWord(options.reviewerEffort);
+  if (namedReviewerEffort && !reviewer) {
+    throw new Error('--reviewer-effort needs a reviewer in the same go: name --reviewer-model (and --reviewer) with it. Nothing was recorded or started.'); // D-427 item 4
+  }
 
   let promptBytes = null;
   let promptDigest = null;
@@ -383,6 +398,25 @@ export async function runDispatchGo(options, deps = {}) {
       ? { ok: false, message: `${reviewer} wasn't found on PATH.` }
       : checkReviewerVersion({ tool: reviewer, version: reviewerVersion.ok ? reviewerVersion.version : null, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewer) });
     if (!reviewerGate.ok) throw new Error(`dispatch ${action} is refused: ${reviewerGate.message} Nothing was recorded or started.`);
+  }
+
+  // An answer that names no level takes the lane start's, as --mode does
+  // (D-427 item 4); the lane start's levels never change after it, so they
+  // are read here, before admission, for the reviewer's check.
+  const laneStartRecord = action === 'answer' ? await readDispatchRecord(rootDir, laneId).catch(() => null) : null;
+  const builderEffort = namedBuilderEffort ?? (action === 'answer' ? laneStartRecord?.builder_effort ?? null : null);
+  const reviewerEffort = reviewer ? namedReviewerEffort ?? (action === 'answer' ? laneStartRecord?.reviewer_effort ?? null : null) : null;
+  if (reviewerEffort) {
+    const effortGate = checkReviewerEffort({
+      tool: reviewer,
+      model: options.reviewerModel,
+      effort: reviewerEffort,
+      catalog: reviewer === 'codex' ? await (deps.readCodexModelCatalog ?? readCodexModelCatalog)('codex', { env }) : null,
+    });
+    if (!effortGate.ok) {
+      const inherited = namedReviewerEffort ? '' : ` The level is the lane start's; name another with --reviewer-effort.`;
+      throw new Error(`dispatch ${action} is refused: ${effortGate.message}${inherited} Nothing was recorded or started.`); // D-427 items 2 and 4
+    }
   }
 
   // Admission, under the memory-root lock (D-425 item 11): closed lanes' state
@@ -483,6 +517,8 @@ export async function runDispatchGo(options, deps = {}) {
           mode,
           reviewer,
           reviewer_model: reviewer ? options.reviewerModel ?? null : null,
+          reviewer_effort: reviewerEffort,
+          builder_effort: builderEffort,
           close,
           allow,
           builder_timeout_minutes: builderTimeout,
@@ -502,6 +538,9 @@ export async function runDispatchGo(options, deps = {}) {
         ...base,
         conversation_id: conversationId,
         mode: action === 'start' ? mode : base.mode,
+        // The lane start's levels, which an answer naming none takes (D-427 item 4).
+        reviewer_effort: action === 'start' ? reviewerEffort : base.reviewer_effort ?? null,
+        builder_effort: action === 'start' ? builderEffort : base.builder_effort ?? null,
         gos: [...base.gos, go],
         runs: [...base.runs, run],
       });
@@ -578,8 +617,9 @@ async function readJson(filePath) {
 export function describeGo(go) {
   const parts = [go.kind === 'lane' ? 'lane start' : go.kind === 'close' ? 'close go' : 'answer'];
   parts.push(`mode ${go.options.mode}`);
-  if (go.options.reviewer) parts.push(`reviewer ${TOOL_NAMES[go.options.reviewer] ?? go.options.reviewer}${go.options.reviewer_model ? ` (${go.options.reviewer_model})` : ''}, ceiling ${go.ceiling}`);
+  if (go.options.reviewer) parts.push(`reviewer ${TOOL_NAMES[go.options.reviewer] ?? go.options.reviewer}${go.options.reviewer_model ? ` (${go.options.reviewer_model}${go.options.reviewer_effort ? `, effort ${go.options.reviewer_effort}` : ''})` : ''}, ceiling ${go.ceiling}`);
   else if (go.kind !== 'close') parts.push('no reviewer');
+  if (go.options.builder_effort) parts.push(`builder effort ${go.options.builder_effort}`);
   if (go.options.allow?.length) parts.push(`allowing ${go.options.allow.join(', ')}`);
   if (go.prompt) parts.push(`prompt sha256 ${go.prompt.sha256}`);
   if (go.text) parts.push(`text sha256 ${go.text.sha256}`);
@@ -622,16 +662,17 @@ export async function runDispatchWait(options, deps = {}) {
         await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, 100, graceLeft)));
         continue;
       }
+      // The wait printed a stop the run recorded: 0, whatever its kind (D-427 item 6).
       const stop = found.run.stops.at(-1);
       out(stop?.text ?? `Run ${runId} ended (${found.run.ended.kind}).`);
-      return { exitCode: ORDINARY_DISPATCH_STOPS.has(found.run.ended.kind) ? 0 : 1, kind: found.run.ended.kind };
+      return { exitCode: 0, kind: found.run.ended.kind };
     }
     if (!found) {
       const history = await readRunHistory(rootDir, runId);
       if (history.length > 0) {
         const last = history.at(-1);
         out(last.text ?? `Run ${runId} on lane ${last.lane} stopped: ${last.reason}.`);
-        return { exitCode: ORDINARY_DISPATCH_STOPS.has(last.stop) ? 0 : 1, kind: last.stop };
+        return { exitCode: 0, kind: last.stop };
       }
       throw new Error(`No dispatched run ${runId} under ${rootDir}: neither a lane's record nor the run history names it.`);
     }
@@ -651,8 +692,10 @@ export async function runDispatchWait(options, deps = {}) {
         // left the lane reserved.
         out(lastStop.text);
         out(`The run's process has exited with a turn unsettled, so the lane stays reserved; run \`${recover}\` once that turn's processes are gone.`);
-        return { exitCode: 1, kind: lastStop.kind };
+        // A stop the run recorded, printed with what it leaves reserved: 0 (D-427 item 6).
+        return { exitCode: 0, kind: lastStop.kind };
       }
+      // No recorded stop to print: the run's process died without one (D-427 item 6).
       out(`Run ${runId} on lane ${laneId} stopped without recording a stop: its process (${run.runner.pid}) is gone. Nothing is changed by this wait; run \`${recover}\` to settle it.`);
       return { exitCode: 1, kind: 'interrupted' };
     }
@@ -842,7 +885,7 @@ export async function runDispatchedRun({ rootDir, laneId, runId, token, lockHome
   };
   await save({ started_at: new Date().toISOString(), step: 'running' });
   const cli = cliSpelling();
-  const commands = stopCommands({ cli, rootDir, laneId, reviewer: go.options.reviewer, reviewerModel: go.options.reviewer_model, mode: go.options.mode });
+  const commands = stopCommands({ cli, rootDir, laneId, reviewer: go.options.reviewer, reviewerModel: go.options.reviewer_model, reviewerEffort: go.options.reviewer_effort ?? null, mode: go.options.mode });
   const userInfo = lockHome ? { homedir: lockHome } : os.userInfo();
   const ctx = {
     rootDir, laneId, runId, token, env, table, cli, commands, userInfo, go, log,
@@ -999,7 +1042,7 @@ async function ownerTextTurn(ctx) {
   const markBefore = await readReadyMark(laneDir).catch(() => null);
   const waitingBefore = await waitingFindings(rootDir, laneId);
   const laneEnv = await laneRuntimeEnv(rootDir, laneId);
-  const launch = dispatchBuilderLaunch({ conversationId, first, mode: go.options.mode, cli: ctx.cli, extraAllowed: go.options.allow ?? [] });
+  const launch = dispatchBuilderLaunch({ conversationId, first, mode: go.options.mode, cli: ctx.cli, extraAllowed: go.options.allow ?? [], effort: go.options.builder_effort ?? null });
   const turnId = newId();
   const logPath = path.join(ctx.scratch, `turn-${turnId}.jsonl`);
   const timeoutMs = go.options.builder_timeout_minutes * 60_000;
@@ -1166,6 +1209,7 @@ async function relayAfterTurn(ctx, outcome) {
     cwd: ctx.toolingRoot,
     reviewer: go.options.reviewer,
     reviewerModel: go.options.reviewer_model ?? undefined,
+    reviewerEffort: go.options.reviewer_effort ?? undefined,
     builderMode: go.options.mode,
     reviewerTimeout: go.options.reviewer_timeout_minutes ?? undefined,
     builderTimeout: go.options.relay_builder_timeout_minutes ?? undefined,
@@ -1182,6 +1226,7 @@ async function relayAfterTurn(ctx, outcome) {
       goId: go.id,
       conversationId: ctx.conversationId,
       mode: go.options.mode,
+      builderEffort: go.options.builder_effort ?? null,
       ceiling: go.ceiling,
       laneLock: ctx.locks.lane,
       conversationLock: ctx.locks.conversation,

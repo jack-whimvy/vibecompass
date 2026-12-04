@@ -117,6 +117,41 @@ test('one pass: the relay writes the reviewer\'s answer as the pass and stops cl
   assert.equal(existsSync(path.join(s.lane.laneDir, 'relay.lock')), false);
 });
 
+test('a named reviewer effort (D-427): checked against the catalog first, passed to Codex, kept in the go, named in the pass and the printed command; a level the model lacks starts nothing', async (t) => {
+  const s = await setup(t, { scenario: { codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING, threadId: 'thread-1' }] } } });
+  await s.mark(null);
+  const attempt = async (extra) => {
+    try {
+      return { result: await s.relay(extra), error: null };
+    } catch (error) {
+      return { result: null, error };
+    }
+  };
+  for (const [extra, expected] of [
+    [['--reviewer-model', 'gpt-small', '--reviewer-effort', 'max'], /gpt-small doesn't advertise effort max: it takes low, medium, high, xhigh \(default medium\)\. Nothing was recorded or started\./],
+    [['--reviewer', 'claude', '--reviewer-effort', 'high'], /--reviewer-effort is for the Codex reviewer/],
+    [['--reviewer-model', 'gpt-test', '--reviewer-effort', 'x y'], /--reviewer-effort takes one of the levels/],
+  ]) {
+    const { error } = await attempt(extra);
+    assert.match(error?.message ?? '', expected, extra.join(' '));
+    assert.equal(existsSync(path.join(s.lane.laneDir, 'relay.json')), false, 'nothing recorded');
+    assert.equal((await s.standin.calls()).filter((item) => item.kind === 'review').length, 0, 'no reviewer started');
+  }
+  const { result, error } = await attempt(['--reviewer-model', 'gpt-test', '--reviewer-effort', 'xhigh']);
+  assert.equal(error, null, error?.message);
+  assert.match(result.out, /Review relay on lane relay-lane: one pass; reviewer Codex 0\.171\.0 \(gpt-test, effort xhigh\); cap 3, ceiling 3\./);
+  assert.match(result.out, /--reviewer-model gpt-test --reviewer-effort xhigh/, 'each printed relay command carries the level');
+  const parsed = parse(await s.wip());
+  assert.equal(parsed.passes[0].reviewer, 'Codex 0.171.0 (gpt-test requested, effort xhigh requested) via the relay');
+  const [call] = (await s.standin.calls()).filter((item) => item.kind === 'review');
+  assert.equal(call.args[call.args.indexOf('-c') + 1], 'model_reasoning_effort="xhigh"');
+  assert.ok(call.args.includes('--ignore-user-config'));
+  const state = await readRelayState(s.lane.laneDir);
+  assert.equal(state.run.go.reviewer_effort, 'xhigh');
+  const calls = await s.standin.calls();
+  assert.ok(calls.findIndex((item) => item.kind === 'catalog') < calls.findIndex((item) => item.kind === 'review'), 'the catalog was read before the reviewer started');
+});
+
 test('one pass with findings stops for the builder; a second run on the same round runs no second pass', async (t) => {
   const s = await setup(t, { scenario: { codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING }] } } });
   await s.mark(null);
@@ -158,7 +193,8 @@ test('the loop: a pass, the builder\'s fixed turn, and a resumed reviewer thread
   assert.ok(!builder.args.includes('--permission-prompts'));
   assert.deepEqual(builder.args.slice(builder.args.indexOf('--allowedTools') + 1, builder.args.indexOf('--disallowedTools')), laneCommandAllowRules());
   assert.ok(builder.prompt.includes(`\`${cliSpelling()} ready-for-review --root `), 'the builder prompt names the CLI the relay runs');
-  assert.ok(builder.args.includes('Bash(git push:*)') && builder.args.includes('Bash(*close-session*)') && builder.args.includes('Bash(*review-relay*)'));
+  assert.ok(builder.args.includes('Bash(git push:*)') && builder.args.includes('Bash(*close-session*)') && builder.args.includes('Bash(* review-relay)') && builder.args.includes('Bash(* review-relay *)'));
+  assert.ok(!builder.args.includes('--effort'), 'a relay run in a terminal keeps its builder launch');
   assert.ok(!builder.args.some((arg) => /dangerously|bypassPermissions/.test(arg)));
   assert.match(builder.prompt, /^address review relay-lane\n\nThe review relay recorded pass 1/);
   assert.doesNotMatch(builder.prompt, /parser accepts/, 'no reviewer words reach the builder\'s prompt');
@@ -686,7 +722,10 @@ test('the role text carries the mark, the relay, a relayed pass, and the project
   // The help names the reviewer versions the package lists, from the same list the relay checks.
   const help = captureIo();
   await runCli(['help'], help.io);
-  assert.match(help.stdout(), /vibecompass review-relay --session <lane-id> --reviewer-model <model> \[--recover\]/);
+  assert.match(help.stdout(), /vibecompass review-relay --session <lane-id> --reviewer-model <model> \[--reviewer-effort <level>\] \[--recover\]/);
+  assert.match(help.stdout(), /--reviewer-effort <level> {12}Codex's reasoning effort for this run/);
+  assert.match(help.stdout(), /--builder-effort <low\|medium\|high\|xhigh\|max>/);
+  assert.match(help.stdout(), /Exits 0 when it printed a stop the run recorded, whatever its kind; 2 at its own --timeout; 1 when it has no/);
   assert.match(help.stdout(), /Listed on macOS: Codex 0\.171\.0; no Claude Code version\n/);
   for (const text of [context, guide]) {
     assert.doesNotMatch(text, /\bD-\d{3}\b/, 'installed text names no decision number');

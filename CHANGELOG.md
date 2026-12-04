@@ -5,6 +5,49 @@ VibeCompass project's own decision log, which is private, not in your
 project's log. From 0.18.0 on, entries state each rule without a number, as the
 package's installed text, command output, and help do.
 
+## Unreleased
+
+- **The reviewer's effort.** `review-relay`, `dispatch start`, and
+  `dispatch answer` take `--reviewer-effort <level>`, passed to the Codex
+  reviewer as `model_reasoning_effort` on fresh and resumed turns. The relay
+  still starts Codex without your own Codex settings, so with no level named
+  a reviewer runs at its model's default (low for several current models in
+  Codex 0.171.0's catalog). The level must be one the model lists in the
+  installed Codex's bundled catalog (`codex debug models --bundled`, which uses
+  no network and runs no model turn); any other stops before anything is
+  recorded or started, naming the levels the model takes. A relayed pass names
+  the level it asked for, and each relay command a stop prints carries it. The
+  Claude Code reviewer, which has no listed version, takes no level.
+- **The dispatched builder's effort.** `dispatch start` and `dispatch answer`
+  take `--builder-effort <low|medium|high|xhigh|max>`, passed as Claude Code's
+  `--effort` to every builder turn of the run, relayed turns included. Claude
+  Code runs an unknown level at its default with only a warning, so the
+  dispatch refuses one before anything is recorded or started. With none named,
+  the builder follows your own Claude Code settings. A relay run in a terminal
+  keeps its builder launch.
+- **Answers keep the lane start's levels.** An answer that names no level
+  takes the lane start's, as `--mode` does; a level an answer names holds for
+  its own run. `--reviewer-effort` needs a reviewer in the same go. The
+  "Dispatched run" line and the note's `Go:` lines name the levels.
+- **`dispatch wait`'s exit status.** It exits 0 whenever it printed a stop the
+  run recorded, whatever the stop (a question, a refusal, a lane that wasn't
+  opened, a turn left running outside its group), 2 at its own `--timeout`, and
+  1 only when there was no recorded stop to print: no such run, or a run whose
+  process ended without recording one. A project manager's background wait no
+  longer reads as a failed command on an ordinary stop.
+- **The rules for the relay and the go commands match running them.** The
+  dispatched builder's deny lists and the ask rules `dispatch ask-rules` prints
+  now match the command's words as words of the command line
+  (`Bash(* review-relay)` and `Bash(* review-relay *)`, and the same for
+  `dispatch start` and `dispatch answer`) instead of any text that holds them,
+  so a builder can name, read, stage, and test the relay's own files, and a
+  quoted search for the words passes. Every spelling of the CLI still matches,
+  alone or in a compound command. If you added the earlier ask rules, replace
+  them with the ones `dispatch ask-rules` prints now.
+- Tests: the inline-masking bound reads CPU time, and two push stall tests
+  time their budget from the stalled request, so a loaded machine doesn't fail
+  them; the push tests remove the temporary roots they make.
+
 ## 0.20.0 - 2026-12-01
 
 A dispatch release: on the owner's own go, from the project manager's

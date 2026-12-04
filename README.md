@@ -396,6 +396,13 @@ vibecompass review-relay --session auth-flow --reviewer codex --reviewer-model <
   run helpers a repository's own configuration names, which nothing confines to
   reading. The builder needs Claude Code 2.1.318 or later. For programmatic Codex use, OpenAI
   recommends signing in with an API key.
+- **The reviewer's effort.** The relay starts Codex without your Codex
+  settings, so it runs at the model's own default level unless you name one:
+  `--reviewer-effort <level>` (for example `medium`, `xhigh`, or `max`) passes
+  `model_reasoning_effort` to that run's turns. The level must be one the model
+  lists in Codex's bundled catalog (`codex debug models --bundled`); any other
+  stops before anything starts, with the levels the model takes. The pass
+  names the level it asked for.
 - **The builder's turn** may run the lane's own commands (`ready-for-review`,
   `review-check`, `list-sessions`, `lane-env`) in every mode, spelled with the
   CLI the relay runs, which is also how its fixed text names the next mark. It
@@ -469,9 +476,13 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
   the builder; a lane start names its prompt file and that file's SHA-256, and
   a file that changed is refused. Words in the conversation ("go", "sounds
   good") are not a go. `vibecompass dispatch ask-rules` prints ask rules
-  (`Bash(*review-relay*)`, `Bash(*dispatch start*)`, `Bash(*dispatch answer*)`)
-  you can add to your own settings, so an attempt by the project manager raises
-  the permission dialog; the package writes no settings. Nothing on the machine
+  (`Bash(* review-relay)`, `Bash(* review-relay *)`, and the same for
+  `dispatch start` and `dispatch answer`) you can add to your own settings, so
+  an attempt by the project manager raises the permission dialog; the package
+  writes no settings. They match the command's words as words of the command
+  line, so a path such as `review-relay.md` or a quoted search for the words
+  doesn't ask; if you added the earlier rules, which match any text that holds
+  the words, replace them. Nothing on the machine
   can tell your `!` from the agent's own command, so a go record proves that a
   go command ran, from which conversation, not who ran it.
 - **Each go** checks first (the digest, Claude Code 2.1.330 or later, the
@@ -486,9 +497,19 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
   turn starts the conversation with the prompt's checked bytes; each later one
   resumes it. The inherited `CLAUDE*` variables are dropped, the lane's own
   commands are allowed in every mode, and `npm publish`, `gh pr merge`,
-  `gh release`, the relay, and the go commands are denied; go commands also
-  refuse inside any dispatched or relayed turn. `bypassPermissions` is never
-  passed.
+  `gh release`, running the relay, and running the go commands are denied
+  (the rules match running them, as the ask rules do, so the builder can still
+  work on files that name them); go commands also refuse inside any
+  dispatched or relayed turn. `bypassPermissions` is never passed.
+- **Effort levels.** A go may name `--reviewer-effort <level>` with its
+  reviewer (as the relay takes it) and `--builder-effort <level>` (`low`,
+  `medium`, `high`, `xhigh`, or `max`, Claude Code's `--effort`) for every
+  builder turn of its run, relayed turns included. Each is checked before
+  anything is recorded or started; Claude Code would run an unknown level at
+  its default without saying so. With none named, the builder follows your own
+  Claude Code settings and Codex the model's default. An answer that names no
+  level takes the lane start's, as with `--mode`. The run's line and the note's
+  `Go:` lines name the levels.
 - **The relay** follows each turn that marks a round, when the go names a
   reviewer, in the same run and holding the run's locks, up to the cap. A
   refusal outside the deny lists, in a turn that still answered and marked, is
@@ -496,7 +517,10 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
 - **Each stop** prints the reason, the builder's whole last message, any
   refusals, the open findings, and the choices, each with its exact go.
   `dispatch wait` reads it from the run's record, or from the run history once
-  a closed lane's state is gone; nothing removes a history line.
+  a closed lane's state is gone; nothing removes a history line. It exits 0
+  whenever it printed a stop the run recorded, whatever the stop, 2 at its own
+  `--timeout`, and 1 only when there was no recorded stop to print (no such
+  run, or a run whose process ended without recording one).
   `list-sessions` shows the stage.
 - **Close.** `close-session` and a relay in a terminal refuse while a
   dispatched run is live or left a run unsettled. `dispatch recover --session

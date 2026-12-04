@@ -179,6 +179,24 @@ async function codex() {
     process.stdout.write(`codex-cli ${spec.version ?? '0.0.0'}\n`);
     return versionExitCode();
   }
+  // `debug models --bundled`: the catalog, in Codex 0.171.0's shape; `catalog`
+  // replaces it, `catalogExit` fails the read.
+  if (args[0] === 'debug' && args[1] === 'models') {
+    record({ kind: 'catalog', args });
+    if (spec.catalogExit) {
+      process.stderr.write('catalog unavailable\n');
+      return spec.catalogExit;
+    }
+    const levels = (list) => list.map((effort) => ({ effort, description: `${effort} reasoning` }));
+    const catalog = spec.catalog ?? {
+      models: [
+        { slug: 'gpt-test', default_reasoning_level: 'low', supported_reasoning_levels: levels(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']) },
+        { slug: 'gpt-small', default_reasoning_level: 'medium', supported_reasoning_levels: levels(['low', 'medium', 'high', 'xhigh']) },
+      ],
+    };
+    process.stdout.write(`${JSON.stringify(catalog)}\n`);
+    return 0;
+  }
   const resumeAt = args.indexOf('resume');
   const threadIn = args[0] === 'exec' && resumeAt === 1 ? args[2] : null;
   const turn = nextTurn('review');

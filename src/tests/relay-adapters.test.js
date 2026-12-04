@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -42,6 +42,15 @@ import {
   reviewerTurnEnv,
   shellWord,
   validateBuilderMode,
+} from '../relay-adapters.js';
+import {
+  CLAUDE_EFFORT_LEVELS,
+  CODEX_EFFORT_CONFIG_KEY,
+  checkReviewerEffort,
+  readCodexModelCatalog,
+  relayCommand,
+  validateBuilderEffort,
+  validateReviewerEffortWord,
 } from '../relay-adapters.js';
 import {
   classifyAppsCheck,
@@ -152,8 +161,9 @@ test('the Claude Code launches: the reviewer\'s reading set, and the builder\'s 
   assert.deepEqual(builder.args.slice(builder.args.indexOf('--disallowedTools') + 1), [...BUILDER_DENY_LIST]);
   // The lane's own commands are allowed in every mode, spelled with the CLI the relay runs.
   assert.deepEqual(builder.args.slice(builder.args.indexOf('--allowedTools') + 1, builder.args.indexOf('--disallowedTools')), laneCommandAllowRules());
-  assert.ok(BUILDER_DENY_LIST.includes('Bash(*dispatch start*)') && BUILDER_DENY_LIST.includes('Bash(*dispatch answer*)'), 'the relay\'s deny list names the go commands');
-  for (const pattern of ['Bash(git push:*)', 'Bash(git merge:*)', 'Bash(gh pr merge:*)', 'Bash(gh release:*)', 'Bash(npm publish:*)', 'Bash(*close-session*)', 'Bash(*end-session*)', 'Bash(*review-relay*)', 'Bash(*promote-hosted*)', 'Bash(*demote-hosted*)', 'Bash(*connect-hosted*)', 'Bash(*sync-adopt*)']) {
+  assert.ok(['Bash(* dispatch start)', 'Bash(* dispatch start *)', 'Bash(* dispatch answer)', 'Bash(* dispatch answer *)'].every((rule) => BUILDER_DENY_LIST.includes(rule)), 'the relay\'s deny list names the go commands');
+  assert.ok(!BUILDER_DENY_LIST.some((rule) => /^Bash\(\*(review-relay|dispatch start|dispatch answer)\*\)$/.test(rule)), 'no rule matches any text that names the relay or a go command (D-427 item 7)');
+  for (const pattern of ['Bash(git push:*)', 'Bash(git merge:*)', 'Bash(gh pr merge:*)', 'Bash(gh release:*)', 'Bash(npm publish:*)', 'Bash(*close-session*)', 'Bash(*end-session*)', 'Bash(* review-relay)', 'Bash(* review-relay *)', 'Bash(*promote-hosted*)', 'Bash(*demote-hosted*)', 'Bash(*connect-hosted*)', 'Bash(*sync-adopt*)']) {
     assert.ok(BUILDER_DENY_LIST.includes(pattern), pattern);
   }
   assert.throws(() => claudeBuilderLaunch({ conversationId: 'conv', mode: 'bypassPermissions' }), /refused/);
@@ -494,9 +504,7 @@ test('a dispatched turn: the first starts the conversation, a later one resumes 
   assert.deepEqual(allowed, [...laneCommandAllowRules(), 'Bash(npm test *)']);
   assert.deepEqual(LANE_OWN_COMMANDS, ['ready-for-review', 'review-check', 'list-sessions', 'lane-env']);
   assert.deepEqual(later.args.slice(later.args.indexOf('--disallowedTools') + 1), [...DISPATCH_FLOOR_DENY_LIST]);
-  for (const rule of ['Bash(npm publish:*)', 'Bash(gh pr merge:*)', 'Bash(gh release:*)', 'Bash(*review-relay*)', 'Bash(*dispatch start*)', 'Bash(*dispatch answer*)']) {
-    assert.ok(DISPATCH_FLOOR_DENY_LIST.includes(rule), rule);
-  }
+  assert.deepEqual([...DISPATCH_FLOOR_DENY_LIST], ['Bash(npm publish:*)', 'Bash(gh pr merge:*)', 'Bash(gh release:*)', 'Bash(* review-relay)', 'Bash(* review-relay *)', 'Bash(* dispatch start)', 'Bash(* dispatch start *)', 'Bash(* dispatch answer)', 'Bash(* dispatch answer *)']);
   assert.ok(!first.args.some((arg) => /bypassPermissions|dangerously/.test(arg)));
   assert.throws(() => dispatchBuilderLaunch({ conversationId: 'x', first: true, mode: 'bypassPermissions' }), /refused/);
   // Inside a dispatched run a relay turn passes --permission-prompts none too.
@@ -564,4 +572,90 @@ test('a usage limit is named from what each tool reports, and a turn that finish
     assert.ok(codexUsageLimit({ turnFailures: [`Error running remote compact task: ${text} more`] }, 1), text);
   }
   assert.equal(codexUsageLimit({ turnFailures: ['exceeded retry limit, last status: 500'] }, 1), null);
+});
+
+// PM14: the effort levels and the command rules, each with a test that fails without its change.
+
+test('a named reviewer effort reaches Codex as model_reasoning_effort on fresh and resumed turns, and the owner configuration stays out', () => {
+  const fresh = codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json', effort: 'xhigh' });
+  const resumed = codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json', threadId: 'thread-1', effort: 'medium' });
+  const configOf = (launch) => launch.args.flatMap((arg, index) => (arg === '-c' ? [launch.args[index + 1]] : []));
+  assert.equal(CODEX_EFFORT_CONFIG_KEY, 'model_reasoning_effort');
+  assert.deepEqual(configOf(fresh), ['model_reasoning_effort="xhigh"']);
+  assert.deepEqual(configOf(resumed), ['model_reasoning_effort="medium"']);
+  for (const launch of [fresh, resumed]) {
+    assert.ok(launch.args.includes('--ignore-user-config') && launch.args.includes('--ignore-rules'));
+  }
+  assert.equal(resumed.args[1], 'resume');
+  // No level named: no -c, as before, so Codex uses the model's own default.
+  assert.deepEqual(configOf(codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json' })), []);
+  // Extra configuration keeps its place before the effort.
+  assert.deepEqual(configOf(codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json', extraConfig: ['a=1'], effort: 'max' })), ['a=1', 'model_reasoning_effort="max"']);
+});
+
+test('a builder effort is one Claude Code takes and reaches every dispatched builder turn; a terminal relay keeps its launch', () => {
+  assert.deepEqual([...CLAUDE_EFFORT_LEVELS], ['low', 'medium', 'high', 'xhigh', 'max']);
+  for (const level of CLAUDE_EFFORT_LEVELS) assert.equal(validateBuilderEffort(level), level);
+  assert.equal(validateBuilderEffort(undefined), null);
+  for (const bad of ['bogus', 'ultra', 'minimal', 'High', '']) {
+    assert.throws(() => validateBuilderEffort(bad), /--builder-effort must be one of low, medium, high, xhigh, max/, bad);
+  }
+  const effortOf = (launch) => (launch.args.includes('--effort') ? launch.args[launch.args.indexOf('--effort') + 1] : null);
+  assert.equal(effortOf(dispatchBuilderLaunch({ conversationId: 'c', first: true, mode: 'auto', effort: 'low' })), 'low');
+  assert.equal(effortOf(dispatchBuilderLaunch({ conversationId: 'c', first: false, mode: 'auto', effort: 'high' })), 'high');
+  assert.equal(effortOf(dispatchBuilderLaunch({ conversationId: 'c', first: false, mode: 'auto' })), null);
+  assert.equal(effortOf(claudeBuilderLaunch({ conversationId: 'c', mode: 'auto', dispatched: true, effort: 'max' })), 'max');
+  assert.equal(effortOf(claudeBuilderLaunch({ conversationId: 'c', mode: 'auto', dispatched: false, effort: 'max' })), null, 'a relay run in a terminal keeps its builder launch');
+  assert.throws(() => dispatchBuilderLaunch({ conversationId: 'c', first: true, mode: 'auto', effort: 'ultra' }), /--builder-effort/);
+});
+
+test('a reviewer effort is checked against the model\'s entry in Codex\'s bundled catalog', async (t) => {
+  const catalog = { ok: true, error: null, models: [{ slug: 'gpt-test', defaultLevel: 'low', levels: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] }, { slug: 'gpt-small', defaultLevel: 'medium', levels: ['low', 'medium', 'high', 'xhigh'] }] };
+  assert.equal(checkReviewerEffort({ tool: 'codex', model: 'gpt-test', effort: 'max', catalog }).ok, true);
+  assert.match(checkReviewerEffort({ tool: 'codex', model: 'gpt-small', effort: 'max', catalog }).message, /gpt-small doesn't advertise effort max: it takes low, medium, high, xhigh \(default medium\)\./);
+  assert.match(checkReviewerEffort({ tool: 'codex', model: 'gpt-other', effort: 'high', catalog }).message, /gpt-other isn't in this Codex version's bundled model catalog/);
+  assert.match(checkReviewerEffort({ tool: 'codex', model: 'gpt-test', effort: 'high', catalog: { ok: false, models: [], error: 'exit 2' } }).message, /couldn't be read \(`codex debug models --bundled`: exit 2\)/);
+  assert.match(checkReviewerEffort({ tool: 'claude', model: null, effort: 'high', catalog: null }).message, /--reviewer-effort is for the Codex reviewer/);
+  assert.equal(validateReviewerEffortWord(undefined), null);
+  assert.equal(validateReviewerEffortWord('xhigh'), 'xhigh');
+  assert.throws(() => validateReviewerEffortWord('x high'), /--reviewer-effort takes one of the levels/);
+
+  // The catalog read: Codex 0.171.0's shape, and a failure named.
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'vibecompass-catalog-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const fake = path.join(dir, 'codex');
+  await writeFile(fake, `#!/bin/sh\n[ "$1 $2 $3" = "debug models --bundled" ] || exit 9\necho '{"models":[{"slug":"gpt-test","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low","description":"x"},{"effort":"xhigh","description":"y"}]}]}'\n`, 'utf8');
+  await chmod(fake, 0o755);
+  const read = await readCodexModelCatalog(fake);
+  assert.deepEqual(read, { ok: true, error: null, models: [{ slug: 'gpt-test', defaultLevel: 'low', levels: ['low', 'xhigh'] }] });
+  const broken = path.join(dir, 'codex-broken');
+  await writeFile(broken, '#!/bin/sh\necho nope >&2\nexit 3\n', 'utf8');
+  await chmod(broken, 0o755);
+  assert.match((await readCodexModelCatalog(broken)).error, /exit 3: nope/);
+  assert.match((await readCodexModelCatalog(path.join(dir, 'missing'))).error, /wasn't found on PATH/);
+});
+
+test('the relay command a stop prints carries the run\'s reviewer effort', () => {
+  const words = relayCommand({ laneId: 'l', rootDir: '/r', reviewerModel: 'gpt-test', reviewerEffort: 'xhigh' });
+  assert.match(words, / --reviewer-model gpt-test --reviewer-effort xhigh/);
+  assert.doesNotMatch(relayCommand({ laneId: 'l', rootDir: '/r', reviewerModel: 'gpt-test' }), /--reviewer-effort/);
+  assert.doesNotMatch(relayCommand({ laneId: 'l', rootDir: '/r', reviewerModel: 'gpt-test', reviewerEffort: 'xhigh' }, ['--recover']), /--reviewer-effort/);
+});
+
+test('the relay and go-command rules match running them, as Claude Code reads a rule, and not a path or quoted text', () => {
+  const relay = ['Bash(* review-relay)', 'Bash(* review-relay *)'];
+  const any = (command, rules) => rules.some((rule) => matchesDenyRule(command, rule));
+  for (const command of ['vibecompass review-relay --session x', 'node /a/src/cli.js review-relay', 'cd /w && vibecompass review-relay --recover', 'vibecompass review-relay; echo done', 'npx -y vibecompass@0.20.1 review-relay --session x', 'node "$CLI" review-relay']) {
+    assert.ok(any(command, relay), command);
+    assert.ok(denialMatchesDenyList({ tool_name: 'Bash', tool_input: { command } }, DISPATCH_FLOOR_DENY_LIST), command);
+    assert.ok(denialMatchesDenyList({ tool_name: 'Bash', tool_input: { command } }, BUILDER_DENY_LIST), command);
+  }
+  for (const command of ['cat architecture/platform/project-memory/review-relay.md', 'git add src/review-relay.js', 'node --test src/tests/review-relay.test.js', 'grep -n "review-relay" a.md', 'wc -l review-relay.md', 'grep -n "dispatch start|dispatch answer" notes.md']) {
+    assert.ok(!denialMatchesDenyList({ tool_name: 'Bash', tool_input: { command } }, DISPATCH_FLOOR_DENY_LIST), command);
+  }
+  // The rules kept as they were still read as before.
+  assert.equal(matchesDenyRule('cd x && close-session --root r', 'Bash(*close-session*)'), true);
+  assert.equal(matchesDenyRule('cd app && npm publish', 'Bash(npm publish:*)'), true);
+  assert.equal(matchesDenyRule('git push origin main', 'Bash(git push)'), true, 'a rule with no wildcard still matches its text anywhere, as before');
+  assert.equal(matchesDenyRule('git push', 'Bash(git push)'), true);
 });

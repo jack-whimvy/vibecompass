@@ -15,6 +15,7 @@ import {
   checkClaudeReviewerStream,
   checkDispatchBuilderVersion,
   denialMatchesDenyList,
+  checkReviewerEffort,
   checkReviewerVersion,
   claudeAnswer,
   cliSpelling,
@@ -25,6 +26,7 @@ import {
   codexReviewerLaunch,
   readClaudeStream,
   readCodexEvents,
+  readCodexModelCatalog,
   readToolVersion,
   relayCommand,
   remarkCommand,
@@ -32,6 +34,7 @@ import {
   reviewerPrompt,
   reviewerTurnEnv,
   validateBuilderMode,
+  validateReviewerEffortWord,
 } from './relay-adapters.js';
 
 export { describeListedReviewers } from './relay-adapters.js';
@@ -336,6 +339,19 @@ export async function runReviewRelay(options = {}, deps = {}) {
   if (options.pastCap && options.recover) {
     throw new Error('--recover starts no agent, so it takes no --past-cap.');
   }
+  // A named reviewer effort is checked against the model's entry in Codex's
+  // bundled catalog before anything is recorded or started (D-427 item 2);
+  // inside a dispatched run the go checked it before it was recorded.
+  const reviewerEffort = options.recover ? null : validateReviewerEffortWord(options.reviewerEffort);
+  if (reviewerEffort && !dispatch) {
+    const effortGate = checkReviewerEffort({
+      tool: reviewerTool,
+      model: options.reviewerModel,
+      effort: reviewerEffort,
+      catalog: reviewerTool === 'codex' ? await (deps.readCodexModelCatalog ?? readCodexModelCatalog)('codex', { env }) : null,
+    });
+    if (!effortGate.ok) throw new Error(`${effortGate.message} Nothing was recorded or started.`);
+  }
 
   const context = await resolveActiveLaneContext({ rootDir: options.rootDir, sessionId: options.sessionId, cwd: options.cwd }, { purpose: 'relay a review for', requireExplicit: true });
   if ((context.metadata.role ?? 'builder') !== 'builder') {
@@ -357,6 +373,7 @@ export async function runReviewRelay(options = {}, deps = {}) {
     rootDir,
     reviewerTool,
     reviewerModel: options.reviewerModel ?? null,
+    reviewerEffort,
     onePass: Boolean(options.onePass),
     confirmEachRound: Boolean(options.confirmEachRound),
     freshReviewer: Boolean(options.freshReviewer),
@@ -492,14 +509,14 @@ export async function runReviewRelay(options = {}, deps = {}) {
       go = state.run.go;
       out(`Restarting run ${state.run.id}'s go: ${go.kind === 'past-cap' ? 'one pass past the cap' : `up to ${go.ceiling} passes`}.`);
     } else if (dispatch) {
-      go = { at: new Date().toISOString(), mode, kind: 'normal', ceiling: dispatch.ceiling ?? cap, pass_count_at_go: parsedAtGo.passCount, dispatch_run: dispatch.runId, dispatch_go: dispatch.goId, conversation: null };
+      go = { at: new Date().toISOString(), mode, kind: 'normal', ceiling: dispatch.ceiling ?? cap, pass_count_at_go: parsedAtGo.passCount, dispatch_run: dispatch.runId, dispatch_go: dispatch.goId, conversation: null, reviewer_effort: reviewerEffort };
     } else if (options.pastCap) {
       if (parsedAtGo.passCount < cap) {
         throw new RelayStop('refused', `--past-cap is refused: lane ${laneId} has run ${parsedAtGo.passCount} of ${cap} passes, below the cap. Run without --past-cap.`); // D-419 item 2
       }
-      go = { at: new Date().toISOString(), mode, kind: 'past-cap', ceiling: parsedAtGo.passCount + 1, pass_count_at_go: parsedAtGo.passCount, conversation: callerConversation(env) };
+      go = { at: new Date().toISOString(), mode, kind: 'past-cap', ceiling: parsedAtGo.passCount + 1, pass_count_at_go: parsedAtGo.passCount, conversation: callerConversation(env), reviewer_effort: reviewerEffort };
     } else {
-      go = { at: new Date().toISOString(), mode, kind: 'normal', ceiling: cap, pass_count_at_go: parsedAtGo.passCount, conversation: callerConversation(env) };
+      go = { at: new Date().toISOString(), mode, kind: 'normal', ceiling: cap, pass_count_at_go: parsedAtGo.passCount, conversation: callerConversation(env), reviewer_effort: reviewerEffort };
     }
 
     if (mode === 'loop' && dispatch) {
@@ -528,13 +545,13 @@ export async function runReviewRelay(options = {}, deps = {}) {
       // A dispatched run's conversation lock is the run's, so close never removes it.
       conversation_lock: conversationLock && !dispatch ? { path: conversationLock.filePath } : null,
     });
-    out(`Review relay on lane ${laneId}: ${mode === 'loop' ? `loop with Claude Code conversation ${conversationId}` : 'one pass'}; reviewer ${TOOL_NAMES[reviewerTool]} ${reviewerVersion.version}${options.reviewerModel ? ` (${options.reviewerModel})` : ''}; cap ${cap}${go.kind === 'past-cap' ? ', one pass past it' : `, ceiling ${go.ceiling}`}.`);
+    out(`Review relay on lane ${laneId}: ${mode === 'loop' ? `loop with Claude Code conversation ${conversationId}` : 'one pass'}; reviewer ${TOOL_NAMES[reviewerTool]} ${reviewerVersion.version}${options.reviewerModel ? ` (${options.reviewerModel}${reviewerEffort ? `, effort ${reviewerEffort}` : ''})` : ''}; cap ${cap}${go.kind === 'past-cap' ? ', one pass past it' : `, ceiling ${go.ceiling}`}.`);
 
     const runCtx = {
       options, deps, io, env, out, table, active, save, getState: () => state,
       rootDir, laneDir, laneId, worktrees, projectRepos, toolingRoot, relayCwd, turnDir, runId, token,
       reviewerTool, reviewerVersion: reviewerVersion.version, builderVersion: builderVersion?.version ?? null,
-      builderMode, reviewerTimeoutMs, builderTimeoutMs, conversationId, mode, go, supported, platform,
+      builderMode, reviewerEffort, reviewerTimeoutMs, builderTimeoutMs, conversationId, mode, go, supported, platform,
       killGraceMs: deps.killGraceMs ?? KILL_GRACE_MS, settleMs: deps.groupSettleMs ?? GROUP_SETTLE_MS,
       commands, stopMark, dispatch,
     };
@@ -984,7 +1001,9 @@ async function relayLoop(ctx) {
 
 function reviewerLabel(ctx, model, reported) {
   const name = `${TOOL_NAMES[ctx.reviewerTool]} ${ctx.reviewerVersion}`;
-  if (model) return `${name} (${model}${reported ? '' : ' requested'}) via the relay`;
+  // A named effort is the relay's request: Codex doesn't report the level it ran (D-427 item 5).
+  const effort = ctx.reviewerEffort ? `, effort ${ctx.reviewerEffort} requested` : '';
+  if (model) return `${name} (${model}${reported ? '' : ' requested'}${effort}) via the relay`;
   return `${name} via the relay`;
 }
 
@@ -1007,7 +1026,7 @@ async function reviewerTurn(ctx, { passNumber, mark, comparison, parsed, pastCap
   await writeFile(schemaPath, `${JSON.stringify(REVIEWER_ANSWER_SCHEMA, null, 2)}\n`, 'utf8');
   let launch;
   if (ctx.reviewerTool === 'codex') {
-    launch = codexReviewerLaunch({ model: ctx.options.reviewerModel, schemaPath, outputPath: answerPath, threadId, gitRepository: await isGitRepository(ctx.toolingRoot) });
+    launch = codexReviewerLaunch({ model: ctx.options.reviewerModel, schemaPath, outputPath: answerPath, threadId, gitRepository: await isGitRepository(ctx.toolingRoot), effort: ctx.reviewerEffort });
   } else {
     // The reviewer reads from the tooling root; the memory root and any covered
     // repository outside it are added, since the launch confines file reads.
@@ -1209,7 +1228,7 @@ async function builderTurn(ctx, passNumber, markBefore) {
   const refsBefore = await remoteRefs(coveredRepos);
   const ghConfigDir = path.join(turnDir, 'gh-config-empty');
   await mkdir(ghConfigDir, { recursive: true });
-  const launch = claudeBuilderLaunch({ conversationId: ctx.conversationId, mode: ctx.builderMode, dispatched: Boolean(ctx.dispatch) });
+  const launch = claudeBuilderLaunch({ conversationId: ctx.conversationId, mode: ctx.builderMode, dispatched: Boolean(ctx.dispatch), effort: ctx.dispatch?.builderEffort ?? null });
   // Scratch kept across turns lives in the lane temp dir (D-425 item 13).
   const laneEnv = await laneRuntimeEnv(laneDir, laneId);
   const logPath = path.join(turnDir, `pass-${passNumber}-${ctx.runId}-builder.jsonl`);

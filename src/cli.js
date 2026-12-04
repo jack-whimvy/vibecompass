@@ -1854,6 +1854,9 @@ function parseReviewRelayArgs(argv) {
       case '--reviewer-model':
         parsed.reviewerModel = value;
         break;
+      case '--reviewer-effort':
+        parsed.reviewerEffort = value;
+        break;
       case '--builder-mode':
         parsed.builderMode = value;
         break;
@@ -1925,6 +1928,12 @@ function parseDispatchArgs(argv) {
       case '--reviewer-model':
         parsed.reviewerModel = value;
         break;
+      case '--reviewer-effort':
+        parsed.reviewerEffort = value;
+        break;
+      case '--builder-effort':
+        parsed.builderEffort = value;
+        break;
       case '--allow':
         parsed.allow.push(value);
         break;
@@ -1948,8 +1957,8 @@ function parseDispatchArgs(argv) {
     }
   }
   const allowed = {
-    start: ['rootDir', 'sessionId', 'promptFile', 'sha256', 'mode', 'reviewer', 'reviewerModel', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
-    answer: ['rootDir', 'sessionId', 'text', 'close', 'mode', 'reviewer', 'reviewerModel', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
+    start: ['rootDir', 'sessionId', 'promptFile', 'sha256', 'mode', 'reviewer', 'reviewerModel', 'reviewerEffort', 'builderEffort', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
+    answer: ['rootDir', 'sessionId', 'text', 'close', 'mode', 'reviewer', 'reviewerModel', 'reviewerEffort', 'builderEffort', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
     wait: ['rootDir', 'runId', 'timeout'],
     recover: ['rootDir', 'sessionId', 'settle'],
     'ask-rules': ['rootDir'],
@@ -1968,6 +1977,7 @@ function renderAskRulesText() {
   return [
     'Ask rules for the go commands, for you to add to your own Claude Code settings (permissions.ask). The package writes no settings.',
     'With them, a go command the project manager tries raises Claude Code\'s permission dialog instead of running; your own `!` line runs it as typed.',
+    'Each matches the command\'s words as words of the command line, so a path or quoted text that names them doesn\'t ask.',
     'A rule covers the spellings Claude Code usually produces and isn\'t a boundary around the program: a go is still only your own act on the exact command.',
     '',
     JSON.stringify({ permissions: { ask: rules } }, null, 2),
@@ -3996,10 +4006,10 @@ function usageText() {
     '  vibecompass lane-env [--session <lane-id>] [--json] [--no-conventional] [options]',
     '  vibecompass review-check [--session <lane-id>] [--json] [options]',
     '                                        Read-only: parse and check the lane\'s review log as close-session would; exits 1 when the check fails', // D-394
-    '  vibecompass review-relay --session <lane-id> --reviewer-model <model> [--recover] [--past-cap] [--one-pass] [--conversation-closed] [--confirm-each-round] [options]',
+    '  vibecompass review-relay --session <lane-id> --reviewer-model <model> [--reviewer-effort <level>] [--recover] [--past-cap] [--one-pass] [--conversation-closed] [--confirm-each-round] [options]',
     '                                        Owner: relay review rounds for one lane, a read-only reviewer\'s pass and the builder\'s answer; macOS only', // D-419
-    '  vibecompass dispatch start --session <lane-id> --prompt <file> --sha256 <digest> [--mode auto|acceptEdits|default] [--reviewer codex --reviewer-model <model>] [options]',
-    '  vibecompass dispatch answer --session <lane-id> --text <owner\'s words> [--reviewer codex --reviewer-model <model> | --close] [options]',
+    '  vibecompass dispatch start --session <lane-id> --prompt <file> --sha256 <digest> [--mode auto|acceptEdits|default] [--reviewer codex --reviewer-model <model> [--reviewer-effort <level>]] [--builder-effort <level>] [options]',
+    '  vibecompass dispatch answer --session <lane-id> --text <owner\'s words> [--reviewer codex --reviewer-model <model> [--reviewer-effort <level>] | --close] [--builder-effort <level>] [options]',
     '  vibecompass dispatch wait <run-id> | dispatch recover --session <lane-id> | dispatch ask-rules',
     '                                        Owner\'s go: start a lane\'s builder headless, or send it your answer, detached; wait reads the stop; macOS only', // D-424, D-425
     '  vibecompass ready-for-review [--session <lane-id>] [--path <repo-id>:<path>|<root-path>...] [--json] [options]',
@@ -4219,7 +4229,9 @@ function usageText() {
     '  --reviewer <codex|claude>            The reviewer tool (default codex); it runs read-only, only on a version listed as supported, and writes no file',
     `                                        Listed on macOS: ${describeListedReviewers('darwin')}`,
     '  --reviewer-model <model>             The reviewer\'s model; required for Codex, which the relay starts without your Codex settings\' model',
-    '  --fresh-reviewer                     Start a new reviewer thread instead of resuming the lane\'s',
+    '  --reviewer-effort <level>            Codex\'s reasoning effort for this run, one the model lists in Codex\'s bundled catalog (codex debug models --bundled),',
+    '                                        such as medium, xhigh, or max; checked before anything starts. Default: the model\'s own',
+    '  --fresh-reviewer                  Start a new reviewer thread instead of resuming the lane\'s',
     '  --one-pass                           Run one pass and stop, even when the mark names a Claude Code conversation (keep its window open)',
     '  --conversation-closed                Confirm, for the loop, that the builder\'s conversation is closed and was started in this folder',
     '  --confirm-each-round                 In the loop, wait for Enter after each pass\'s findings before the builder\'s turn',
@@ -4242,14 +4254,21 @@ function usageText() {
     '  --mode <auto|acceptEdits|default>    The builder\'s permission mode (default auto; an answer defaults to the lane start\'s); bypass modes are refused',
     '  --reviewer <codex|claude> --reviewer-model <model>',
     '                                        Let the review relay follow each turn that marks a round, up to the cap, in the same run',
-    '  --allow <rule>                       Repeatable: a Claude Code allow rule for this go\'s turn, such as "Bash(npm test *)"',
+    '  --reviewer-effort <level>            The Codex reviewer\'s reasoning effort, one the model lists in Codex\'s bundled catalog; needs a reviewer.',
+    '                                        Default: the model\'s own; an answer that names none takes the lane start\'s',
+    '  --builder-effort <low|medium|high|xhigh|max>',
+    '                                        Claude Code\'s --effort for every builder turn of the run, relayed turns included. Default: your own',
+    '                                        Claude Code settings; an answer that names none takes the lane start\'s',
+    '  --allow <rule>                      Repeatable: a Claude Code allow rule for this go\'s turn, such as "Bash(npm test *)"',
     '  --builder-timeout <minutes>          End the go\'s builder turn after this long (default 240)',
     '  --reviewer-timeout, --relay-builder-timeout <minutes>',
     '                                        The relay\'s turn limits inside the run (defaults 45 and 60)',
-    '  wait <run-id> [--timeout <minutes>]  Read-only: block until the run stops, then print the stop; a run that ended prints its last stop from the run history',
+    '  wait <run-id> [--timeout <minutes>]  Read-only: block until the run stops, then print the stop; a run that ended prints its last stop from the run history.',
+    '                                        Exits 0 when it printed a stop the run recorded, whatever its kind; 2 at its own --timeout; 1 when it has no',
+    '                                        recorded stop to print (no such run, or the run\'s process ended without recording one)',
     '  recover --session <lane-id>          Inspect a run that stopped without recording its end and settle it; never signals, never starts a turn',
     '  recover … --settle <turn-id>         The owner settles a turn recorded without its process once no process carries its id (its prompt was never sent)',
-    '  ask-rules                            Print the ask rules (Bash(*review-relay*) and one per go spelling) for you to add to your own settings',
+    '  ask-rules                            Print the ask rules for running the relay and the go commands, for you to add to your own settings',
     '                                        Each go checks first (the digest, Claude Code 2.1.330 or later, the lane, any live run), records the go, then starts the run detached and',
     '                                        prints its id. Each stop prints the reason, the builder\'s last message, refusals, open findings, and the choices, each with its exact go',
     '',

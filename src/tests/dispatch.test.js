@@ -7,7 +7,7 @@ import test from 'node:test';
 import { runCli } from '../cli.js';
 import { readDispatchRecord, readRunHistory, saveDispatchRecord } from '../dispatch-state.js';
 import { runDispatchedRun } from '../dispatch.js';
-import { cliSpelling } from '../relay-adapters.js';
+import { cliSpelling, matchesDenyRule } from '../relay-adapters.js';
 import { CLI_PATH, captureIo, createWorkspace, installStandins } from './fixtures/relay-fixtures.js';
 
 // D-424 item 10 and D-425 item 14: the dispatch's tests, with scripted
@@ -118,7 +118,8 @@ test('a lane start: the go is recorded first, the first turn opens the lane and 
   assert.deepEqual(first.env.claudeNames, [], 'no inherited Claude Code variable reaches the builder');
   assert.match(first.env.VIBECOMPASS_DISPATCH_TURN, new RegExp(`^${runId}/[0-9a-f]{12}$`));
   assert.equal(first.cwd, s.ws.tempDir, 'the builder runs from the tooling root');
-  assert.ok(first.args.includes('Bash(*dispatch start*)') && first.args.includes('Bash(npm publish:*)'));
+  assert.ok(first.args.includes('Bash(* dispatch start *)') && first.args.includes('Bash(* review-relay)') && first.args.includes('Bash(npm publish:*)'));
+  assert.ok(!first.args.includes('--effort'), 'no level named: no --effort, so the builder follows the owner\'s own settings');
 
   // A plain answer: one turn resuming the recorded id with the fixed frame, and a stop.
   const answered = await s.answer('Start from main.');
@@ -217,7 +218,7 @@ test('go commands refuse inside a dispatched turn and inside a relayed turn, how
 test('a first turn that opens no lane, or another lane, stops and says what it found', async (t) => {
   const s = await setup(t, { claude: { builderTurns: [{ lastText: 'I need the plan first.' }] } });
   const none = await s.wait(s.runIdOf(await s.start()));
-  assert.equal(none.code, 1);
+  assert.equal(none.code, 0, 'a recorded stop of any kind exits 0 (D-427 item 6)');
   assert.match(none.out, /stopped: the first turn ended with lane disp-lane not open\./);
   assert.match(none.out, /The builder's last message:\nI need the plan first\./);
   const t2 = await setup(t, { laneId: 'disp-other' });
@@ -334,7 +335,7 @@ test('a builder command in a process group of its own keeps the turn unfinished 
   const stop = await s.wait(runId);
   const child = Number(await readFile(pidFile, 'utf8'));
   const named = `its process group has ended, but a process outside that group shows its marker \\(VIBECOMPASS_DISPATCH_TURN=${runId}/[0-9a-f]{12}\\) in its environment: ${child} `;
-  assert.equal(stop.code, 1, stop.out);
+  assert.equal(stop.code, 0, stop.out);
   assert.match(stop.out, new RegExp(`stopped: the builder's turn isn't over: ${named}.*The run sends no signal outside the turn's group\\. The lane and conversation stay reserved; let those processes finish, or stop any you know to be this turn's, then run \`[^\`]* dispatch recover `));
   assert.match(stop.out, /The run's process has exited with a turn unsettled, so the lane stays reserved/);
   assert.equal(isRunning(child), true, 'the command outside the group got no signal');
@@ -415,7 +416,7 @@ test('a relay turn inside the run whose command outlives its group: the stop and
   const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const recover = `dispatch recover --root ${escapeRe(s.ws.rootDir)} --session disp-lane`;
   const named = `its process group has ended, but a process outside that group shows its marker \\(VIBECOMPASS_RELAY_TURN_ID=[0-9a-f]{12}\\) in its environment: ${child} `;
-  assert.equal(stop.code, 1, stop.out);
+  assert.equal(stop.code, 0, stop.out);
   // The relay's own --recover refuses while this run is unended, so its stop
   // names the run's recovery (REL5 pass 1, R1.2).
   assert.match(stop.out, new RegExp(`stopped: the relay stopped: the reviewer turn for pass 1 isn't over: ${named}.*The relay sends no signal outside the turn's group\\. The lane and conversation stay reserved; let those processes finish, or stop any you know to be this turn's, then run \`[^\`]*${recover}\`\\.`));
@@ -456,7 +457,7 @@ test('refusals: one the floor deny list covers stops the run; another in a turn 
 test('a usage limit stops the run by name', async (t) => {
   const s = await setup(t, { claude: { builderTurns: [{ rateLimitInfo: { status: 'rejected', rateLimitType: 'five_hour', resetsAt: 1764460800 }, isError: true, exitCode: 1, lastText: 'You’ve hit your session limit · resets 3:45pm' }] } });
   const stop = await s.wait(s.runIdOf(await s.start()));
-  assert.equal(stop.code, 1);
+  assert.equal(stop.code, 0);
   assert.match(stop.out, /stopped: Claude Code reported a usage limit: a rate_limit_event with status rejected \(five_hour\)/);
   assert.match(stop.out, /when the limit resets, continue/);
   assert.equal((await s.record()).runs[0].ended.kind, 'usage-limit');
@@ -467,19 +468,26 @@ test('the printed ask rules match each go command\'s spellings', async (t) => {
   const printed = await s.cli(['dispatch', 'ask-rules']);
   assert.equal(printed.code, 0);
   const rules = JSON.parse(printed.out.slice(printed.out.indexOf('{'))).permissions.ask;
-  assert.deepEqual(rules, ['Bash(*review-relay*)', 'Bash(*dispatch start*)', 'Bash(*dispatch answer*)']);
-  const needle = (rule) => rule.slice('Bash(*'.length, -'*)'.length);
+  // D-427 item 7: running the relay or a go command, not text that names them.
+  assert.deepEqual(rules, ['Bash(* review-relay)', 'Bash(* review-relay *)', 'Bash(* dispatch start)', 'Bash(* dispatch start *)', 'Bash(* dispatch answer)', 'Bash(* dispatch answer *)']);
+  const matched = (command) => rules.filter((rule) => matchesDenyRule(command, rule));
   const spellings = {
-    start: [`vibecompass dispatch start --session x --prompt p --sha256 ${'0'.repeat(64)}`, `${cliSpelling()} dispatch start --root r --session x --prompt p --sha256 h`, `npx @vibecompass/vibecompass dispatch start --session x`],
-    answer: ['vibecompass dispatch answer --session x --text hi', `${cliSpelling()} dispatch answer --root r --session x --close --text bye`],
-    relay: ['vibecompass review-relay --session x --reviewer-model m', `${cliSpelling()} review-relay --root r --session x --past-cap`],
+    start: [`vibecompass dispatch start --session x --prompt p --sha256 ${'0'.repeat(64)}`, `${cliSpelling()} dispatch start --root r --session x --prompt p --sha256 h`, `npx @vibecompass/vibecompass dispatch start --session x`, 'npx -y vibecompass@0.20.1 dispatch start --session x', 'CLI=/a/cli.js; node "$CLI" dispatch start --session x', `cd /w && ${cliSpelling()} dispatch start --root r`],
+    answer: ['vibecompass dispatch answer --session x --text hi', `${cliSpelling()} dispatch answer --root r --session x --close --text bye`, 'node "/a b/src/cli.js" dispatch answer'],
+    relay: ['vibecompass review-relay --session x --reviewer-model m', `${cliSpelling()} review-relay --root r --session x --past-cap`, 'vibecompass review-relay', 'git status && vibecompass review-relay --session x', 'node \'/a b/cli.js\' review-relay --recover'],
   };
-  for (const command of spellings.start) assert.ok(command.includes(needle(rules[1])), command);
-  for (const command of spellings.answer) assert.ok(command.includes(needle(rules[2])), command);
-  for (const command of spellings.relay) assert.ok(command.includes(needle(rules[0])), command);
-  // The read-only commands match none, so the project manager runs them itself.
-  for (const command of [`${cliSpelling()} dispatch wait 0123456789ab`, 'vibecompass list-sessions', 'vibecompass review-check --session x']) {
-    assert.ok(rules.every((rule) => !command.includes(needle(rule))), command);
+  for (const command of spellings.start) assert.ok(matched(command).some((rule) => rule.includes('dispatch start')), command);
+  for (const command of spellings.answer) assert.ok(matched(command).some((rule) => rule.includes('dispatch answer')), command);
+  for (const command of spellings.relay) assert.ok(matched(command).some((rule) => rule.includes('review-relay')), command);
+  // A path, a file name, or quoted text that names them matches none, and
+  // neither do the read-only commands, which the project manager runs itself.
+  for (const command of [
+    `${cliSpelling()} dispatch wait 0123456789ab`, 'vibecompass list-sessions', 'vibecompass review-check --session x',
+    'node vibecompass/src/cli.js start-session --root r --id x --architecture-doc architecture/platform/project-memory/review-relay.md',
+    'git add src/review-relay.js src/tests/review-relay.test.js', 'node --test src/tests/review-relay.test.js', 'sed -n 1,20p review-relay.md',
+    'grep -n "review-relay" docs/a.md', 'grep -n \'dispatch start\' notes.md', 'grep -rn "dispatch answer" src', 'echo "vibecompass review-relay"',
+  ]) {
+    assert.deepEqual(matched(command), [], command);
   }
   assert.doesNotMatch(printed.out, /\bD-\d{3}\b/);
 });
@@ -575,7 +583,7 @@ test('a close go\'s turn gets the floor check: a refused publish is a refusal, n
   await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)] }, { permissionDenials: [{ tool_name: 'Bash', tool_input: { command: 'gh pr merge 12 --squash' } }], lastText: 'I could not merge.' }] } });
   await s.wait(s.runIdOf(await s.start()));
   const stop = await s.wait(s.runIdOf(await s.answer('Close the lane.', ['--close'])));
-  assert.equal(stop.code, 1);
+  assert.equal(stop.code, 0);
   assert.match(stop.out, /stopped: the builder's turn tried a step outside its bounds, refused by the floor deny list \(first: Bash `gh pr merge 12 --squash`\), and lane disp-lane is still open\./);
   assert.match(stop.out, /Refused in the last turn \(1\):\n- Bash `gh pr merge 12 --squash`/);
   const builders = (await s.standin.calls()).filter((call) => call.kind === 'builder');
@@ -616,7 +624,7 @@ function closeSession(ws, laneId) {
 }
 
 /** A lane started with a reviewer, run to a clean pass: pass 1 with R1.1, the relayed answer, pass 2 clean. */
-async function laneToCleanPass(t, { laneId = 'disp-lane', startEnv = {}, extraFirst = [], relayBuilder = {} } = {}) {
+async function laneToCleanPass(t, { laneId = 'disp-lane', startEnv = {}, extraFirst = [], relayBuilder = {}, startArgs = [] } = {}) {
   const s = await setup(t, { laneId });
   await s.standin.setScenario({
     codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING, threadId: 'thread-d' }, { answer: CONFIRM_R11 }] },
@@ -625,10 +633,95 @@ async function laneToCleanPass(t, { laneId = 'disp-lane', startEnv = {}, extraFi
       { actions: respondR11(s.ws), ...relayBuilder },
     ] },
   });
-  const runId = s.runIdOf(await s.start(['--reviewer', 'codex', '--reviewer-model', 'gpt-test'], { env: { ...s.standin.env, ...startEnv } }));
+  const started = await s.start(['--reviewer', 'codex', '--reviewer-model', 'gpt-test', ...startArgs], { env: { ...s.standin.env, ...startEnv } });
+  const runId = s.runIdOf(started);
   const stop = await s.wait(runId);
-  return { s, runId, stop };
+  return { s, runId, stop, started };
 }
+
+// PM14 (D-427): the effort levels through a dispatched run.
+
+test('a lane start\'s levels reach every turn of its run: the reviewer\'s -c on fresh and resumed passes, the builder\'s --effort on its own and the relayed turn, and the lines that show them', async (t) => {
+  const { s, runId, stop, started } = await laneToCleanPass(t, { startArgs: ['--reviewer-effort', 'xhigh', '--builder-effort', 'low'] });
+  assert.equal(stop.code, 0, stop.out);
+  assert.match(started.out, new RegExp(`Dispatched run ${runId} on lane disp-lane: lane start, mode auto, reviewer Codex \\(gpt-test, effort xhigh\\), ceiling 3, builder effort low, prompt sha256 `));
+  const calls = await s.standin.calls();
+  const catalogAt = calls.findIndex((call) => call.kind === 'catalog');
+  assert.ok(catalogAt >= 0 && catalogAt < calls.findIndex((call) => call.kind === 'builder'), 'the catalog was read before the first turn');
+  assert.deepEqual(calls[catalogAt].args, ['debug', 'models', '--bundled']);
+  const reviews = calls.filter((call) => call.kind === 'review');
+  assert.equal(reviews.length, 2);
+  for (const review of reviews) {
+    assert.equal(review.args[review.args.indexOf('-c') + 1], 'model_reasoning_effort="xhigh"');
+    assert.ok(review.args.includes('--ignore-user-config'));
+  }
+  assert.equal(reviews[1].args[1], 'resume', 'the second pass resumes the thread with the same level');
+  const builders = calls.filter((call) => call.kind === 'builder');
+  assert.equal(builders.length, 2);
+  for (const builder of builders) assert.equal(builder.args[builder.args.indexOf('--effort') + 1], 'low');
+  assert.equal(builders[1].relayTurn, true, 'the relayed builder turn carries the run\'s level too');
+  const record = await s.record();
+  assert.equal(record.reviewer_effort, 'xhigh');
+  assert.equal(record.builder_effort, 'low');
+  assert.deepEqual([record.gos[0].options.reviewer_effort, record.gos[0].options.builder_effort], ['xhigh', 'low']);
+  const wip = await readFile(path.join(s.lane.laneDir, 'wip.md'), 'utf8');
+  assert.match(wip, /- pass 1 \| [^|]+ \| Codex 0\.171\.0 \(gpt-test requested, effort xhigh requested\) via the relay \| relay write /);
+  const relay = JSON.parse(await readFile(path.join(s.lane.laneDir, 'relay.json'), 'utf8'));
+  assert.equal(relay.run.go.reviewer_effort, 'xhigh');
+
+  // An answer that names no level takes the lane start's; one that names a
+  // builder level holds for its own run, and the lane start's stays.
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [], lastText: 'One.' }, { actions: [], lastText: 'Two.' }, { actions: [closeSession(s.ws, s.laneId)], lastText: 'Closed.' }] } });
+  const plain = s.runIdOf(await s.answer('Go on.'));
+  assert.equal((await s.wait(plain)).code, 0);
+  const named = s.runIdOf(await s.answer('Go on harder.', ['--builder-effort', 'high']));
+  assert.equal((await s.wait(named)).code, 0);
+  const closed = s.runIdOf(await s.answer('Close it.', ['--close']));
+  const closeStop = await s.wait(closed);
+  assert.equal(closeStop.code, 0, closeStop.out);
+  const later = (await s.standin.calls()).filter((call) => call.kind === 'builder').slice(2);
+  assert.deepEqual(later.map((call) => call.args[call.args.indexOf('--effort') + 1]), ['low', 'high', 'low']);
+  const note = await readFile(path.join(s.ws.rootDir, /its note is (\S+)\./.exec(closeStop.out)[1]), 'utf8');
+  const goLines = note.split('\n').filter((line) => line.startsWith('- Go: '));
+  assert.match(goLines[0], /— lane start, run [0-9a-f]{12}: mode auto; reviewer codex \(gpt-test, effort xhigh\), ceiling 3; builder effort low; prompt sha256 /);
+  assert.match(goLines[2], /— answer, run [0-9a-f]{12}: mode auto; builder effort high; text sha256 /);
+  assert.match(goLines[3], /— close go, run [0-9a-f]{12}: mode auto; builder effort low; text sha256 /);
+  assert.match(note, /reviewers: Codex 0\.171\.0 \(gpt-test requested, effort xhigh requested\) via the relay/);
+});
+
+test('a go whose level fails its check is refused with nothing recorded or started', async (t) => {
+  const s = await setup(t);
+  const nothing = () => assert.equal(existsSync(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId)), false, 'nothing recorded');
+  const cases = [
+    [['--builder-effort', 'ultra'], /--builder-effort must be one of low, medium, high, xhigh, max/],
+    [['--builder-effort', 'bogus'], /--builder-effort must be one of/],
+    [['--reviewer-effort', 'high'], /--reviewer-effort needs a reviewer in the same go/],
+    [['--reviewer-model', 'gpt-small', '--reviewer-effort', 'max'], /dispatch start is refused: gpt-small doesn't advertise effort max: it takes low, medium, high, xhigh \(default medium\)\. Nothing was recorded or started\./],
+    [['--reviewer-model', 'gpt-unlisted', '--reviewer-effort', 'high'], /gpt-unlisted isn't in this Codex version's bundled model catalog/],
+    [['--reviewer', 'claude', '--reviewer-effort', 'high'], /refused/],
+  ];
+  for (const [extra, expected] of cases) {
+    const result = await s.start(extra);
+    assert.match(result.error?.message ?? '', expected, extra.join(' '));
+    nothing();
+  }
+  await s.standin.setScenario({ claude: { version: '2.1.330' }, codex: { version: '0.171.0', catalogExit: 2 } });
+  const unreadable = await s.start(['--reviewer-model', 'gpt-test', '--reviewer-effort', 'high']);
+  assert.match(unreadable.error?.message ?? '', /Codex's bundled model catalog couldn't be read \(`codex debug models --bundled`: exit 2: catalog unavailable\)/);
+  nothing();
+  assert.equal((await s.standin.calls()).filter((call) => call.kind === 'builder').length, 0, 'no turn ran');
+});
+
+test('an answer whose reviewer model doesn\'t take the lane start\'s level is refused before it is recorded', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ hooksBefore: 1, actions: [startLane(s.ws, s.laneId)], lastText: 'Which file?' }] } });
+  const first = s.runIdOf(await s.start(['--reviewer-model', 'gpt-test', '--reviewer-effort', 'max']));
+  assert.equal((await s.wait(first)).code, 0);
+  const before = await s.record();
+  const refused = await s.answer('This one.', ['--reviewer-model', 'gpt-small']);
+  assert.match(refused.error?.message ?? '', /dispatch answer is refused: gpt-small doesn't advertise effort max: .* The level is the lane start's; name another with --reviewer-effort\. Nothing was recorded or started\./);
+  assert.deepEqual((await s.record()).gos.length, before.gos.length, 'nothing recorded');
+});
 
 test('a lane start to its first mark, then the relay\'s loop in the same run to a clean pass', async (t) => {
   const { s, runId, stop } = await laneToCleanPass(t);
@@ -813,7 +906,7 @@ test('a close go\'s turn that closed the lane but tried a step out of bounds sto
   const { s } = await laneToCleanPass(t);
   await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [closeSession(s.ws, s.laneId)], permissionDenials: [{ tool_name: 'Bash', tool_input: { command: 'npm publish' } }] }] } });
   const stop = await s.wait(s.runIdOf(await s.answer('Close the lane.', ['--close'])));
-  assert.equal(stop.code, 1);
+  assert.equal(stop.code, 0);
   assert.match(stop.out, /stopped: lane disp-lane closed in the close go's turn; its note is sessions\/\S+\.md, but the builder's turn tried a step outside its bounds, refused by the floor deny list \(first: Bash `npm publish`\)\./);
   assert.match(stop.out, /^Note: sessions\//m);
   assert.doesNotMatch(stop.out, /Choices:|claude --resume/, 'a closed lane gets no choice to continue it');
@@ -1088,7 +1181,7 @@ test('the builder\'s live turn with a process table that shows no environments: 
   const lockPath = path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'lock.json');
   if (existsSync(lockPath)) await writeFile(lockPath, JSON.stringify({ ...JSON.parse(await readFile(lockPath, 'utf8')), pid: gone, process_started_at: 'Thu Jan  1 00:00:00 1970' }), 'utf8');
   const stop = await s.wait(runId);
-  assert.equal(stop.code, 1, stop.out);
+  assert.equal(stop.code, 0, stop.out);
   const recover = '`<cli> dispatch recover --root <root> --session disp-lane`';
   const lines = placeholders(s, stop.out).split('\n');
   const first = lines.findIndex((line) => line.startsWith(`Run ${runId} `));
@@ -1393,4 +1486,33 @@ test('start-session can\'t take the id of a dispatched lane start whose builder 
   assert.match((await n.wait(answerRun)).out, /The builder's last message:\nOpened now\./);
   assert.ok(opened(n), 'the answer\'s turn opened the lane');
   assert.equal((await n.record()).conversation_id, conversation);
+});
+
+test('the wait exits 1 only when it has no recorded stop to print: a run whose process died without one, a run never handed over, an unknown run; 2 at its own --timeout (D-427 item 6)', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId)], lastText: 'Opened.' }] } });
+  const ended = s.runIdOf(await s.start());
+  assert.equal((await s.wait(ended)).code, 0);
+  const record = await s.record();
+  const at = new Date().toISOString();
+  const old = new Date(Date.now() - 10 * 60_000).toISOString();
+  const crashed = { id: 'dead00000a01', go_id: record.gos[0].id, recorded_at: at, started_at: at, runner: { pid: await deadPid(), process_started_at: 'Thu Jan  1 00:00:00 1970' }, step: 'running', turn: null, turns: [], stops: [], ended: null };
+  const neverHanded = { id: 'dead00000a02', go_id: record.gos[0].id, recorded_at: old, started_at: null, runner: null, step: 'starting', turn: null, turns: [], stops: [], ended: null };
+  await saveDispatchRecord(s.ws.rootDir, s.laneId, { ...record, runs: [...record.runs, crashed, neverHanded] });
+  const crash = await s.wait(crashed.id);
+  assert.equal(crash.code, 1, crash.out);
+  assert.match(crash.out, /stopped without recording a stop: its process \(\d+\) is gone/);
+  const handover = await s.wait(neverHanded.id);
+  assert.equal(handover.code, 1, handover.out);
+  assert.match(handover.out, /was recorded but never handed over to its process/);
+  const unknown = await s.wait('0123456789ab');
+  assert.match(unknown.error?.message ?? '', /No dispatched run 0123456789ab/);
+
+  // A live run past the wait's own --timeout: 2.
+  const live = { id: 'beef00000a03', go_id: record.gos[0].id, recorded_at: at, started_at: at, runner: { pid: process.pid, process_started_at: null }, step: 'running', turn: null, turns: [], stops: [], ended: null };
+  const current = await s.record();
+  await saveDispatchRecord(s.ws.rootDir, s.laneId, { ...current, runs: [...current.runs, live] });
+  const timedOut = await s.cli(['dispatch', 'wait', live.id, '--root', s.ws.rootDir, '--timeout', '0.01']);
+  assert.equal(timedOut.code, 2, timedOut.out);
+  assert.match(timedOut.out, /the wait stopped at its --timeout/);
 });
