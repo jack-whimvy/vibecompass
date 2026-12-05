@@ -468,6 +468,8 @@ vibecompass dispatch wait <run-id>
 # Answer a question, or close the lane, with your go:
 vibecompass dispatch answer --session auth-flow --text "Use the existing schema."
 vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
+# At the review cap with findings open: one more pass past it, in one go:
+vibecompass dispatch answer --session auth-flow --text "One more pass." --past-cap --reviewer codex --reviewer-model <model>
 ```
 
 - **A go** is your own act on the exact command. The command line carries
@@ -519,6 +521,17 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
   reviewer, in the same run and holding the run's locks, up to the cap. A
   refusal outside the deny lists, in a turn that still answered and marked, is
   reported and the run goes on; any other refusal stops it.
+- **Past the cap,** one go covers one pass: `dispatch answer --past-cap` with
+  a reviewer, taken once the lane has run the cap's passes and refused below
+  it, with nothing recorded. Its turn tells the builder that your go covers
+  one pass past the cap; the builder answers any finding that waits for it and
+  runs `ready-for-review`, again even over a mark that still stands. The relay
+  then runs that one pass, recorded with an `another round` owner line as
+  `review-relay --past-cap` records it, has the builder answer it, and stops:
+  clean, or at the cap again. A turn that ends without a new mark runs no
+  pass. A stop at the cap with a finding waiting for the reviewer prints this
+  go first; where a mark already waits, it also prints the relay's own
+  `--past-cap` command, which runs in your terminal until it ends.
 - **Each stop** prints the reason, the builder's whole last message, any
   refusals, the open findings, and the choices, each with its exact go.
   `dispatch wait` reads it from the run's record, or from the run history once

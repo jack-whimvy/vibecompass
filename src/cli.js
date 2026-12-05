@@ -1898,6 +1898,10 @@ function parseDispatchArgs(argv) {
       parsed.close = true;
       continue;
     }
+    if (token === '--past-cap') {
+      parsed.pastCap = true;
+      continue;
+    }
     const value = rest[index + 1];
     if (value === undefined) {
       throw new Error(`Flag "${token}" requires a value.`);
@@ -1958,7 +1962,7 @@ function parseDispatchArgs(argv) {
   }
   const allowed = {
     start: ['rootDir', 'sessionId', 'promptFile', 'sha256', 'mode', 'reviewer', 'reviewerModel', 'reviewerEffort', 'builderEffort', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
-    answer: ['rootDir', 'sessionId', 'text', 'close', 'mode', 'reviewer', 'reviewerModel', 'reviewerEffort', 'builderEffort', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
+    answer: ['rootDir', 'sessionId', 'text', 'close', 'pastCap', 'mode', 'reviewer', 'reviewerModel', 'reviewerEffort', 'builderEffort', 'allow', 'builderTimeout', 'reviewerTimeout', 'relayBuilderTimeout'],
     wait: ['rootDir', 'runId', 'timeout'],
     recover: ['rootDir', 'sessionId', 'settle'],
     'ask-rules': ['rootDir'],
@@ -1966,7 +1970,7 @@ function parseDispatchArgs(argv) {
   for (const key of Object.keys(parsed)) {
     if (key === 'action' || (key === 'allow' && parsed.allow.length === 0)) continue;
     if (!allowed.includes(key)) {
-      throw new Error(`dispatch ${action} takes no ${key === 'close' ? '--close' : `option for ${key}`}.`);
+      throw new Error(`dispatch ${action} takes no ${key === 'close' ? '--close' : key === 'pastCap' ? '--past-cap' : `option for ${key}`}.`);
     }
   }
   return { command: 'dispatch', options: parsed };
@@ -4010,7 +4014,7 @@ function usageText() {
     '  vibecompass review-relay --session <lane-id> --reviewer-model <model> [--reviewer-effort <level>] [--recover] [--past-cap] [--one-pass] [--conversation-closed] [--confirm-each-round] [options]',
     '                                        Owner: relay review rounds for one lane, a read-only reviewer\'s pass and the builder\'s answer; macOS only', // D-419
     '  vibecompass dispatch start --session <lane-id> --prompt <file> --sha256 <digest> [--mode auto|acceptEdits|default] [--reviewer codex --reviewer-model <model> [--reviewer-effort <level>]] [--builder-effort <level>] [options]',
-    '  vibecompass dispatch answer --session <lane-id> --text <owner\'s words> [--reviewer codex --reviewer-model <model> [--reviewer-effort <level>] | --close] [--builder-effort <level>] [options]',
+    '  vibecompass dispatch answer --session <lane-id> --text <owner\'s words> [--reviewer codex --reviewer-model <model> [--reviewer-effort <level>] [--past-cap] | --close] [--builder-effort <level>] [options]',
     '  vibecompass dispatch wait <run-id> | dispatch recover --session <lane-id> | dispatch ask-rules',
     '                                        Owner\'s go: start a lane\'s builder headless, or send it your answer, detached; wait reads the stop; macOS only', // D-424, D-425
     '  vibecompass ready-for-review [--session <lane-id>] [--path <repo-id>:<path>|<root-path>...] [--json] [options]',
@@ -4252,6 +4256,9 @@ function usageText() {
     '  --prompt <file> --sha256 <digest>    start: the build prompt and its SHA-256 (shasum -a 256 <file>); a file whose digest differs is refused, and the checked bytes are sent',
     '  --text <words>                       answer: the owner\'s text, sent inside the fixed frame "The owner answers:"',
     '  --close                              answer: a close go; only its turn may close the lane',
+    '  --past-cap                           answer, with a reviewer: once the lane has reached the cap, a go for one pass past it. The builder answers what waits',
+    '                                        for it and marks, and the relay runs that one pass (and the builder\'s answer to it), recorded with an owner line.',
+    '                                        Refused below the cap',
     '  --mode <auto|acceptEdits|default>    The builder\'s permission mode (default auto; an answer defaults to the lane start\'s); bypass modes are refused',
     '  --reviewer <codex|claude> --reviewer-model <model>',
     '                                        Let the review relay follow each turn that marks a round, up to the cap, in the same run',

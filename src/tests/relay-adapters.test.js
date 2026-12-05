@@ -11,6 +11,7 @@ import {
   DISPATCH_FLOOR_DENY_LIST,
   LANE_OWN_COMMANDS,
   PACKAGE_CLI_PATH,
+  PAST_CAP_FRAME_LINE,
   answerFrame,
   checkDispatchBuilderVersion,
   claudeUsageLimit,
@@ -535,6 +536,12 @@ test('the answer frame wraps the owner\'s text in fixed words, and a close go ad
   assert.equal(answerFrame({ text: 'blue' }), 'The owner answers:\n\nblue');
   assert.match(answerFrame({ text: 'Close the lane.', close: true }), /^The owner answers:\n\nClose the lane\.\n\nThis is the owner's close go: in this turn you may close the lane/);
   assert.doesNotMatch(answerFrame({ text: 'x', close: true }), /D-\d{3}/);
+  // A go for one pass past the cap: the fixed line after the owner's text,
+  // telling the builder to answer and to mark again over a standing mark.
+  assert.equal(answerFrame({ text: 'One more pass.', pastCap: true }), `The owner answers:\n\nOne more pass.\n\n${PAST_CAP_FRAME_LINE}`);
+  assert.match(PAST_CAP_FRAME_LINE, /^This is the owner's go for one review pass past the cap: .+ Answer any finding that still waits for you, then run ready-for-review, again even if your last mark still stands; the relay then runs that one pass\. If you need the owner instead, stop with your question and don't mark\.$/);
+  assert.equal(answerFrame({ text: 'x', pastCap: false }), 'The owner answers:\n\nx');
+  assert.doesNotMatch(PAST_CAP_FRAME_LINE, /D-\d{3}|`/, 'no decision number, and no command a builder could take for the relay\'s own');
 });
 
 test('a refusal matches the deny list broadly, so one it can\'t place stops the run', () => {

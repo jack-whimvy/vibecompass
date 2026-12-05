@@ -209,6 +209,8 @@ export function stopCommands(spec) {
   return {
     answer: (extra = []) => goWords(spec, 'answer', ['--text', "'<your answer>'", ...extra]),
     answerWithRelay: () => goWords(spec, 'answer', ['--text', "'<your answer>'", ...reviewerWords(reviewer, model)]),
+    // The go for one pass past the cap: an answer with the flag and a reviewer (D-429 items 1 and 7).
+    pastCap: () => goWords(spec, 'answer', ['--text', "'<your answer>'", '--past-cap', ...reviewerWords(reviewer, model)]),
     close: () => goWords(spec, 'answer', ['--close', '--text', "'<your close request>'"]),
     relay: (extra = []) => [spec.cli, 'review-relay', '--root', shellWord(spec.rootDir), '--session', shellWord(spec.laneId), ...reviewerWords(reviewer, model), ...(spec.reviewerEffort ? ['--reviewer-effort', shellWord(spec.reviewerEffort)] : []), ...(spec.mode && spec.mode !== 'default' ? ['--builder-mode', spec.mode] : []), '--conversation-closed', ...extra].join(' '),
     recover: () => [spec.cli, 'dispatch', 'recover', '--root', shellWord(spec.rootDir), '--session', shellWord(spec.laneId)].join(' '),
@@ -348,6 +350,12 @@ export async function runDispatchGo(options, deps = {}) {
   let reviewer = options.reviewer ?? (options.reviewerModel ? 'codex' : null);
   if (reviewer && !REVIEWER_TOOLS.includes(reviewer)) throw new Error(`--reviewer must be codex or claude; got "${reviewer}".`);
   if (close && reviewer) throw new Error('A close go names no reviewer: --close and --reviewer go in different gos.'); // D-424 item 4
+  // A go for one pass past the cap is an answer with a reviewer (D-429 items
+  // 1 and 2); whether the lane has reached the cap is checked at admission.
+  const pastCap = Boolean(options.pastCap);
+  if (pastCap && action === 'start') throw new Error('dispatch start takes no --past-cap: a lane start opens a new lane, which has run no pass. Nothing was recorded or started.');
+  if (pastCap && close) throw new Error('--past-cap and --close go in different gos: a close go runs no pass. Nothing was recorded or started.');
+  if (pastCap && !reviewer) throw new Error('--past-cap needs a reviewer in the same go: name --reviewer-model (and --reviewer) with it, since the go is for one more reviewer pass. Nothing was recorded or started.');
   if (reviewer === 'codex' && !options.reviewerModel) throw new Error('The Codex reviewer needs --reviewer-model <model>: Codex reports no model, and the relay ignores the model your Codex settings name.');
   const builderTimeout = parseMinutes(options.builderTimeout, '--builder-timeout', DEFAULT_OWNER_TURN_TIMEOUT_MINUTES);
   const reviewerTimeout = options.reviewerTimeout === undefined ? null : parseMinutes(options.reviewerTimeout, '--reviewer-timeout', null);
@@ -485,6 +493,27 @@ export async function runDispatchGo(options, deps = {}) {
       }
     }
 
+    // A go for one pass past the cap needs an open lane that has run the
+    // cap's passes: the count and the cap are read here, with the go's other
+    // checks, and below the cap it is refused as the relay's own --past-cap
+    // is (D-429 item 2).
+    let pastCapPass = null;
+    if (pastCap) {
+      const wip = (await laneIsOpen(rootDir, laneId)) ? await readWip(rootDir, laneId) : null;
+      if (wip === null) {
+        throw new Error(`dispatch answer --past-cap is refused: lane ${laneId} isn't open, so it has run no pass. Nothing was recorded or started.`);
+      }
+      const parsedLog = parseReviewLog(extractReviewLogLines(wip).lines);
+      if (!parsedLog.ok) {
+        throw new Error(`dispatch answer --past-cap is refused: lane ${laneId}'s review log is malformed at wip.md line ${parsedLog.malformed.lineNumber} (${parsedLog.malformed.reason}), so its passes can't be counted. Nothing was recorded or started.`);
+      }
+      const cap = await readRoundCap(rootDir);
+      if (parsedLog.passCount < cap) {
+        throw new Error(`dispatch answer --past-cap is refused: lane ${laneId} has run ${parsedLog.passCount} of ${cap} passes, below the cap. Give the go without --past-cap. Nothing was recorded or started.`); // D-429 item 2
+      }
+      pastCapPass = parsedLog.passCount + 1;
+    }
+
     // A relay in a terminal on the lane, or one holding the conversation, refuses.
     const relayLock = await readJson(path.join(laneDir, RELAY_LOCK_FILE));
     if (relayLock && (await lockHolderAlive(table, relayLock))) {
@@ -534,6 +563,8 @@ export async function runDispatchGo(options, deps = {}) {
           reviewer_effort: reviewerEffort,
           builder_effort: builderEffort,
           close,
+          // One pass past the cap (D-429 item 6); absent from an ordinary go.
+          ...(pastCap ? { past_cap: true } : {}),
           allow,
           builder_timeout_minutes: builderTimeout,
           reviewer_timeout_minutes: reviewerTimeout,
@@ -541,7 +572,8 @@ export async function runDispatchGo(options, deps = {}) {
         },
         ...(promptDigest ? { prompt: { file: options.promptPath, sha256: promptDigest, bytes: promptBytes.length } } : {}),
         ...(text !== null ? { text: { sha256: sha256(Buffer.from(text, 'utf8')), chars: text.length } } : {}),
-        ceiling: reviewer ? await readRoundCap(rootDir) : null,
+        // A past-cap go's ceiling is the one pass it covers (D-429 item 6).
+        ceiling: reviewer ? pastCapPass ?? await readRoundCap(rootDir) : null,
         conversation: callerConversation,
         claude_code: claudeVersion.version,
         ...(reviewerVersion ? { reviewer_version: reviewerVersion.version } : {}),
@@ -631,7 +663,7 @@ async function readJson(filePath) {
 export function describeGo(go) {
   const parts = [go.kind === 'lane' ? 'lane start' : go.kind === 'close' ? 'close go' : 'answer'];
   parts.push(`mode ${go.options.mode}`);
-  if (go.options.reviewer) parts.push(`reviewer ${TOOL_NAMES[go.options.reviewer] ?? go.options.reviewer}${go.options.reviewer_model ? ` (${go.options.reviewer_model}${go.options.reviewer_effort ? `, effort ${go.options.reviewer_effort}` : ''})` : ''}, ceiling ${go.ceiling}`);
+  if (go.options.reviewer) parts.push(`reviewer ${TOOL_NAMES[go.options.reviewer] ?? go.options.reviewer}${go.options.reviewer_model ? ` (${go.options.reviewer_model}${go.options.reviewer_effort ? `, effort ${go.options.reviewer_effort}` : ''})` : ''}, ${go.options.past_cap ? 'one pass past the cap' : `ceiling ${go.ceiling}`}`); // D-429 item 6
   else if (go.kind !== 'close') parts.push('no reviewer');
   if (go.options.builder_effort) parts.push(`builder effort ${go.options.builder_effort}`);
   if (go.options.allow?.length) parts.push(`allowing ${go.options.allow.join(', ')}`);
@@ -798,19 +830,45 @@ function describeDenial(denial) {
   return `${denial.tool_name ?? 'a tool'}${denial.tool_input?.command ? ` \`${String(denial.tool_input.command).slice(0, 200)}\`` : denial.tool_input?.file_path ? ` ${denial.tool_input.file_path}` : ''}`;
 }
 
-/** The choices each stop prints, each with its exact go (D-425 item 6). */
-function dispatchChoices(kind, commands, { reviewerNamed }) {
+/**
+ * Whether the lane has run the cap's passes with a finding waiting for the
+ * reviewer's verdict: where the next pass runs past the cap, and a stop
+ * prints the go for it (D-429 item 7).
+ */
+export function laneAtCapForReviewer(wip, cap) {
+  if (wip === null || wip === undefined) return false;
+  const parsed = parseReviewLog(extractReviewLogLines(wip).lines);
+  if (!parsed.ok || parsed.passCount < cap) return false;
+  return parsed.findings.some((finding) => !finding.resolved && !finding.deferredByOwner && finding.waitingFor === 'reviewer');
+}
+
+/**
+ * The choices each stop prints, each with its exact go (D-425 item 6). At the
+ * cap with a finding waiting for the reviewer (`atCap`), the go for one pass
+ * past it comes first (D-429 item 7).
+ */
+function dispatchChoices(kind, commands, { reviewerNamed, atCap = false }) {
+  const pastCapGo = `one more pass past the cap, in one go: \`${commands.pastCap()}\``;
   switch (kind) {
     case 'builder-question':
       return [
+        // No relay command here: no mark waits for the reviewer.
+        ...(atCap ? [pastCapGo] : []),
         `answer its question, one turn and a stop: \`${commands.answer()}\``,
         `answer, then let the relay follow a new mark: \`${commands.answerWithRelay()}\``,
       ];
     case 'ready':
-      return [
-        `relay the round it marked: \`${commands.relay()}\``,
-        `or answer first: \`${commands.answer()}\``,
-      ];
+      // At the cap a relay run without the flag would stop at once.
+      return atCap
+        ? [
+          pastCapGo,
+          `or relay the round it marked yourself, for that one pass, in your own terminal until it ends: \`${commands.relay(['--past-cap'])}\``,
+          `or answer first: \`${commands.answer()}\``,
+        ]
+        : [
+          `relay the round it marked: \`${commands.relay()}\``,
+          `or answer first: \`${commands.answer()}\``,
+        ];
     case 'refusal':
       return [
         `answer with a change of approach: \`${commands.answer()}\``,
@@ -825,8 +883,11 @@ function dispatchChoices(kind, commands, { reviewerNamed }) {
     case 'clean':
       return [`close the lane: \`${commands.close()}\``, `or answer: \`${commands.answer()}\``];
     case 'cap':
+      // The relay stopped at the cap after a mark, so its own --past-cap run
+      // still works there; the dispatched go comes first (D-429 item 7).
       return [
-        `one more pass past the cap: \`${commands.relay(['--past-cap'])}\``,
+        pastCapGo,
+        `or run the relay yourself for that pass, in your own terminal until it ends: \`${commands.relay(['--past-cap'])}\``,
         `defer findings: \`${commands.answer()}\` with the deferral in your words, for an owner line`,
         'leave the lane open',
       ];
@@ -972,6 +1033,9 @@ async function finishRun(ctx, stop, reported) {
   // A lane its close go's turn closed, whatever the stop: no choice continues it.
   const closed = stop.details.closed ?? null;
   const reportedAll = [...(run.reported_denials ?? []), ...reported, ...(stop.details.reported ?? [])];
+  // At the cap with a finding waiting for the reviewer, the stop prints the
+  // go for one pass past it (D-429 item 7).
+  const atCap = closed ? false : laneAtCapForReviewer(wip, await readRoundCap(rootDir));
   const text = renderDispatchStop({
     runId,
     laneId,
@@ -981,7 +1045,7 @@ async function finishRun(ctx, stop, reported) {
     denials: stop.details.denials ?? [],
     reported: reportedAll,
     wip,
-    choices: closed ? [] : stop.details.choices ?? dispatchChoices(stop.kind, ctx.commands, { reviewerNamed: Boolean(ctx.go.options.reviewer) }),
+    choices: closed ? [] : stop.details.choices ?? dispatchChoices(stop.kind, ctx.commands, { reviewerNamed: Boolean(ctx.go.options.reviewer), atCap }),
     conversationId: ctx.conversationId,
     note: closed?.note ?? null,
     laneClosed: Boolean(closed),
@@ -1050,7 +1114,7 @@ async function ownerTextTurn(ctx) {
   if (!expected || actual !== expected) {
     throw new DispatchStop('refused', `the run's copy of the ${first ? 'prompt' : 'owner\'s text'} has SHA-256 ${actual}, not the ${expected ?? '(none)'} its go recorded, so it changed after the go and nothing was sent to the builder. Give the go again.`); // D-424 item 2
   }
-  const input = first ? raw : answerFrame({ text: raw.toString('utf8'), close: go.kind === 'close' });
+  const input = first ? raw : answerFrame({ text: raw.toString('utf8'), close: go.kind === 'close', pastCap: Boolean(go.options.past_cap) });
   const laneDir = laneDirOf(rootDir, laneId);
   const lanesBefore = await activeLaneIds(rootDir);
   const markBefore = await readReadyMark(laneDir).catch(() => null);
@@ -1242,6 +1306,8 @@ async function relayAfterTurn(ctx, outcome) {
       mode: go.options.mode,
       builderEffort: go.options.builder_effort ?? null,
       ceiling: go.ceiling,
+      // A past-cap go: the relay runs the one pass its ceiling names (D-429 item 5).
+      pastCap: Boolean(go.options.past_cap),
       laneLock: ctx.locks.lane,
       conversationLock: ctx.locks.conversation,
       // The relay's stops name the run's recovery: a terminal relay's own

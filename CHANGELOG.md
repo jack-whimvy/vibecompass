@@ -5,6 +5,47 @@ VibeCompass project's own decision log, which is private, not in your
 project's log. From 0.18.0 on, entries state each rule without a number, as the
 package's installed text, command output, and help do.
 
+## Unreleased
+
+- **One go for a pass past the cap (dispatch).** `dispatch answer` takes
+  `--past-cap` with a reviewer: once a dispatched lane has run the cap's
+  passes, that one go covers one pass past it. Its turn carries your text and
+  a fixed line saying the go is for one pass past the cap; the builder answers
+  any finding that waits for it and runs `ready-for-review`, again even over a
+  mark that still stands, and the relay inside the run then runs exactly one
+  pass, with the `another round` owner line `review-relay --past-cap` writes,
+  and the builder's answer to it, and stops: clean, or at the cap again. A
+  turn that ends without a new mark runs no pass. Below the cap the go is
+  refused with nothing recorded, as `review-relay --past-cap` is, and so is
+  the flag with no reviewer, with `--close`, or on `dispatch start`. The go's
+  record keeps the flag, and the run's line and the note's `Go:` line say
+  `one pass past the cap` where an ordinary go names its ceiling. Before this,
+  a dispatched lane at the cap needed a go to mark the round and then your own
+  `review-relay --past-cap` run in a terminal.
+- **Stops at the cap print that go.** When a dispatched lane has run the cap's
+  passes and a finding waits for the reviewer, a stop prints the past-cap go
+  first: the cap stop, which still also prints the relay's own `--past-cap`
+  command, since a mark waits there; a builder's turn that ended without a new
+  mark; and a marked round whose go named no reviewer, where the relay command
+  now carries `--past-cap` instead of one that would stop at the cap at once.
+  Below the cap, and with nothing waiting for the reviewer, every stop reads
+  as before, and a relay run in a terminal keeps its own stops.
+- **Role text.** The builder's workflow says what a past-cap go's turn asks of
+  it (the rule at the cap itself is unchanged: stop and report, and never ask
+  for the pass), and the project manager's workflow lists the flag with the
+  answer go and among the owner's choices at the cap. A root's next
+  `refresh-workflow --dry-run`, then `--apply`, changes `context.md` and
+  `workflows/project-manager.md` accordingly.
+- **The suite passes inside a relayed builder turn.** A relayed turn's
+  environment rewrites every push URL so that no push leaves the turn, which
+  failed `start-session`'s upstream tests, whose setups pushed to local bare
+  repositories, and the relay loop test, which expected only the relay's own
+  six rewrites. Those setups no longer push (the bare repository fetches from
+  the test's clone), the loop test counts the relay's rewrites on top of the
+  environment's, and one test file runs both under the exact environment a
+  relayed turn gets. Test-only: the push block and every builder turn's
+  environment are unchanged.
+
 ## 0.20.1 - 2026-12-04
 
 A dispatch patch: a per-run reasoning effort for the relay's reviewer and a

@@ -644,7 +644,8 @@ export function renderGoLines({ record, relayRuns = [], formatTime }) {
   const entries = [];
   for (const go of record.gos) {
     const parts = [`mode ${go.options.mode}`];
-    if (go.options.reviewer) parts.push(`reviewer ${go.options.reviewer}${go.options.reviewer_model ? ` (${go.options.reviewer_model}${go.options.reviewer_effort ? `, effort ${go.options.reviewer_effort}` : ''})` : ''}, ceiling ${go.ceiling}`);
+    // A go for one pass past the cap says so where an ordinary go names its ceiling (D-429 item 6).
+    if (go.options.reviewer) parts.push(`reviewer ${go.options.reviewer}${go.options.reviewer_model ? ` (${go.options.reviewer_model}${go.options.reviewer_effort ? `, effort ${go.options.reviewer_effort}` : ''})` : ''}, ${go.options.past_cap ? 'one pass past the cap' : `ceiling ${go.ceiling}`}`);
     // The levels a go named or took from the lane start (D-427 item 5).
     if (go.options.builder_effort) parts.push(`builder effort ${go.options.builder_effort}`);
     if (go.options.allow?.length) parts.push(`allowing ${go.options.allow.join(', ')}`);

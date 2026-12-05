@@ -539,17 +539,24 @@ export function checkDispatchBuilderVersion({ version, minimum = DISPATCH_BUILDE
   return { ok: true, newer, message: newer ? `Claude Code ${version} is newer than the newest version checked with the dispatch (${newestChecked}); it runs, and each turn's init is checked.` : null };
 }
 
+/** The fixed line a past-cap go's turn carries after the owner's text (D-429 item 3). */
+export const PAST_CAP_FRAME_LINE = 'This is the owner\'s go for one review pass past the cap: the lane has run the cap\'s passes, and this go covers one more. Answer any finding that still waits for you, then run ready-for-review, again even if your last mark still stands; the relay then runs that one pass. If you need the owner instead, stop with your question and don\'t mark.';
+
 /**
  * The answer turn's input (D-425 item 6): the package's fixed frame around
  * the owner's text, and for a close go a fixed line that this turn may close
- * the lane. The project manager's own words never go into a builder turn.
+ * the lane. A go for one pass past the review cap gets a fixed line of its
+ * own (D-429 item 3): the builder answers what waits for it and marks, again
+ * even over a mark that still stands, since the relay follows only a new
+ * mark. The project manager's own words never go into a builder turn.
  */
-export function answerFrame({ text, close = false }) {
+export function answerFrame({ text, close = false, pastCap = false }) {
   return [
     'The owner answers:',
     '',
     String(text),
     ...(close ? ['', 'This is the owner\'s close go: in this turn you may close the lane with close-session, as you would close a lane you run by hand. No other dispatched turn may close it.'] : []),
+    ...(pastCap ? ['', PAST_CAP_FRAME_LINE] : []),
   ].join('\n');
 }
 

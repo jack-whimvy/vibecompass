@@ -7,7 +7,7 @@ import test from 'node:test';
 import { runCli } from '../cli.js';
 import { readDispatchRecord, readRunHistory, renderGoLines, saveDispatchRecord } from '../dispatch-state.js';
 import { runDispatchGo, runDispatchedRun } from '../dispatch.js';
-import { cliSpelling, matchesDenyRule } from '../relay-adapters.js';
+import { PAST_CAP_FRAME_LINE, cliSpelling, matchesDenyRule } from '../relay-adapters.js';
 import { CLI_PATH, captureIo, createWorkspace, installStandins } from './fixtures/relay-fixtures.js';
 
 // D-424 item 10 and D-425 item 14: the dispatch's tests, with scripted
@@ -29,8 +29,8 @@ function markReady(conversationId) {
   return { type: 'mark-ready', paths: ['app:src/index.js'], ...(conversationId !== undefined ? { conversationId } : {}) };
 }
 
-async function setup(t, { claude = {}, codex = {}, laneId = 'disp-lane' } = {}) {
-  const ws = await createWorkspace(t, { review: ['check: block'], prefix: 'vibecompass-dispatch-' });
+async function setup(t, { claude = {}, codex = {}, laneId = 'disp-lane', review = ['check: block'] } = {}) {
+  const ws = await createWorkspace(t, { review, prefix: 'vibecompass-dispatch-' });
   const lane = { laneId, laneDir: path.join(ws.rootDir, 'sessions', 'active', laneId) };
   const standin = await installStandins(t, ws, lane, { codex: { version: '0.171.0', reviewTurns: [], ...codex }, claude: { version: '2.1.330', ...claude } });
   const home = path.join(ws.tempDir, 'home');
@@ -99,6 +99,7 @@ test('a lane start: the go is recorded first, the first turn opens the lane and 
   assert.match(stopped.out, /stopped: the builder's turn ended without a new ready-for-review mark\./);
   assert.match(stopped.out, /The builder's last message:\nWhich branch should I start from\?/);
   assert.match(stopped.out, /answer its question, one turn and a stop: `.+ dispatch answer --root .+ --session disp-lane --text '<your answer>'`/);
+  assert.doesNotMatch(stopped.out, /--past-cap/, 'a stop below the cap offers no pass past it');
 
   // The go was on disk before the turn ran, with the conversation it came from.
   const seen = JSON.parse(await readFile(copy, 'utf8'));
@@ -1573,4 +1574,245 @@ test('the wait exits 1 only when it has no recorded stop to print: a run whose p
   const timedOut = await s.cli(['dispatch', 'wait', live.id, '--root', s.ws.rootDir, '--timeout', '0.01']);
   assert.equal(timedOut.code, 2, timedOut.out);
   assert.match(timedOut.out, /the wait stopped at its --timeout/);
+});
+
+// PM15 (D-429): one pass past the cap through the dispatch, in one go.
+
+const CAP_OF_ONE = ['check: block', 'round_cap: 1'];
+const CONFIRM_R11_AND_A_NIT = { read: 'response 1 and the fix', verdicts: [{ id: 'R1.1', status: 'confirmed', severity: 'P2', reason: 'fixed', evidence: [] }], findings: [{ severity: 'P3', finding: 'the comment above the answer is stale', evidence: ['src/index.js:1'] }], summary: 'One nit.' };
+const PAST_CAP_ARGS = ['--past-cap', '--reviewer', 'codex', '--reviewer-model', 'gpt-test'];
+const PAST_CAP_GO = /^- one more pass past the cap, in one go: `.+ dispatch answer --root .+ --session disp-lane --text '<your answer>' --past-cap --reviewer codex --reviewer-model gpt-test`$/m;
+
+function choicesOf(text) {
+  return text.slice(text.indexOf('Choices:')).split('\n').filter((line) => line.startsWith('- '));
+}
+
+function reviewCalls(s) {
+  return s.standin.calls().then((calls) => calls.filter((call) => call.kind === 'review').length);
+}
+
+function answerR11WithoutMark(ws) {
+  return respondR11(ws).filter((action) => action.type !== 'mark-ready');
+}
+
+function respondR21() {
+  return [
+    { type: 'append-review-log', lines: ['- response 2 | 2026-11-29 22:30 -08:00 | Claude Opus 5.5', '  - R2.1 | P3 | accepted | removed the comment'] },
+    { type: 'mark-ready' },
+  ];
+}
+
+/**
+ * A lane started with a reviewer in a root whose cap is 1: the first turn
+ * marks, pass 1 opens R1.1, and the relayed builder turn is `relayed`; then
+ * the `later` builder turns and the `reviews` after pass 1, in order.
+ */
+async function laneAtCapOfOne(t, { relayed, later = () => [], reviews = [] }) {
+  const s = await setup(t, { review: CAP_OF_ONE });
+  await s.standin.setScenario({
+    codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING, threadId: 'thread-c' }, ...reviews] },
+    claude: { version: '2.1.330', builderTurns: [
+      { hooksBefore: 3, actions: [startLane(s.ws, s.laneId), setHandoff('The answer is ready.'), markReady()], lastText: 'Marked.' },
+      relayed(s.ws),
+      ...later(s.ws),
+    ] },
+  });
+  const runId = s.runIdOf(await s.start(['--reviewer', 'codex', '--reviewer-model', 'gpt-test']));
+  const stop = await s.wait(runId);
+  return { s, runId, stop };
+}
+
+test('a builder\'s stop at the cap prints the go for one pass past it; that go\'s turn carries the fixed line, a turn without a new mark runs no pass, and a turn that marks gets one pass past the cap with its owner line, the builder\'s answer to it, and the cap stop again', async (t) => {
+  const { s, stop } = await laneAtCapOfOne(t, {
+    relayed: (ws) => ({ actions: answerR11WithoutMark(ws), lastText: 'R1.1 waits for the reviewer; the next pass runs past the cap.' }),
+    later: () => [
+      { actions: [], lastText: 'Should R1.1 be deferred instead?' },
+      { actions: [markReady()], lastText: 'Marked for the pass past the cap.' },
+      { actions: respondR21() },
+    ],
+    reviews: [{ answer: CONFIRM_R11_AND_A_NIT }],
+  });
+  // The builder answered pass 1 at the cap and didn't mark: the stop prints
+  // the go first, and no relay command, since no mark waits.
+  assert.match(stop.out, /stopped: the relay stopped: the builder's turn ended without a new ready-for-review mark\./);
+  const stopChoices = choicesOf(stop.out);
+  assert.match(stopChoices[0], PAST_CAP_GO);
+  assert.match(stopChoices[1], /^- answer its question, one turn and a stop: /);
+  assert.ok(stopChoices.every((choice) => !/ review-relay /.test(choice)), stop.out);
+
+  // A past-cap go whose turn ends without a new mark: a question, no pass, and the go printed again.
+  const unmarked = await s.wait(s.runIdOf(await s.answer('One more pass past the cap.', PAST_CAP_ARGS)));
+  assert.match(unmarked.out, /stopped: the builder's turn ended without a new ready-for-review mark\./);
+  assert.match(unmarked.out, /The builder's last message:\nShould R1\.1 be deferred instead\?/);
+  assert.match(choicesOf(unmarked.out)[0], PAST_CAP_GO);
+  assert.equal(await reviewCalls(s), 1, 'no pass ran');
+
+  // The same go again, and this turn marks: one pass past the cap.
+  const given = await s.answer('One more pass past the cap.', PAST_CAP_ARGS, { env: { ...s.standin.env, CLAUDE_CODE_SESSION_ID: PM_CONVERSATION } });
+  const pastRun = s.runIdOf(given);
+  assert.match(given.out, new RegExp(`^Dispatched run ${pastRun} on lane disp-lane: answer, mode auto, reviewer Codex \\(gpt-test\\), one pass past the cap, text sha256 [0-9a-f]{64}, from conversation ${PM_CONVERSATION}\\.$`, 'm'));
+  const pastStop = await s.wait(pastRun);
+  assert.equal(pastStop.code, 0, pastStop.out);
+  assert.match(pastStop.out, /stopped: the relay stopped: the lane has run 2 passes against a cap of 1: the next pass runs past the cap\./);
+  // The cap stop after a mark: the go first, then the relay's own command, which works there because a mark waits.
+  const capChoices = choicesOf(pastStop.out);
+  assert.match(capChoices[0], PAST_CAP_GO);
+  assert.match(capChoices[1], /^- or run the relay yourself for that pass, in your own terminal until it ends: `.+ review-relay --root .+ --session disp-lane --reviewer codex --reviewer-model gpt-test --builder-mode auto --conversation-closed --past-cap`$/);
+  assert.match(capChoices[2], /^- defer findings: /);
+  assert.equal(capChoices[3], '- leave the lane open');
+
+  const builders = (await s.standin.calls()).filter((call) => call.kind === 'builder');
+  assert.equal(builders.length, 5);
+  assert.equal(builders[3].prompt, `The owner answers:\n\nOne more pass past the cap.\n\n${PAST_CAP_FRAME_LINE}`, 'the fixed line follows the owner\'s text');
+  assert.equal(builders[2].prompt, builders[3].prompt);
+  assert.equal(builders[3].relayTurn, false);
+  assert.match(builders[4].prompt, /^address review disp-lane\n\nThe review relay recorded pass 2 /, 'the builder answers the pass past the cap in the loop');
+  assert.equal(builders[4].relayTurn, true);
+  assert.equal(await reviewCalls(s), 2, 'exactly one pass past the cap');
+
+  // The pass, and the owner line the relay writes in the same write, in its own --past-cap words.
+  const wip = await readFile(path.join(s.lane.laneDir, 'wip.md'), 'utf8');
+  const written = /^- owner \| .+ \| the owner \| another round \| the owner ran the relay for one pass past the cap \(relay write ([0-9a-f]{12})\)\n- pass 2 \| .+ \| Codex 0\.171\.0 \(gpt-test requested\) via the relay \| relay write ([0-9a-f]{12}), round [0-9a-f]{12}; /m.exec(wip);
+  assert.ok(written, wip);
+  assert.equal(written[1], written[2], 'the owner line names the pass\'s own write');
+  assert.equal(wip.split('\n').filter((line) => line.startsWith('- owner |')).length, 1);
+
+  // The record: the flag among the go's options, the pass it covers as its
+  // ceiling, and the relay's go inside the run as its own --past-cap go.
+  const record = await s.record();
+  const go = record.gos.at(-1);
+  assert.equal(go.kind, 'answer');
+  assert.equal(go.options.past_cap, true);
+  assert.equal(go.ceiling, 2, 'the pass the go covers');
+  assert.equal('past_cap' in record.gos[0].options, false, 'an ordinary go records no flag');
+  assert.equal(record.gos[0].ceiling, 1);
+  const relay = JSON.parse(await readFile(path.join(s.lane.laneDir, 'relay.json'), 'utf8'));
+  assert.equal(relay.run.go.kind, 'past-cap');
+  assert.equal(relay.run.go.ceiling, 2);
+  assert.equal(relay.run.go.dispatch_run, pastRun);
+  const goLines = renderGoLines({ record, formatTime: () => 'T' });
+  assert.match(goLines.at(-1), new RegExp(`^Go: T — answer, run ${pastRun}: mode auto; reviewer codex \\(gpt-test\\), one pass past the cap; text sha256 [0-9a-f]{64}; conversation ${PM_CONVERSATION}$`));
+  assert.match(goLines[0], /^Go: T — lane start, run [0-9a-f]{12}: mode auto; reviewer codex \(gpt-test\), ceiling 1; /);
+  const check = await s.cli(['review-check', '--root', s.ws.rootDir, '--session', s.laneId]);
+  assert.match(check.out, /2 against a cap of 1, 1 past it/);
+});
+
+test('the cap stop after a mark: an ordinary answer with a reviewer still stops at the cap, and the past-cap go, whose turn marks the unchanged round again, gets the pass', async (t) => {
+  const { s, stop } = await laneAtCapOfOne(t, {
+    relayed: (ws) => ({ actions: respondR11(ws) }),
+    later: () => [
+      { actions: [markReady()], lastText: 'Marked again.' },
+      { actions: [markReady()], lastText: 'Marked again for the pass past the cap.' },
+    ],
+    reviews: [{ answer: CONFIRM_R11 }],
+  });
+  assert.match(stop.out, /stopped: the relay stopped: the lane has run 1 pass against a cap of 1: the next pass runs past the cap\./);
+  const capChoices = choicesOf(stop.out);
+  assert.match(capChoices[0], PAST_CAP_GO);
+  assert.match(capChoices[1], /^- or run the relay yourself for that pass, in your own terminal until it ends: `.+ review-relay --root .+ --past-cap`$/);
+  const readMark = async () => JSON.parse(await readFile(path.join(s.lane.laneDir, 'ready.json'), 'utf8'));
+  const waiting = await readMark();
+
+  // An ordinary answer with a reviewer: its turn marks again, and the relay stops at the cap as before, with no pass.
+  const ordinary = await s.wait(s.runIdOf(await s.answer('Go on.', ['--reviewer', 'codex', '--reviewer-model', 'gpt-test'])));
+  assert.match(ordinary.out, /stopped: the relay stopped: the lane has run 1 pass against a cap of 1: the next pass runs past the cap\./);
+  assert.equal(await reviewCalls(s), 1, 'an ordinary go runs no pass past the cap');
+  assert.equal((await s.record()).gos.at(-1).ceiling, 1);
+
+  // The past-cap go: the turn always runs, the builder marks the unchanged round again, and the relay follows that new mark.
+  const pastStop = await s.wait(s.runIdOf(await s.answer('One more pass.', PAST_CAP_ARGS)));
+  assert.match(pastStop.out, /stopped: the relay stopped: pass 2 is clean: nothing is open or waiting\./);
+  assert.doesNotMatch(pastStop.out, /--past-cap/, 'nothing waits for the reviewer, so no stop offers the go');
+  const marked = await readMark();
+  assert.equal(marked.round_id, waiting.round_id, 'unchanged work keeps its round id');
+  assert.notEqual(marked.marked_at, waiting.marked_at, 'and the mark made again is a new mark');
+  assert.equal(await reviewCalls(s), 2);
+  const builders = (await s.standin.calls()).filter((call) => call.kind === 'builder');
+  assert.equal(builders.length, 4, 'the past-cap go ran its builder turn though a mark already waited');
+  assert.equal(builders[3].prompt, `The owner answers:\n\nOne more pass.\n\n${PAST_CAP_FRAME_LINE}`);
+  assert.equal(builders[2].prompt, 'The owner answers:\n\nGo on.', 'an ordinary answer carries no such line');
+  const wip = await readFile(path.join(s.lane.laneDir, 'wip.md'), 'utf8');
+  assert.match(wip, /^- owner \| .+ \| the owner \| another round \| the owner ran the relay for one pass past the cap \(relay write [0-9a-f]{12}\)\n- pass 2 \| .+ \| no findings$/m);
+});
+
+test('the past-cap go\'s checks refuse with nothing recorded or started: on a lane start, with a close go, with no reviewer, below the cap, over a review log that doesn\'t parse, and on a lane that isn\'t open', async (t) => {
+  const { s } = await laneToCleanPass(t);
+  const before = await s.record();
+  const refused = async (run, pattern) => {
+    const result = await run();
+    assert.ok(result.error, result.out);
+    assert.match(result.error.message, pattern);
+    assert.deepEqual(await s.record(), before, 'nothing was recorded');
+  };
+  await refused(() => s.start(['--past-cap']), /^dispatch start takes no --past-cap\.$/);
+  await refused(() => s.answer('One more.', ['--past-cap']), /^--past-cap needs a reviewer in the same go: /);
+  await refused(() => s.answer('One more.', ['--past-cap', '--close']), /^--past-cap and --close go in different gos: /);
+  await refused(() => s.answer('One more.', PAST_CAP_ARGS), /^dispatch answer --past-cap is refused: lane disp-lane has run 2 of 3 passes, below the cap\. Give the go without --past-cap\. Nothing was recorded or started\.$/);
+  const wipPath = path.join(s.lane.laneDir, 'wip.md');
+  const wip = await readFile(wipPath, 'utf8');
+  await writeFile(wipPath, `${wip.replace(/\n*$/, '\n')}this line is not a record\n`, 'utf8');
+  await refused(() => s.answer('One more.', PAST_CAP_ARGS), /^dispatch answer --past-cap is refused: lane disp-lane's review log is malformed at wip\.md line \d+ /);
+  await writeFile(wipPath, wip, 'utf8');
+  assert.equal((await s.standin.calls()).filter((call) => call.kind === 'builder').length, 2, 'no turn was started');
+
+  // A lane start whose first turn opened no lane: the lane has run no pass.
+  const u = await setup(t);
+  await u.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [], lastText: 'Which lane should I open?' }] } });
+  await u.wait(u.runIdOf(await u.start()));
+  const unopened = await u.answer('One more.', PAST_CAP_ARGS);
+  assert.match(unopened.error?.message ?? '', /^dispatch answer --past-cap is refused: lane disp-lane isn't open, so it has run no pass\. Nothing was recorded or started\.$/);
+  assert.equal((await u.record()).gos.length, 1);
+});
+
+test('a cap raised after a past-cap go leaves the lane below it: the relay inside the run refuses, and no pass runs', async (t) => {
+  const { s } = await laneAtCapOfOne(t, {
+    relayed: (ws) => ({ actions: answerR11WithoutMark(ws), lastText: 'At the cap.' }),
+    later: (ws) => [{ actions: [{ type: 'run', command: 'node', args: [CLI_PATH, 'review-settings', '--root', ws.rootDir, '--round-cap', '3'], cwd: ws.tempDir }, markReady()], lastText: 'Marked.' }],
+  });
+  const stop = await s.wait(s.runIdOf(await s.answer('One more pass.', PAST_CAP_ARGS)));
+  assert.match(stop.out, /stopped: the relay stopped: the go was for one pass past the cap, and lane disp-lane has run 1 of 3 passes, below the cap as it is now\. No pass ran; give the go again without --past-cap\./);
+  assert.doesNotMatch(choicesOf(stop.out).join('\n'), /--past-cap/, 'below the cap no stop offers the go');
+  assert.equal(await reviewCalls(s), 1);
+  assert.doesNotMatch(await readFile(path.join(s.lane.laneDir, 'wip.md'), 'utf8'), /another round/);
+  const settings = (await s.standin.calls()).find((call) => call.action === 'run' && call.argv[1] === 'review-settings');
+  assert.equal(settings.status, 0, settings.stderr);
+});
+
+test('a marked round when the go named no reviewer: at the cap with a finding waiting for the reviewer the stop prints the past-cap go and the relay command with --past-cap; below the cap, or with the finding waiting for the builder, no stop offers it', async (t) => {
+  const { s } = await laneAtCapOfOne(t, {
+    relayed: (ws) => ({ actions: answerR11WithoutMark(ws), lastText: 'At the cap.' }),
+    later: () => [{ actions: [markReady()], lastText: 'Marked.' }],
+  });
+  const stop = await s.wait(s.runIdOf(await s.answer('Mark the round.')));
+  assert.match(stop.out, /stopped: the builder marked round [0-9a-f]{12} ready for review, and the go named no reviewer\./);
+  const choices = choicesOf(stop.out);
+  assert.match(choices[0], /^- one more pass past the cap, in one go: `.+ dispatch answer --root .+ --session disp-lane --text '<your answer>' --past-cap --reviewer codex --reviewer-model <model>`$/);
+  assert.match(choices[1], /^- or relay the round it marked yourself, for that one pass, in your own terminal until it ends: `.+ review-relay --root .+ --session disp-lane --reviewer codex --reviewer-model <model> --builder-mode auto --conversation-closed --past-cap`$/);
+  assert.match(choices[2], /^- or answer first: /);
+  assert.equal(choices.length, 3);
+
+  // Below the cap, a marked round with no reviewer prints the plain relay command.
+  const u = await setup(t);
+  await u.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(u.ws, u.laneId), setHandoff('The answer is ready.'), markReady()], lastText: 'Marked.' }] } });
+  const below = await u.wait(u.runIdOf(await u.start()));
+  assert.match(choicesOf(below.out)[0], /^- relay the round it marked: `.+ review-relay --root .+ --conversation-closed`$/);
+  assert.doesNotMatch(below.out, /--past-cap/);
+
+  // At the cap with the finding still waiting for the builder, the builder's stop offers no pass.
+  const { stop: unanswered } = await laneAtCapOfOne(t, { relayed: () => ({ actions: [], lastText: 'I need the owner first.' }) });
+  assert.match(unanswered.out, /without a response line for pass 1; R1\.1 still waits for the builder/);
+  assert.doesNotMatch(unanswered.out, /--past-cap/);
+});
+
+test('the help and the role text name the past-cap go, with no decision number', async (t) => {
+  const s = await setup(t);
+  const help = (await s.cli(['--help'])).out;
+  assert.match(help, /vibecompass dispatch answer --session <lane-id> --text <owner's words> \[--reviewer codex --reviewer-model <model> \[--reviewer-effort <level>\] \[--past-cap\] \| --close\]/);
+  assert.match(help, /^ {2}--past-cap {27}answer, with a reviewer: once the lane has reached the cap, a go for one pass past it\./m);
+  const context = await readFile(path.join(s.ws.rootDir, 'context.md'), 'utf8');
+  const manager = await readFile(path.join(s.ws.rootDir, 'workflows', 'project-manager.md'), 'utf8');
+  assert.match(context, /At the round cap you still stop and report; the owner's go for one pass past the cap says so in its turn, and in that turn you answer any finding that waits for you and run `ready-for-review`, again even if your last mark still stands, so the relay runs that one pass\./);
+  assert.match(manager, /With a reviewer and `--past-cap`, once the lane has run the cap's passes, it is the go for one pass past the cap: /);
+  assert.match(manager, /In a dispatched lane, another round is one go, `dispatch answer --past-cap` with a reviewer, which a stop at the cap prints/);
+  assert.doesNotMatch(PAST_CAP_FRAME_LINE + context + manager, /\bD-\d{3}\b/);
 });

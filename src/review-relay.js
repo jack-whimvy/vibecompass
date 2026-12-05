@@ -531,6 +531,15 @@ export async function runReviewRelay(options = {}, deps = {}) {
       }
       reviewerEffort = recorded;
       commandSpec.reviewerEffort = recorded;
+    } else if (dispatch?.pastCap) {
+      // The dispatched go for one pass past the cap (D-429 item 5): the pass
+      // its go recorded as its ceiling, run as this relay's own --past-cap
+      // go is. A cap raised since the go leaves the lane below it, and the
+      // relay refuses as its own flag does.
+      if (parsedAtGo.passCount < cap) {
+        throw new RelayStop('refused', `the go was for one pass past the cap, and lane ${laneId} has run ${parsedAtGo.passCount} of ${cap} passes, below the cap as it is now. No pass ran; give the go again without --past-cap.`); // D-429 item 5
+      }
+      go = { at: new Date().toISOString(), mode, kind: 'past-cap', ceiling: dispatch.ceiling ?? parsedAtGo.passCount + 1, pass_count_at_go: parsedAtGo.passCount, dispatch_run: dispatch.runId, dispatch_go: dispatch.goId, conversation: null, reviewer_effort: reviewerEffort };
     } else if (dispatch) {
       go = { at: new Date().toISOString(), mode, kind: 'normal', ceiling: dispatch.ceiling ?? cap, pass_count_at_go: parsedAtGo.passCount, dispatch_run: dispatch.runId, dispatch_go: dispatch.goId, conversation: null, reviewer_effort: reviewerEffort };
     } else if (options.pastCap) {
