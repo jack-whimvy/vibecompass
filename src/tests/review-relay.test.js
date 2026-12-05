@@ -225,7 +225,11 @@ test('the loop: a pass, the builder\'s fixed turn, and a resumed reviewer thread
   assert.match(builder.prompt, /^address review relay-lane\n\nThe review relay recorded pass 1/);
   assert.doesNotMatch(builder.prompt, /parser accepts/, 'no reviewer words reach the builder\'s prompt');
   assert.equal(builder.relayTurn, true);
-  assert.equal(builder.env.GIT_CONFIG_COUNT, '6');
+  // The relay adds its six push rewrites to whatever the environment it was
+  // started in already holds: none in an ordinary shell, and a relayed
+  // builder turn's own six when the suite runs inside one.
+  const inheritedGitConfig = Number.parseInt(s.standin.env.GIT_CONFIG_COUNT ?? '0', 10) || 0;
+  assert.equal(builder.env.GIT_CONFIG_COUNT, String(inheritedGitConfig + 6));
   assert.equal(builder.env.GH_TOKEN, null);
   assert.equal(builder.env.GITHUB_TOKEN, null);
   assert.match(builder.env.GH_CONFIG_DIR, /relay-turns\/gh-config-empty$/);

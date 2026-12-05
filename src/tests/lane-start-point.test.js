@@ -43,8 +43,33 @@ async function commit(repoDir, message) {
 }
 
 /**
- * A workspace with an initialized root, a bare `origin`, a `seed` clone that
- * pushes to it, and the bound repo `app`, cloned from origin on `main`.
+ * Publishes refs from the `seed` clone to its bare `origin` without a push:
+ * origin fetches each `<source>:<destination>` from the seed, and a refspec
+ * with an empty source (`:refs/heads/other`) deletes that ref there, as a
+ * push of it would. What start-session reads is origin's refs, however they
+ * got there. A relayed builder turn's environment rewrites every push URL so
+ * that no push leaves the turn (`builderTurnEnv`), and these setups run
+ * there too, so none of them pushes; nothing in the environment is changed
+ * or removed for them.
+ */
+function publish(seed, ...refspecs) {
+  const origin = git(seed, ['config', '--get', 'remote.origin.url']);
+  for (const refspec of refspecs) {
+    if (refspec.startsWith(':')) {
+      git(origin, ['update-ref', '-d', refspec.slice(1)]);
+    } else {
+      // No tags come along unless named, as with a push.
+      git(origin, ['fetch', '-q', '--no-tags', seed, refspec]);
+    }
+  }
+}
+
+const MAIN = 'refs/heads/main:refs/heads/main';
+
+/**
+ * A workspace with an initialized root, a bare `origin`, a `seed` clone whose
+ * commits are published to it, and the bound repo `app`, cloned from origin on
+ * `main`.
  */
 async function createWorkspace(prefix) {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), prefix));
@@ -66,7 +91,7 @@ async function createWorkspace(prefix) {
   configureUser(seed);
   git(seed, ['checkout', '-q', '-B', 'main']);
   const base = await commit(seed, 'base');
-  git(seed, ['push', '-q', 'origin', 'main']);
+  publish(seed, MAIN);
   const appDir = path.join(tempDir, 'app');
   git(tempDir, ['clone', '-q', origin, appDir]);
   configureUser(appDir);
@@ -74,9 +99,9 @@ async function createWorkspace(prefix) {
   return { tempDir, rootDir, origin, seed, appDir, base };
 }
 
-async function pushFromSeed(seed, message) {
+async function publishFromSeed(seed, message) {
   const tip = await commit(seed, message);
-  git(seed, ['push', '-q', 'origin', 'main']);
+  publish(seed, MAIN);
   return tip;
 }
 
@@ -135,7 +160,7 @@ test('a new lane branch starts at the upstream when local main is behind it and 
   }
   const { tempDir, rootDir, seed, appDir, base } = await createWorkspace('vibecompass-start-behind-');
   try {
-    const remoteTip = await pushFromSeed(seed, 'remote-only');
+    const remoteTip = await publishFromSeed(seed,'remote-only');
     assert.equal(git(appDir, ['rev-parse', 'origin/main']), base, 'the checkout has not fetched the new commit');
 
     const result = await startLane(tempDir);
@@ -168,7 +193,7 @@ test('a new lane branch starts at the upstream when local main is behind its fet
   }
   const { tempDir, seed, appDir, base } = await createWorkspace('vibecompass-start-fetched-');
   try {
-    const remoteTip = await pushFromSeed(seed, 'remote-only');
+    const remoteTip = await publishFromSeed(seed,'remote-only');
     git(appDir, ['fetch', '-q']);
 
     const result = await startLane(tempDir);
@@ -210,7 +235,7 @@ test('a new lane branch starts at local main when it has diverged from its upstr
   }
   const { tempDir, seed, appDir } = await createWorkspace('vibecompass-start-diverged-');
   try {
-    await pushFromSeed(seed, 'remote-only');
+    await publishFromSeed(seed,'remote-only');
     const localTip = await commit(appDir, 'local-only');
 
     const result = await startLane(tempDir);
@@ -261,9 +286,9 @@ test('a fetch that fails falls back to the upstream as last fetched and says the
   }
   const { tempDir, seed, appDir, base } = await createWorkspace('vibecompass-start-offline-');
   try {
-    const fetchedTip = await pushFromSeed(seed, 'fetched-earlier');
+    const fetchedTip = await publishFromSeed(seed,'fetched-earlier');
     git(appDir, ['fetch', '-q']);
-    await pushFromSeed(seed, 'never-fetched');
+    await publishFromSeed(seed,'never-fetched');
     git(appDir, ['remote', 'set-url', 'origin', path.join(tempDir, 'missing.git')]);
 
     const result = await startLane(tempDir);
@@ -346,7 +371,7 @@ test('an existing branch is reused as it is, and nothing is fetched for it', asy
   const { tempDir, seed, appDir, base } = await createWorkspace('vibecompass-start-reuse-');
   try {
     git(appDir, ['branch', 'lane-a']);
-    await pushFromSeed(seed, 'remote-only');
+    await publishFromSeed(seed,'remote-only');
 
     const result = await startLane(tempDir);
 
@@ -366,7 +391,7 @@ test('a lane without --branch fetches nothing', async (t) => {
   }
   const { tempDir, seed, appDir, base } = await createWorkspace('vibecompass-start-unbound-');
   try {
-    await pushFromSeed(seed, 'remote-only');
+    await publishFromSeed(seed,'remote-only');
     await startProjectSession({ cwd: tempDir, sessionId: 'lane-a', workingOn: 'W', repos: ['app'] });
     assert.equal(git(appDir, ['rev-parse', 'origin/main']), base);
   } finally {
@@ -383,16 +408,16 @@ test('the fetch moves only the upstream tracking ref: configured extra mappings,
   try {
     // A branch and a tag the checkout has, then deleted on the remote, so a
     // pruning fetch would remove the checkout's copies.
-    git(seed, ['push', '-q', 'origin', 'main:refs/heads/other']);
+    publish(seed, 'refs/heads/main:refs/heads/other');
     git(seed, ['tag', 'v1']);
-    git(seed, ['push', '-q', 'origin', 'v1']);
+    publish(seed, 'refs/tags/v1:refs/tags/v1');
     git(appDir, ['fetch', '-q', '--tags']);
-    git(seed, ['push', '-q', 'origin', ':refs/heads/other']);
-    git(seed, ['push', '-q', 'origin', ':refs/tags/v1']);
+    publish(seed, ':refs/heads/other');
+    publish(seed, ':refs/tags/v1');
     git(appDir, ['config', '--add', 'remote.origin.fetch', '+refs/heads/main:refs/heads/shadow']);
     git(appDir, ['config', 'fetch.prune', 'true']);
     git(appDir, ['config', 'fetch.pruneTags', 'true']);
-    const remoteTip = await pushFromSeed(seed, 'remote-only');
+    const remoteTip = await publishFromSeed(seed,'remote-only');
 
     await startLane(tempDir);
 
@@ -505,7 +530,7 @@ for (const target of ['refs/heads/shadow', 'refs/tags/v1']) {
         git(appDir, ['tag', 'v1']);
       }
       git(appDir, ['symbolic-ref', 'refs/remotes/origin/main', target]);
-      await pushFromSeed(seed, 'remote-only');
+      await publishFromSeed(seed,'remote-only');
 
       const result = await startLane(tempDir);
 
@@ -529,7 +554,7 @@ test('a configured commit-graph write is switched off for the fetch', async (t) 
   const { tempDir, seed, appDir } = await createWorkspace('vibecompass-start-graph-');
   try {
     git(appDir, ['config', 'fetch.writeCommitGraph', 'true']);
-    const remoteTip = await pushFromSeed(seed, 'remote-only');
+    const remoteTip = await publishFromSeed(seed,'remote-only');
 
     await startLane(tempDir);
 
@@ -572,11 +597,11 @@ test('a saved bundle URI is switched off for the fetch, and with git\'s own writ
   const { tempDir, seed, appDir } = await createWorkspace('vibecompass-start-bundle-');
   try {
     // Pruning bait: a branch and a tag the checkout has, then deleted on the remote.
-    git(seed, ['push', '-q', 'origin', 'main:refs/heads/other']);
+    publish(seed, 'refs/heads/main:refs/heads/other');
     git(seed, ['tag', 'v1']);
-    git(seed, ['push', '-q', 'origin', 'v1']);
+    publish(seed, 'refs/tags/v1:refs/tags/v1');
     git(appDir, ['fetch', '-q', '--tags']);
-    git(seed, ['push', '-q', 'origin', ':refs/heads/other', ':refs/tags/v1']);
+    publish(seed, ':refs/heads/other', ':refs/tags/v1');
     // A bundle list with the creationToken heuristic, as `git clone
     // --bundle-uri` saves it; its bundle carries a branch the remote doesn't have.
     git(seed, ['branch', 'side']);
@@ -588,9 +613,9 @@ test('a saved bundle URI is switched off for the fetch, and with git\'s own writ
       '[bundle]', '\tversion = 1', '\tmode = all', '\theuristic = creationToken',
       '[bundle "full"]', `\turi = file://${bundle}`, '\tcreationToken = 1', '',
     ].join('\n'), 'utf8');
-    git(seed, ['push', '-q', 'origin', 'main']);
+    publish(seed, MAIN);
     git(seed, ['tag', 'v2']);
-    git(seed, ['push', '-q', 'origin', 'v2']);
+    publish(seed, 'refs/tags/v2:refs/tags/v2');
     for (const [key, value] of [
       ['fetch.bundleURI', `file://${list}`],
       ['fetch.writeCommitGraph', 'true'],
@@ -646,9 +671,9 @@ test('on Windows start-session fetches nothing, compares with the upstream as la
   }
   const { tempDir, seed, appDir, base } = await createWorkspace('vibecompass-start-windows-');
   try {
-    const fetchedTip = await pushFromSeed(seed, 'fetched-earlier');
+    const fetchedTip = await publishFromSeed(seed,'fetched-earlier');
     git(appDir, ['fetch', '-q']);
-    await pushFromSeed(seed, 'never-fetched');
+    await publishFromSeed(seed,'never-fetched');
 
     const result = await startLane(tempDir, { upstreamFetchPlatform: 'win32' });
 
