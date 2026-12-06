@@ -35,11 +35,14 @@ package's installed text, command output, and help do.
   Below the cap, and with nothing waiting for the reviewer, every stop reads
   as before, and a relay run in a terminal keeps its own stops. Two
   corrections reach `review-relay --past-cap` in a terminal too, since both
-  run the same loop: when the cap is raised while the builder answers a pass
-  past it, the stop says the go is used up and offers an ordinary relay run,
-  instead of calling the next pass past the cap and printing `--past-cap`
-  again; and a past-cap run refuses, with no pass, when the log it reads for
-  the reviewer no longer holds the passes its go was recorded on.
+  run the same loop: when the cap is raised, while the builder answers a pass
+  past it, to more than the passes the lane has then run, the lane is below
+  the cap, so the stop says the go is used up and offers an ordinary relay
+  run, instead of calling the next pass past the cap and printing
+  `--past-cap` again (a cap raised to no more than the passes run leaves the
+  lane at the cap, and that stop is unchanged); and a past-cap run refuses,
+  with no pass, when the log it reads for the reviewer no longer holds the
+  passes its go was recorded on.
 - **Role text.** The builder's workflow says what a past-cap go's turn asks of
   it (the rule at the cap itself is unchanged: stop and report, and never ask
   for the pass), and the project manager's workflow lists the flag with the
