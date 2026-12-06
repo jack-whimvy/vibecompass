@@ -6,7 +6,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { runCli } from '../cli.js';
 import { readDispatchRecord, readRunHistory, renderGoLines, saveDispatchRecord } from '../dispatch-state.js';
-import { runDispatchGo, runDispatchedRun } from '../dispatch.js';
+import { runDispatchGo, runDispatchedRun, stopCommands } from '../dispatch.js';
 import { PAST_CAP_FRAME_LINE, cliSpelling, matchesDenyRule } from '../relay-adapters.js';
 import { CLI_PATH, captureIo, createWorkspace, installStandins } from './fixtures/relay-fixtures.js';
 
@@ -1802,6 +1802,80 @@ test('a marked round when the go named no reviewer: at the cap with a finding wa
   const { stop: unanswered } = await laneAtCapOfOne(t, { relayed: () => ({ actions: [], lastText: 'I need the owner first.' }) });
   assert.match(unanswered.out, /without a response line for pass 1; R1\.1 still waits for the builder/);
   assert.doesNotMatch(unanswered.out, /--past-cap/);
+});
+
+// Review pass 1's findings.
+
+const CLEAN_PASS = { read: 'the diff', verdicts: [], findings: [], summary: 'Clean.' };
+
+test('a past-cap go covers the one pass it named: a turn that puts back an older log, still at the cap, gets no pass, where the go\'s ceiling would have covered two (pass 1, R1.1)', async (t) => {
+  const { s } = await laneAtCapOfOne(t, {
+    relayed: (ws) => ({ actions: answerR11WithoutMark(ws), lastText: 'At the cap.' }),
+    later: () => [{ actions: [markReady()], lastText: 'Marked.' }, { actions: respondR21() }],
+    reviews: [{ answer: CONFIRM_R11_AND_A_NIT }],
+  });
+  const wipPath = path.join(s.lane.laneDir, 'wip.md');
+  const older = await readFile(wipPath, 'utf8');
+  assert.equal(older.split('\n').filter((line) => line.startsWith('- pass ')).length, 1, 'one pass, at a cap of 1');
+  // The first past-cap go: pass 2, the builder's answer, and the cap again.
+  const first = await s.wait(s.runIdOf(await s.answer('One more pass.', PAST_CAP_ARGS)));
+  assert.match(first.out, /the lane has run 2 passes against a cap of 1/);
+  assert.equal(await reviewCalls(s), 2);
+  // The second go is for pass 3. Its turn puts back the log as it stood with
+  // one pass, which is still at the cap, and marks.
+  await s.standin.setScenario({
+    codex: { version: '0.171.0', reviewTurns: [{ answer: CONFIRM_R11_AND_A_NIT }] },
+    claude: { version: '2.1.330', builderTurns: [{ actions: [{ type: 'write-file', path: wipPath, content: older }, markReady()], lastText: 'Marked.' }] },
+  });
+  const second = await s.answer('One more pass.', PAST_CAP_ARGS);
+  const secondRun = s.runIdOf(second);
+  assert.equal((await s.record()).gos.at(-1).ceiling, 3, 'the go names pass 3');
+  const stop = await s.wait(secondRun);
+  assert.match(stop.out, /stopped: the relay stopped: the go was for pass 3, one pass past the cap, and lane disp-lane's review log now holds 1 pass, not the 2 it held when the go was given\. No pass ran; give the go again\./);
+  assert.equal(await reviewCalls(s), 2, 'no reviewer was started');
+  assert.equal((await readFile(wipPath, 'utf8')).split('\n').filter((line) => line.startsWith('- pass ')).length, 1, 'and no pass was written');
+});
+
+test('the printed past-cap go carries the stopped run\'s reviewer effort, as the relay\'s command does (pass 1, R1.4)', () => {
+  const commands = (extra) => stopCommands({ cli: 'vibecompass', rootDir: '/tmp/root', laneId: 'disp-lane', reviewer: 'codex', reviewerModel: 'gpt-small', mode: 'auto', ...extra });
+  assert.equal(commands({ reviewerEffort: 'high' }).pastCap(), "vibecompass dispatch answer --root /tmp/root --session disp-lane --text '<your answer>' --past-cap --reviewer codex --reviewer-model gpt-small --reviewer-effort high");
+  assert.match(commands({ reviewerEffort: 'high' }).relay(['--past-cap']), / --reviewer-model gpt-small --reviewer-effort high /);
+  assert.equal(commands({}).pastCap(), "vibecompass dispatch answer --root /tmp/root --session disp-lane --text '<your answer>' --past-cap --reviewer codex --reviewer-model gpt-small", 'a run that named no level prints none');
+});
+
+test('a cap stop reads the lane as it is: with nothing waiting for the reviewer it offers the relay\'s command as before and not the go, and a cap raised while the builder answers the pass past it ends the go without calling the next pass past the cap (pass 1, R1.5)', async (t) => {
+  // A clean pass at the cap, then new work marked: a cap stop with no finding open.
+  const s = await setup(t, { review: CAP_OF_ONE });
+  await s.standin.setScenario({
+    codex: { version: '0.171.0', reviewTurns: [{ answer: CLEAN_PASS, threadId: 'thread-e' }] },
+    claude: { version: '2.1.330', builderTurns: [
+      { hooksBefore: 3, actions: [startLane(s.ws, s.laneId), setHandoff('The answer is ready.'), markReady()], lastText: 'Marked.' },
+      { actions: [{ type: 'write-file', path: path.join(s.ws.appDir, 'src', 'index.js'), content: 'export const answer = 44;\n' }, markReady()], lastText: 'Marked more work.' },
+    ] },
+  });
+  const clean = await s.wait(s.runIdOf(await s.start(['--reviewer', 'codex', '--reviewer-model', 'gpt-test'])));
+  assert.match(clean.out, /pass 1 is clean/);
+  const stop = await s.wait(s.runIdOf(await s.answer('Add the rest.', ['--reviewer', 'codex', '--reviewer-model', 'gpt-test'])));
+  assert.match(stop.out, /stopped: the relay stopped: the lane has run 1 pass against a cap of 1: the next pass runs past the cap\./);
+  const choices = choicesOf(stop.out);
+  assert.match(choices[0], /^- one more pass past the cap: `.+ review-relay --root .+ --past-cap`$/, 'as before the go existed');
+  assert.ok(choices.every((choice) => !/ dispatch answer .+ --past-cap/.test(choice)), stop.out);
+  assert.equal(choices.length, 3);
+
+  // A past-cap go whose pass leaves a finding; the builder answers it, the cap goes up to 5, and it marks.
+  const { s: u } = await laneAtCapOfOne(t, {
+    relayed: (ws) => ({ actions: answerR11WithoutMark(ws), lastText: 'At the cap.' }),
+    later: (ws) => [
+      { actions: [markReady()], lastText: 'Marked.' },
+      { actions: [respondR21()[0], { type: 'run', command: 'node', args: [CLI_PATH, 'review-settings', '--root', ws.rootDir, '--round-cap', '5'], cwd: ws.tempDir }, { type: 'mark-ready' }] },
+    ],
+    reviews: [{ answer: CONFIRM_R11_AND_A_NIT }],
+  });
+  const raised = await u.wait(u.runIdOf(await u.answer('One more pass.', PAST_CAP_ARGS)));
+  assert.match(raised.out, /stopped: the relay stopped: this run's go covered one pass past the cap as it then was, and the cap is now 5: the go is used up\./);
+  assert.doesNotMatch(raised.out, /the next pass runs past the cap/);
+  assert.doesNotMatch(choicesOf(raised.out).join('\n'), /--past-cap/, 'below the cap as it is now, no choice offers a pass past it');
+  assert.equal(await reviewCalls(u), 2);
 });
 
 test('the help and the role text name the past-cap go, with no decision number', async (t) => {

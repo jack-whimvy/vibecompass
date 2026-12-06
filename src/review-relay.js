@@ -539,7 +539,16 @@ export async function runReviewRelay(options = {}, deps = {}) {
       if (parsedAtGo.passCount < cap) {
         throw new RelayStop('refused', `the go was for one pass past the cap, and lane ${laneId} has run ${parsedAtGo.passCount} of ${cap} passes, below the cap as it is now. No pass ran; give the go again without --past-cap.`); // D-429 item 5
       }
-      go = { at: new Date().toISOString(), mode, kind: 'past-cap', ceiling: dispatch.ceiling ?? parsedAtGo.passCount + 1, pass_count_at_go: parsedAtGo.passCount, dispatch_run: dispatch.runId, dispatch_go: dispatch.goId, conversation: null, reviewer_effort: reviewerEffort };
+      // The go covers one pass by its number: the one after the passes the
+      // log held when the go was admitted. A log that holds another count
+      // now (the builder's turn rewrote it, or a pass was recorded since)
+      // would let the go's ceiling cover a pass it never named, or several,
+      // so the relay refuses instead (pass 1, R1.1).
+      const authorized = dispatch.ceiling ?? parsedAtGo.passCount + 1;
+      if (parsedAtGo.passCount !== authorized - 1) {
+        throw new RelayStop('refused', `the go was for pass ${authorized}, one pass past the cap, and lane ${laneId}'s review log now holds ${parsedAtGo.passCount} pass${parsedAtGo.passCount === 1 ? '' : 'es'}, not the ${authorized - 1} it held when the go was given. No pass ran; give the go again.`); // D-429 item 5, pass 1, R1.1
+      }
+      go = { at: new Date().toISOString(), mode, kind: 'past-cap', ceiling: authorized, pass_count_at_go: parsedAtGo.passCount, dispatch_run: dispatch.runId, dispatch_go: dispatch.goId, conversation: null, reviewer_effort: reviewerEffort };
     } else if (dispatch) {
       go = { at: new Date().toISOString(), mode, kind: 'normal', ceiling: dispatch.ceiling ?? cap, pass_count_at_go: parsedAtGo.passCount, dispatch_run: dispatch.runId, dispatch_go: dispatch.goId, conversation: null, reviewer_effort: reviewerEffort };
     } else if (options.pastCap) {
@@ -1001,9 +1010,15 @@ async function relayLoop(ctx) {
     // A pass on the mark's round: first the ceiling or the cap.
     const cap = await readRoundCap(rootDir);
     const limit = go.kind === 'past-cap' ? go.ceiling : Math.min(go.ceiling, cap);
-    if (parsed.passCount >= limit) {
-      if (go.kind !== 'past-cap' && parsed.passCount < cap) {
-        throw new RelayStop('ceiling', `this run's go covered ${go.ceiling} passes, and the cap is now ${cap}: the go is used up.`); // D-419 item 9
+    // A past-cap go is one reviewer pass: once this run has run it, no
+    // other starts, whatever the log's count reads by then (pass 1, R1.1).
+    if (parsed.passCount >= limit || (go.kind === 'past-cap' && ranPass)) {
+      if (parsed.passCount < cap) {
+        // The cap as it is now: raised during the run, the lane is below it,
+        // so the next pass isn't past the cap (D-419 item 9; pass 1, R1.5).
+        throw new RelayStop('ceiling', go.kind === 'past-cap'
+          ? `this run's go covered one pass past the cap as it then was, and the cap is now ${cap}: the go is used up.`
+          : `this run's go covered ${go.ceiling} passes, and the cap is now ${cap}: the go is used up.`); // D-419 item 9
       }
       throw new RelayStop('cap', `the lane has run ${parsed.passCount} pass${parsed.passCount === 1 ? '' : 'es'} against a cap of ${cap}: the next pass runs past the cap.`); // D-419 item 9
     }

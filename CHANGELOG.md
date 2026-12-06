@@ -12,10 +12,13 @@ package's installed text, command output, and help do.
   passes, that one go covers one pass past it. Its turn carries your text and
   a fixed line saying the go is for one pass past the cap; the builder answers
   any finding that waits for it and runs `ready-for-review`, again even over a
-  mark that still stands, and the relay inside the run then runs exactly one
+  mark that still stands and with the paths its last mark named, and the
+  relay inside the run then runs exactly one
   pass, with the `another round` owner line `review-relay --past-cap` writes,
   and the builder's answer to it, and stops: clean, or at the cap again. A
-  turn that ends without a new mark runs no pass. Below the cap the go is
+  turn that ends without a new mark runs no pass. The go covers the one pass
+  it names, the pass after those in the log when the go was given: if the log
+  holds another count when the relay starts, no pass runs. Below the cap the go is
   refused with nothing recorded, as `review-relay --past-cap` is, and so is
   the flag with no reviewer, with `--close`, or on `dispatch start`. The go's
   record keeps the flag, and the run's line and the note's `Go:` line say
@@ -24,12 +27,15 @@ package's installed text, command output, and help do.
   `review-relay --past-cap` run in a terminal.
 - **Stops at the cap print that go.** When a dispatched lane has run the cap's
   passes and a finding waits for the reviewer, a stop prints the past-cap go
-  first: the cap stop, which still also prints the relay's own `--past-cap`
+  first, with the stopped run's reviewer, model, and effort: the cap stop, which still also prints the relay's own `--past-cap`
   command, since a mark waits there; a builder's turn that ended without a new
   mark; and a marked round whose go named no reviewer, where the relay command
   now carries `--past-cap` instead of one that would stop at the cap at once.
   Below the cap, and with nothing waiting for the reviewer, every stop reads
-  as before, and a relay run in a terminal keeps its own stops.
+  as before, and a relay run in a terminal keeps its own stops. One stop is
+  more exact for the relay too: when the cap is raised while the builder
+  answers a pass past it, the stop says the go is used up instead of calling
+  the next pass past the cap.
 - **Role text.** The builder's workflow says what a past-cap go's turn asks of
   it (the rule at the cap itself is unchanged: stop and report, and never ask
   for the pass), and the project manager's workflow lists the flag with the

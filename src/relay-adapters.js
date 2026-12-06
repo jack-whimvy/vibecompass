@@ -540,7 +540,7 @@ export function checkDispatchBuilderVersion({ version, minimum = DISPATCH_BUILDE
 }
 
 /** The fixed line a past-cap go's turn carries after the owner's text (D-429 item 3). */
-export const PAST_CAP_FRAME_LINE = 'This is the owner\'s go for one review pass past the cap: the lane has run the cap\'s passes, and this go covers one more. Answer any finding that still waits for you, then run ready-for-review, again even if your last mark still stands; the relay then runs that one pass. If you need the owner instead, stop with your question and don\'t mark.';
+export const PAST_CAP_FRAME_LINE = 'This is the owner\'s go for one review pass past the cap: the lane has run the cap\'s passes, and this go covers one more. Answer any finding that still waits for you, then run ready-for-review, again even if your last mark still stands, with the same --root, --session, and --path values as your last mark (ready.json in the lane\'s folder lists that mark\'s paths), so the new mark covers the same work; the relay then runs that one pass. If you need the owner instead, stop with your question and don\'t mark.';
 
 /**
  * The answer turn's input (D-425 item 6): the package's fixed frame around

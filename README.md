@@ -525,7 +525,10 @@ vibecompass dispatch answer --session auth-flow --text "One more pass." --past-c
   a reviewer, taken once the lane has run the cap's passes and refused below
   it, with nothing recorded. Its turn tells the builder that your go covers
   one pass past the cap; the builder answers any finding that waits for it and
-  runs `ready-for-review`, again even over a mark that still stands. The relay
+  runs `ready-for-review`, again even over a mark that still stands and with
+  the paths its last mark named. The go covers the one pass it names: if the
+  lane's log holds another count of passes when the relay starts, no pass
+  runs. The relay
   then runs that one pass, recorded with an `another round` owner line as
   `review-relay --past-cap` records it, has the builder answer it, and stops:
   clean, or at the cap again. A turn that ends without a new mark runs no

@@ -539,7 +539,7 @@ test('the answer frame wraps the owner\'s text in fixed words, and a close go ad
   // A go for one pass past the cap: the fixed line after the owner's text,
   // telling the builder to answer and to mark again over a standing mark.
   assert.equal(answerFrame({ text: 'One more pass.', pastCap: true }), `The owner answers:\n\nOne more pass.\n\n${PAST_CAP_FRAME_LINE}`);
-  assert.match(PAST_CAP_FRAME_LINE, /^This is the owner's go for one review pass past the cap: .+ Answer any finding that still waits for you, then run ready-for-review, again even if your last mark still stands; the relay then runs that one pass\. If you need the owner instead, stop with your question and don't mark\.$/);
+  assert.match(PAST_CAP_FRAME_LINE, /^This is the owner's go for one review pass past the cap: .+ Answer any finding that still waits for you, then run ready-for-review, again even if your last mark still stands, with the same --root, --session, and --path values as your last mark \(ready\.json in the lane's folder lists that mark's paths\), so the new mark covers the same work; the relay then runs that one pass\. If you need the owner instead, stop with your question and don't mark\.$/, 'the line says to mark again over a standing mark, and to name what the last mark named (pass 1, R1.3)');
   assert.equal(answerFrame({ text: 'x', pastCap: false }), 'The owner answers:\n\nx');
   assert.doesNotMatch(PAST_CAP_FRAME_LINE, /D-\d{3}|`/, 'no decision number, and no command a builder could take for the relay\'s own');
 });

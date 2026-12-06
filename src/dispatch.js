@@ -210,7 +210,10 @@ export function stopCommands(spec) {
     answer: (extra = []) => goWords(spec, 'answer', ['--text', "'<your answer>'", ...extra]),
     answerWithRelay: () => goWords(spec, 'answer', ['--text', "'<your answer>'", ...reviewerWords(reviewer, model)]),
     // The go for one pass past the cap: an answer with the flag and a reviewer (D-429 items 1 and 7).
-    pastCap: () => goWords(spec, 'answer', ['--text', "'<your answer>'", '--past-cap', ...reviewerWords(reviewer, model)]),
+    // It carries the stopped run's reviewer effort, as the relay's command
+    // does: left out, an answer takes the lane start's level, which the
+    // stopped run's model may not take (pass 1, R1.4).
+    pastCap: () => goWords(spec, 'answer', ['--text', "'<your answer>'", '--past-cap', ...reviewerWords(reviewer, model), ...(spec.reviewerEffort ? ['--reviewer-effort', shellWord(spec.reviewerEffort)] : [])]),
     close: () => goWords(spec, 'answer', ['--close', '--text', "'<your close request>'"]),
     relay: (extra = []) => [spec.cli, 'review-relay', '--root', shellWord(spec.rootDir), '--session', shellWord(spec.laneId), ...reviewerWords(reviewer, model), ...(spec.reviewerEffort ? ['--reviewer-effort', shellWord(spec.reviewerEffort)] : []), ...(spec.mode && spec.mode !== 'default' ? ['--builder-mode', spec.mode] : []), '--conversation-closed', ...extra].join(' '),
     recover: () => [spec.cli, 'dispatch', 'recover', '--root', shellWord(spec.rootDir), '--session', shellWord(spec.laneId)].join(' '),
@@ -884,13 +887,21 @@ function dispatchChoices(kind, commands, { reviewerNamed, atCap = false }) {
       return [`close the lane: \`${commands.close()}\``, `or answer: \`${commands.answer()}\``];
     case 'cap':
       // The relay stopped at the cap after a mark, so its own --past-cap run
-      // still works there; the dispatched go comes first (D-429 item 7).
-      return [
-        pastCapGo,
-        `or run the relay yourself for that pass, in your own terminal until it ends: \`${commands.relay(['--past-cap'])}\``,
-        `defer findings: \`${commands.answer()}\` with the deferral in your words, for an owner line`,
-        'leave the lane open',
-      ];
+      // still works there. With a finding waiting for the reviewer, the
+      // dispatched go comes first (D-429 item 7); with none, the stop reads
+      // as it did before that go (pass 1, R1.5).
+      return atCap
+        ? [
+          pastCapGo,
+          `or run the relay yourself for that pass, in your own terminal until it ends: \`${commands.relay(['--past-cap'])}\``,
+          `defer findings: \`${commands.answer()}\` with the deferral in your words, for an owner line`,
+          'leave the lane open',
+        ]
+        : [
+          `one more pass past the cap: \`${commands.relay(['--past-cap'])}\``,
+          `defer findings: \`${commands.answer()}\` with the deferral in your words, for an owner line`,
+          'leave the lane open',
+        ];
     case 'ceiling':
       return [`relay again up to the current cap: \`${commands.relay()}\``];
     case 'usage-limit':
