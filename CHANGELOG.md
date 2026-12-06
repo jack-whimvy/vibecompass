@@ -18,7 +18,8 @@ log when you gave the go. Its turn has the builder answer what waits for it
 and mark the round again, and the relay inside the run then runs that one
 pass and the builder's answer to it, and stops. Below the cap the flag is
 refused with nothing recorded, and so is the flag with no reviewer, with
-`--close`, or on `dispatch start`. A stop at the cap with a finding waiting
+`--close`, on `dispatch start`, or on a lane that isn't open or whose review
+log doesn't parse. A stop at the cap with a finding waiting
 for the reviewer now prints that go as its first choice, with the stopped
 run's reviewer, model, and effort; below the cap, or with nothing waiting for
 the reviewer, stops read as before. `review-relay --past-cap` in a terminal
