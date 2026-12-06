@@ -16,12 +16,15 @@ many passes as the cap, `dispatch answer --past-cap`, taken only with a
 reviewer, is the go for exactly one pass past it: the pass after those in the
 log when you gave the go. Its turn has the builder answer what waits for it
 and mark the round again, and the relay inside the run then runs that one
-pass and the builder's answer to it, and stops. Below the cap the flag is
+pass and stops: at once when the pass is clean, and after the builder's
+answer to it when the pass leaves findings. Below the cap the flag is
 refused with nothing recorded, and so is the flag with no reviewer, with
 `--close`, on `dispatch start`, or on a lane that isn't open or whose review
 log doesn't parse. A stop at the cap with a finding waiting
 for the reviewer now prints that go as its first choice, with the stopped
-run's reviewer, model, and effort; below the cap, or with nothing waiting for
+run's reviewer, model, and effort where its go named them (after a go that
+named no reviewer, it prints `codex` and a `<model>` for you to fill in);
+below the cap, or with nothing waiting for
 the reviewer, stops read as before. `review-relay --past-cap` in a terminal
 still works as before, with two corrections: when the cap is raised, while
 the builder answers a pass past it, to more than the passes the lane has run,
@@ -46,7 +49,8 @@ commands write their project facts as 0.20.1 does.
   mark that still stands and with the paths its last mark named, and the
   relay inside the run then runs exactly one
   pass, with the `another round` owner line `review-relay --past-cap` writes,
-  and the builder's answer to it, and stops: clean, or at the cap again. A
+  and stops: at once when the pass is clean, or, when it leaves findings,
+  after the builder's answer to it, at the cap again. A
   turn that ends without a new mark runs no pass. The go covers the one pass
   it names, the pass after those in the log when the go was given: if the log
   holds another count when the relay starts, or when it reads the log to
@@ -59,7 +63,8 @@ commands write their project facts as 0.20.1 does.
   `review-relay --past-cap` run in a terminal.
 - **Stops at the cap print that go.** When a dispatched lane has run the cap's
   passes and a finding waits for the reviewer, a stop prints the past-cap go
-  first, with the stopped run's reviewer, model, and effort: the cap stop, which still also prints the relay's own `--past-cap`
+  first, with the stopped run's reviewer, model, and effort where its go named
+  them (otherwise `codex` and a `<model>` to fill in): the cap stop, which still also prints the relay's own `--past-cap`
   command, since a mark waits there; a builder's turn that ended without a new
   mark; and a marked round whose go named no reviewer, where the relay command
   now carries `--past-cap` instead of one that would stop at the cap at once.

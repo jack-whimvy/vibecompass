@@ -530,8 +530,9 @@ vibecompass dispatch answer --session auth-flow --text "One more pass." --past-c
   lane's log holds another count of passes when the relay starts, no pass
   runs. The relay
   then runs that one pass, recorded with an `another round` owner line as
-  `review-relay --past-cap` records it, has the builder answer it, and stops:
-  clean, or at the cap again. A turn that ends without a new mark runs no
+  `review-relay --past-cap` records it, and stops: at once when the pass is
+  clean, or, when it leaves findings, after the builder's answer to it, at the
+  cap again. A turn that ends without a new mark runs no
   pass. A stop at the cap with a finding waiting for the reviewer prints this
   go first; where a mark already waits, it also prints the relay's own
   `--past-cap` command, which runs in your terminal until it ends.
