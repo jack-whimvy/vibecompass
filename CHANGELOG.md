@@ -5,7 +5,37 @@ VibeCompass project's own decision log, which is private, not in your
 project's log. From 0.18.0 on, entries state each rule without a number, as the
 package's installed text, command output, and help do.
 
-## Unreleased
+## 0.20.2 - 2026-12-05
+
+A dispatch patch: one go for a pass past the review cap, and the package's
+own tests passing inside a relayed builder turn.
+
+Upgrading: everything here works as soon as you upgrade, and a dispatched
+lane below the review cap runs as it did. Once a dispatched lane has run as
+many passes as the cap, `dispatch answer --past-cap`, taken only with a
+reviewer, is the go for exactly one pass past it: the pass after those in the
+log when you gave the go. Its turn has the builder answer what waits for it
+and mark the round again, and the relay inside the run then runs that one
+pass and the builder's answer to it, and stops. Below the cap the flag is
+refused with nothing recorded, and so is the flag with no reviewer, with
+`--close`, or on `dispatch start`. A stop at the cap with a finding waiting
+for the reviewer now prints that go as its first choice, with the stopped
+run's reviewer, model, and effort; below the cap, or with nothing waiting for
+the reviewer, stops read as before. `review-relay --past-cap` in a terminal
+still works as before, with two corrections: when the cap is raised, while
+the builder answers a pass past it, to more than the passes the lane has run,
+the stop says the go is used up and offers an ordinary relay run, instead of
+offering another pass past the cap; and a past-cap run whose review log no
+longer holds the passes its go was recorded on runs no pass. `npm test` now
+passes inside a relayed builder turn: only the tests changed, and the turn's
+block on pushes is unchanged. A root's next `refresh-workflow --dry-run`,
+then `--apply`, changes one bullet of the builder's workflow in `context.md`
+(a past-cap go's turn), two lines of `workflows/project-manager.md` (the cap
+on rounds and the answer go), the `npx` fallback in
+`workflows/docs-review.md`, which moves to 0.20.2, the package stamp in
+`project.yaml` with `--update-package-stamp`, and `state/`. The other workflow
+guides, the READMEs, and the managed agent blocks don't change, and lifecycle
+commands write their project facts as 0.20.1 does.
 
 - **One go for a pass past the cap (dispatch).** `dispatch answer` takes
   `--past-cap` with a reviewer: once a dispatched lane has run the cap's
