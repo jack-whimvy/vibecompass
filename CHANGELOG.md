@@ -50,7 +50,7 @@ commands write their project facts as 0.20.1 does.
   relay inside the run then runs exactly one
   pass, with the `another round` owner line `review-relay --past-cap` writes,
   and stops: at once when the pass is clean, or, when it leaves findings,
-  after the builder's answer to it, at the cap again. A
+  after the builder's answer to it. A
   turn that ends without a new mark runs no pass. The go covers the one pass
   it names, the pass after those in the log when the go was given: if the log
   holds another count when the relay starts, or when it reads the log to
