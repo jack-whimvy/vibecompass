@@ -1022,6 +1022,15 @@ async function relayLoop(ctx) {
       }
       throw new RelayStop('cap', `the lane has run ${parsed.passCount} pass${parsed.passCount === 1 ? '' : 'es'} against a cap of ${cap}: the next pass runs past the cap.`); // D-419 item 9
     }
+    // A past-cap go covers one pass by its number, and the reviewer's pass
+    // number comes from this read of the log, the one its turn is launched
+    // on. A log and mark put back since the go was recorded, with fewer
+    // passes, would have the reviewer run as another pass under the go's
+    // owner line, so unless the next pass is the one the go named, no
+    // reviewer starts (pass 2, R1.1).
+    if (go.kind === 'past-cap' && parsed.passCount + 1 !== go.ceiling) {
+      throw new RelayStop('refused', `the go was for pass ${go.ceiling}, one pass past the cap, and the review log now holds ${parsed.passCount} pass${parsed.passCount === 1 ? '' : 'es'}, so the next pass would be pass ${parsed.passCount + 1}, not the one the go named. No pass ran; give the go again.`); // D-419 item 2, D-429 item 5
+    }
     const comparison = await compareMark(mark, { rootDir, laneDir, worktrees: ctx.worktrees, projectRepos: ctx.projectRepos, env: ctx.env });
     if (!comparison.current) {
       throw new RelayStop('fingerprint', `the ${comparison.differences.join(' and ')} changed since the ready-for-review mark (round ${shortRound(mark.round_id)}).`);

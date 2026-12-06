@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import http from 'node:http';
@@ -534,6 +534,42 @@ test('the cap: lowered during a run, raised during a run, and --past-cap', async
   const check = captureIo();
   await runCli(['review-check', '--root', past.ws.rootDir, '--session', past.lane.laneId], check.io, { cwd: past.ws.tempDir });
   assert.match(check.stdout(), /Passes: 2 against a cap of 1, 1 past it/);
+});
+
+test('a past-cap go runs only the pass it named: a log and mark put back after the go is recorded, before the reviewer starts, get no pass (PM15 pass 2, R1.1)', async (t) => {
+  const s = await setup(t, { review: ['check: block', 'round_cap: 1'], laneId: 'cap-bind' });
+  await s.standin.setScenario({ codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING }, { answer: CONFIRM_R11 }] }, claude: { version: '2.1.318', builderTurns: [{ actions: answerR11(s.lane) }] } });
+  const older = await s.wip();
+  assert.equal(parse(older).passCount, 0);
+  await s.mark();
+  const atCap = await s.relay([...codexArgs, '--conversation-closed']);
+  assert.match(atCap.out, /Stopped: the lane has run 1 pass against a cap of 1/);
+  // The go is recorded for pass 2. As the relay announces its run, after its
+  // check of the log at the go and before its loop reads the lane, the log
+  // goes back to the one with no pass, with a mark that matches it.
+  const capture = captureIo();
+  let putBack = null;
+  const io = {
+    stderr: capture.io.stderr,
+    stdout: {
+      write: (chunk) => {
+        if (putBack === null && /^Review relay on lane cap-bind: /m.test(chunk)) {
+          writeFileSync(s.lane.wipPath, older);
+          putBack = spawnSync(process.execPath, [CLI_PATH, 'ready-for-review', '--root', s.ws.rootDir, '--session', s.lane.laneId], { cwd: s.ws.tempDir, env: { ...process.env, CLAUDE_CODE_SESSION_ID: CONV }, encoding: 'utf8' });
+        }
+        return capture.io.stdout.write(chunk);
+      },
+    },
+  };
+  const code = await runCli(['review-relay', '--root', s.ws.rootDir, '--session', s.lane.laneId, ...codexArgs, '--conversation-closed', '--past-cap'], io, { cwd: s.ws.tempDir, env: s.standin.env, platform: 'darwin', supportedReviewerVersions: SUPPORTED, userInfo: { homedir: s.home }, signals: s.signals, confirm: null });
+  assert.equal(putBack?.status, 0, putBack?.stderr);
+  assert.equal(code, 1, capture.stdout());
+  assert.match(capture.stdout(), /cap 1, one pass past it\./, 'the go was recorded for one pass past the cap');
+  assert.match(capture.stdout(), /Stopped: the go was for pass 2, one pass past the cap, and the review log now holds 0 passes, so the next pass would be pass 1, not the one the go named\. No pass ran; give the go again\./);
+  assert.equal((await s.standin.calls()).filter((item) => item.kind === 'review').length, 1, 'no reviewer was started');
+  const parsed = parse(await s.wip());
+  assert.equal(parsed.passCount, 0);
+  assert.equal(parsed.ownerLines.length, 0, 'and no owner line was written');
 });
 
 test('Ctrl-C during the reviewer\'s turn stops the relay; a restart repeats the pass once', async (t) => {

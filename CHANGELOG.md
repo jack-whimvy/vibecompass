@@ -18,7 +18,8 @@ package's installed text, command output, and help do.
   and the builder's answer to it, and stops: clean, or at the cap again. A
   turn that ends without a new mark runs no pass. The go covers the one pass
   it names, the pass after those in the log when the go was given: if the log
-  holds another count when the relay starts, no pass runs. Below the cap the go is
+  holds another count when the relay starts, or when it reads the log to
+  start the reviewer, no pass runs. Below the cap the go is
   refused with nothing recorded, as `review-relay --past-cap` is, and so is
   the flag with no reviewer, with `--close`, or on `dispatch start`. The go's
   record keeps the flag, and the run's line and the note's `Go:` line say
@@ -32,10 +33,13 @@ package's installed text, command output, and help do.
   mark; and a marked round whose go named no reviewer, where the relay command
   now carries `--past-cap` instead of one that would stop at the cap at once.
   Below the cap, and with nothing waiting for the reviewer, every stop reads
-  as before, and a relay run in a terminal keeps its own stops. One stop is
-  more exact for the relay too: when the cap is raised while the builder
-  answers a pass past it, the stop says the go is used up instead of calling
-  the next pass past the cap.
+  as before, and a relay run in a terminal keeps its own stops. Two
+  corrections reach `review-relay --past-cap` in a terminal too, since both
+  run the same loop: when the cap is raised while the builder answers a pass
+  past it, the stop says the go is used up and offers an ordinary relay run,
+  instead of calling the next pass past the cap and printing `--past-cap`
+  again; and a past-cap run refuses, with no pass, when the log it reads for
+  the reviewer no longer holds the passes its go was recorded on.
 - **Role text.** The builder's workflow says what a past-cap go's turn asks of
   it (the rule at the cap itself is unchanged: stop and report, and never ask
   for the pass), and the project manager's workflow lists the flag with the
