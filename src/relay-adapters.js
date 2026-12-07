@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
-import { access, realpath, stat } from 'node:fs/promises';
+import { access, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -239,6 +239,9 @@ export function readToolVersion(command, { env = process.env, timeoutMs = 20_000
   });
 }
 
+/** The search path the OS uses when PATH is unset (macOS's `_PATH_DEFPATH`, as libuv uses it). */
+export const DEFAULT_SEARCH_PATH = '/usr/bin:/bin';
+
 /**
  * Every executable file named `command` on PATH, in the order the shell
  * finds them (D-431 item 2): each PATH folder in order (an empty entry is the
@@ -250,17 +253,26 @@ export async function findOnPath(command, { env = process.env, cwd = process.cwd
   const seenFolders = new Set();
   const seenFiles = new Set();
   const found = [];
-  for (const entry of String(env?.PATH ?? '').split(path.delimiter)) {
-    const folder = path.resolve(cwd, entry === '' ? '.' : entry);
+  // As the OS searches (pass 1, R1.3): an unset PATH is the default search
+  // path, and each entry is used as written, not normalized, so a `..` after
+  // a missing folder finds nothing, as the OS finds nothing there. A
+  // relative entry is read from the folder the tool would start in.
+  const searchPath = typeof env?.PATH === 'string' ? env.PATH : DEFAULT_SEARCH_PATH;
+  for (const entry of searchPath.split(path.delimiter)) {
+    const folder = entry === '' ? '.' : entry;
     if (seenFolders.has(folder)) continue;
     seenFolders.add(folder);
-    const candidate = path.join(folder, command);
+    const written = entry === '' ? command : `${folder.replace(/\/+$/, '') || '/'}/${command}`.replace(/^\/\//, '/');
+    const candidate = path.isAbsolute(written) ? written : `${cwd.replace(/\/+$/, '')}/${written}`;
     try {
-      if (!(await stat(candidate)).isFile()) continue;
+      const info = await stat(candidate);
+      if (!info.isFile()) continue;
       await access(candidate, fsConstants.X_OK);
-      const real = await realpath(candidate);
-      if (seenFiles.has(real)) continue;
-      seenFiles.add(real);
+      // One file is one install, by device and inode, so a symbolic or hard
+      // link to it counts once (pass 1, R1.9).
+      const identity = `${info.dev}:${info.ino}`;
+      if (seenFiles.has(identity)) continue;
+      seenFiles.add(identity);
       found.push(candidate);
     } catch {
       // Not there, not a file, or not ours to run: the shell skips it too.

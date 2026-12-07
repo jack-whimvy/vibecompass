@@ -82,6 +82,17 @@ test('text right after the end marker on its line gets the block\'s own line bre
   assert.equal(second, first);
 });
 
+test('spaces or tabs after the end marker on its line add no blank line (pass 1, R1.10)', () => {
+  for (const trailing of ['  ', '\t', ' \t ']) {
+    const start = `${START_MARKER}\n# Old\n${END_MARKER}${trailing}\nNext rules.\n`;
+    const [first, second] = writeTimes(start, 2);
+    assert.equal(first, `${renderManagedBlock(BODY)}Next rules.\n`, JSON.stringify(trailing));
+    assert.equal(second, first);
+  }
+  const gapped = `${START_MARKER}\n# Old\n${END_MARKER}  \n\nNext rules.\n`;
+  assert.equal(writeTimes(gapped, 1)[0], `${renderManagedBlock(BODY)}\nNext rules.\n`, 'the one blank line stays one');
+});
+
 test('a CRLF file keeps its gap after the first write', () => {
   const start = `${START_MARKER}\r\n# Old\r\n${END_MARKER}\r\n\r\nNext rules.\r\n`;
   const [first, second, third] = writeTimes(start, 3);

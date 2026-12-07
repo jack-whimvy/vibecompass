@@ -1,6 +1,10 @@
-import { readFile } from 'node:fs/promises';
+import { constants as fsConstants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+
+/** The largest settings file the report reads. */
+export const MAX_SETTINGS_BYTES = 1024 * 1024;
 
 // D-431 item 3: which of the owner's Claude Code settings files already hold
 // the ask rules `dispatch ask-rules` prints. Read only: each file's
@@ -40,14 +44,36 @@ function homeOf(env) {
  * the file's content.
  */
 export async function readAskList(filePath) {
-  let text;
+  // One non-blocking open, then only a regular file of at most
+  // MAX_SETTINGS_BYTES is read, so a pipe or a device in the file's place
+  // can't hold the command (pass 1, R1.7).
+  let handle;
   try {
-    text = await readFile(filePath, 'utf8');
+    handle = await open(filePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
   } catch (error) {
     if (error?.code === 'ENOENT' || error?.code === 'ENOTDIR') return { state: 'missing' };
     if (error?.code === 'EACCES' || error?.code === 'EPERM') return { state: 'unreadable', reason: 'not permitted' };
+    return { state: 'unreadable', reason: error?.code ?? 'read failed' };
+  }
+  let text;
+  try {
+    const info = await handle.stat();
+    if (info.isDirectory()) return { state: 'unreadable', reason: 'a folder, not a file' };
+    if (!info.isFile()) return { state: 'unreadable', reason: 'not a regular file' };
+    if (info.size > MAX_SETTINGS_BYTES) return { state: 'unreadable', reason: `over ${MAX_SETTINGS_BYTES / 1024 / 1024} MiB` };
+    const buffer = Buffer.alloc(info.size);
+    let filled = 0;
+    while (filled < info.size) {
+      const { bytesRead } = await handle.read(buffer, filled, info.size - filled, filled);
+      if (bytesRead === 0) break;
+      filled += bytesRead;
+    }
+    text = buffer.subarray(0, filled).toString('utf8');
+  } catch (error) {
     if (error?.code === 'EISDIR') return { state: 'unreadable', reason: 'a folder, not a file' };
     return { state: 'unreadable', reason: error?.code ?? 'read failed' };
+  } finally {
+    await handle.close();
   }
   let parsed;
   try {

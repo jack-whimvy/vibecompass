@@ -3,6 +3,7 @@ import { realpath, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { assertMarkerTargetDisjoint, findEnclosingGitDir, readLaneMarker } from './lane-marker.js';
+import { readOnlyGitEnv } from './relay-mark.js';
 import { isSimpleYamlKeySafe } from './simple-yaml.js';
 
 const execFileAsync = promisify(execFile);
@@ -93,8 +94,13 @@ export async function inspectGitFolder(dir) {
   } catch {
     return { state: 'missing' };
   }
+  // The repository-location variables are cleared, so the environment can't
+  // point the probe at another repository, and git speaks in one language,
+  // so "not a git repository" reads the same in every locale (pass 1, R1.5).
+  const env = { ...readOnlyGitEnv(process.env), LC_ALL: 'C' };
+  delete env.LANGUAGE;
   try {
-    const { stdout } = await execFileAsync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { timeout: QUICK_GIT_TIMEOUT_MS, maxBuffer: GIT_OUTPUT_MAX_BUFFER });
+    const { stdout } = await execFileAsync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { env, timeout: QUICK_GIT_TIMEOUT_MS, maxBuffer: GIT_OUTPUT_MAX_BUFFER });
     const toplevel = stdout.trim();
     if (toplevel === '') return { state: 'none' };
     return (await isSameDirectoryReal(toplevel, dir)) ? { state: 'top-level', toplevel } : { state: 'inside', toplevel };

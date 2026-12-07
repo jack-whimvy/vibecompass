@@ -16,6 +16,7 @@ import {
   checkDispatchBuilderVersion,
   denialMatchesDenyList,
   checkReviewerEffort,
+  findOnPath,
   gateReviewerVersion,
   claudeAnswer,
   cliSpelling,
@@ -474,7 +475,10 @@ export async function runReviewRelay(options = {}, deps = {}) {
     stopMark.paths = mark.paths ?? [];
 
     const reviewerVersion = await readToolVersion(reviewerTool, { env });
-    if (reviewerVersion.missing) {
+    // A file that is there but can't start (its interpreter missing) also
+    // spawns as ENOENT: the gate below names it as an unreadable version
+    // (pass 1, R1.4).
+    if (reviewerVersion.missing && (await findOnPath(reviewerTool, { env })).length === 0) {
       throw new RelayStop('unsupported', `${reviewerTool} wasn't found on PATH. The relay installs nothing; install ${TOOL_NAMES[reviewerTool]}, choose the other reviewer, or review by hand.`);
     }
     const reviewerGate = await gateReviewerVersion({ tool: reviewerTool, version: reviewerVersion.ok ? reviewerVersion.version : null, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewerTool), env });

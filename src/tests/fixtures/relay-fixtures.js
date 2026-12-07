@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { existsSync } from 'node:fs';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -147,6 +148,17 @@ const STANDIN = new URL('./relay-standin.js', import.meta.url).pathname;
 export const CLI_PATH = new URL('../../cli.js', import.meta.url).pathname;
 
 /**
+ * The stand-ins' folder, then the inherited PATH without any folder that
+ * holds a `codex` or `claude`, so a test can run only the stand-ins, even
+ * where the package searches PATH for every install (pass 1, R1.8), while
+ * git and the system's commands stay.
+ */
+export function standinPath(binDir, inherited = process.env.PATH ?? '') {
+  const kept = inherited.split(path.delimiter).filter((dir) => dir !== '' && !['codex', 'claude'].some((tool) => existsSync(path.join(dir, tool))));
+  return [binDir, ...kept].join(path.delimiter);
+}
+
+/**
  * Installs the scripted stand-ins as `codex` and `claude` on a PATH of their
  * own, with the scenario in `dir`. Returns the env for the relay and helpers.
  */
@@ -162,7 +174,7 @@ export async function installStandins(t, ws, lane, scenario) {
   }
   const full = { cliPath: CLI_PATH, rootDir: ws.rootDir, laneDir: lane.laneDir, laneId: lane.laneId, ...scenario };
   await writeFile(path.join(dir, 'scenario.json'), JSON.stringify(full, null, 2), 'utf8');
-  const env = { ...process.env, PATH: `${binDir}:${process.env.PATH}`, RELAY_STANDIN_DIR: dir };
+  const env = { ...process.env, PATH: standinPath(binDir), RELAY_STANDIN_DIR: dir };
   delete env.VIBECOMPASS_RELAY_TURN;
   delete env.CLAUDE_CODE_SESSION_ID;
   // A suite run from inside a dispatched turn: the go commands under test

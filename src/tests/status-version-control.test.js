@@ -130,6 +130,29 @@ test('a declared folder that is missing, or inside another repository: a warning
   ]);
 });
 
+test('the probe reads the same in another locale and ignores GIT_DIR and GIT_WORK_TREE (pass 1, R1.5)', async (t) => {
+  const dir = await tempDir(t);
+  const other = path.join(dir, 'other-repo');
+  await createGitRepo(other);
+  const container = path.join(dir, 'container');
+  await mkdir(container, { recursive: true });
+  const rootDir = path.join(container, '.compass');
+  await memoryRoot(rootDir, [{ id: 'container', path: '.' }]);
+  const names = ['LC_ALL', 'LANG', 'LANGUAGE', 'GIT_DIR', 'GIT_WORK_TREE'];
+  const saved = Object.fromEntries(names.map((name) => [name, process.env[name]]));
+  Object.assign(process.env, { LC_ALL: 'fr_FR.UTF-8', LANG: 'fr_FR.UTF-8', LANGUAGE: 'fr', GIT_DIR: path.join(other, '.git'), GIT_WORK_TREE: other });
+  let warnings;
+  try {
+    ({ warnings } = await warningsOf(rootDir));
+  } finally {
+    for (const name of names) {
+      if (saved[name] === undefined) delete process.env[name];
+      else process.env[name] = saved[name];
+    }
+  }
+  assert.deepEqual(warnings.map((warning) => warning.code), ['memory-root-outside-git', 'repo-outside-git']);
+});
+
 test('with git missing from PATH, one warning says nothing was checked', async (t) => {
   const dir = await tempDir(t);
   const rootDir = path.join(dir, 'memory');

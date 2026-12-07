@@ -24,6 +24,7 @@ import {
   denialMatchesDenyList,
   dispatchBuilderLaunch,
   dispatchTurnEnv,
+  findOnPath,
   gateReviewerVersion,
   readClaudeStream,
   readCodexModelCatalog,
@@ -408,7 +409,10 @@ export async function runDispatchGo(options, deps = {}) {
   let reviewerVersion = null;
   if (reviewer) {
     reviewerVersion = await readToolVersion(reviewer, { env });
-    const reviewerGate = reviewerVersion.missing
+    // A file that is there but can't start (its interpreter missing) also
+    // spawns as ENOENT: that is an unreadable version, named with its path
+    // (pass 1, R1.4).
+    const reviewerGate = reviewerVersion.missing && (await findOnPath(reviewer, { env })).length === 0
       ? { ok: false, message: `${reviewer} wasn't found on PATH.` }
       : await gateReviewerVersion({ tool: reviewer, version: reviewerVersion.ok ? reviewerVersion.version : null, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewer), env });
     if (!reviewerGate.ok) throw new Error(`dispatch ${action} is refused: ${reviewerGate.message} Nothing was recorded or started.`);

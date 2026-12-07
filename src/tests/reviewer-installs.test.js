@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { runCli } from '../cli.js';
 import { checkReviewerVersion, findOnPath, gateReviewerVersion, readToolInstalls } from '../relay-adapters.js';
-import { captureIo, createWorkspace, openLane } from './fixtures/relay-fixtures.js';
+import { captureIo, createWorkspace, openLane, standinPath } from './fixtures/relay-fixtures.js';
 
 // D-431 item 2: the reviewer's version refusal names the file that ran,
 // every other install on PATH with its version, and the fix. Every tool here
@@ -51,13 +51,35 @@ test('findOnPath lists each install in PATH order, once per folder and once per 
   await mkdir(linked, { recursive: true });
   await symlink(first, path.join(linked, 'codex'));
   const missing = path.join(dir, 'missing');
-  const env = { PATH: [missing, notRunnable, folderNamed, a, linked, a, b].join(':') };
+  // A hard link to the second install is the same file too (pass 1, R1.9).
+  const hardLinked = path.join(dir, 'h');
+  await mkdir(hardLinked, { recursive: true });
+  await link(second, path.join(hardLinked, 'codex'));
+  const env = { PATH: [missing, notRunnable, folderNamed, a, linked, a, b, hardLinked].join(':') };
   assert.deepEqual(await findOnPath('codex', { env, cwd: dir }), [first, second]);
   // An empty entry is the current folder, and a relative one is read from it.
   assert.deepEqual(await findOnPath('codex', { env: { PATH: `:${missing}` }, cwd: b }), [second]);
   assert.deepEqual(await findOnPath('codex', { env: { PATH: 'b' }, cwd: dir }), [second]);
   assert.deepEqual(await findOnPath('codex', { env: { PATH: '' }, cwd: missing }), []);
   assert.deepEqual(await findOnPath('codex', { env: {} }), []);
+  // As the OS searches (pass 1, R1.3): an unset PATH is the default search
+  // path, and `..` after a missing folder finds nothing, as the OS does.
+  const unset = await findOnPath('ls', { env: {} });
+  assert.ok(unset.length > 0 && unset.every((file) => file === '/usr/bin/ls' || file === '/bin/ls'), JSON.stringify(unset));
+  assert.deepEqual(await findOnPath('codex', { env: { PATH: `${path.join(dir, 'nonexistent')}/../a` } }), []);
+  assert.deepEqual(await findOnPath('codex', { env: { PATH: `${b}/` } }), [second]);
+});
+
+test('the relay fixtures\' PATH keeps no folder that holds a codex or claude (pass 1, R1.8)', async (t) => {
+  const dir = await tempDir(t);
+  const withCodex = path.join(dir, 'with-codex');
+  const withClaude = path.join(dir, 'with-claude');
+  const plain = path.join(dir, 'plain');
+  await tool(withCodex, 'codex', { version: '0.171.0' });
+  await tool(withClaude, 'claude', { version: '2.1.330' });
+  await mkdir(plain, { recursive: true });
+  const bin = path.join(dir, 'standin-bin');
+  assert.equal(standinPath(bin, [withCodex, plain, '', withClaude, '/usr/bin'].join(':')), [bin, plain, '/usr/bin'].join(':'));
 });
 
 test('readToolInstalls reads each install\'s own version, unreadable ones as null', async (t) => {
@@ -123,10 +145,15 @@ test('gateReviewerVersion searches PATH only when the gate refuses', async (t) =
   assert.equal(existsSync(log), true, 'the refusal read the other install\'s version');
 });
 
-/** A workspace whose PATH holds a wrong codex ahead of a listed one, and a claude the dispatch accepts. */
-async function wrongCodexFirst(t, ws) {
+/**
+ * A workspace whose PATH holds a wrong codex ahead of a listed one, and a
+ * claude the dispatch accepts. With `broken`, the first codex is a script
+ * whose interpreter is missing, which spawns as ENOENT.
+ */
+async function wrongCodexFirst(t, ws, { broken = false } = {}) {
   const bins = path.join(ws.tempDir, 'bins');
   const wrong = await tool(path.join(bins, 'homebrew'), 'codex', { version: '0.147.0' });
+  if (broken) await writeFile(wrong, '#!/nonexistent/interpreter\n', 'utf8');
   const listed = await tool(path.join(bins, 'npm'), 'codex', { version: '0.171.0' });
   const claude = await tool(path.join(bins, 'claude-bin'), 'claude', { version: '2.1.330' });
   const env = { ...process.env, PATH: [path.dirname(wrong), path.dirname(listed), path.dirname(claude), ...SYSTEM_PATH].join(':') };
@@ -170,4 +197,43 @@ test('the relay prints the refusal with the paths', async (t) => {
   const code = await runCli(['review-relay', '--root', ws.rootDir, '--session', lane.laneId, '--reviewer-model', 'gpt-test'], capture.io, { cwd: ws.tempDir, env, platform: 'darwin', supportedReviewerVersions: LISTED, userInfo: { homedir: home }, confirm: null });
   assert.equal(code, 1, capture.stdout());
   assert.match(capture.stdout(), fixMessage(wrong, listed));
+});
+
+function unreadableMessage(wrong) {
+  return new RegExp(`The Codex reviewer's version couldn't be read from ${wrong}\\. No other codex is on PATH\\. Install Codex 0\\.171\\.0 first on PATH, ahead of ${path.dirname(wrong)}, or remove ${wrong}; the package installs nothing\\.`);
+}
+
+test('a codex whose interpreter is missing is an unreadable version, named with its path, not "not found" (pass 1, R1.4)', async (t) => {
+  const ws = await createWorkspace(t, { prefix: 'vibecompass-installs-broken-' });
+  const lane = await openLane(ws, 'installs-lane', { worktree: true });
+  // The broken codex alone: with a working one after it, the OS skips the
+  // broken file and runs the next, so the gate passes.
+  const { wrong, env: withListed, home } = await wrongCodexFirst(t, ws, { broken: true });
+  const env = { ...withListed, PATH: withListed.PATH.split(':').filter((dir) => !dir.endsWith(`${path.sep}bins${path.sep}npm`)).join(':') };
+  // The dispatch.
+  const prompt = 'start session\n\nBuild it.\n';
+  const promptPath = path.join(ws.tempDir, 'prompt.md');
+  await writeFile(promptPath, prompt, 'utf8');
+  let error = null;
+  try {
+    await runCli(['dispatch', 'start', '--root', ws.rootDir, '--session', 'other-lane', '--prompt', promptPath, '--sha256', createHash('sha256').update(prompt).digest('hex'), '--reviewer-model', 'gpt-test'], captureIo().io, { cwd: ws.tempDir, env, platform: 'darwin', userInfo: { homedir: home }, supportedReviewerVersions: LISTED });
+  } catch (caught) {
+    error = caught;
+  }
+  assert.ok(error);
+  assert.doesNotMatch(error.message, /wasn't found on PATH/);
+  assert.match(error.message, unreadableMessage(wrong));
+  assert.equal(existsSync(path.join(ws.rootDir, 'state', 'dispatch', 'other-lane')), false, 'nothing recorded');
+  // The relay.
+  const marked = captureIo();
+  assert.equal(await runCli(['ready-for-review', '--root', ws.rootDir, '--session', lane.laneId], marked.io, { cwd: ws.tempDir, env: { ...env, CLAUDE_CODE_SESSION_ID: '' } }), 0, marked.stderr());
+  const capture = captureIo();
+  assert.equal(await runCli(['review-relay', '--root', ws.rootDir, '--session', lane.laneId, '--reviewer-model', 'gpt-test'], capture.io, { cwd: ws.tempDir, env, platform: 'darwin', supportedReviewerVersions: LISTED, userInfo: { homedir: home }, confirm: null }), 1);
+  assert.doesNotMatch(capture.stdout(), /wasn't found on PATH/);
+  assert.match(capture.stdout(), unreadableMessage(wrong));
+  // With no codex file on PATH at all, it is still "not found".
+  const bare = { ...env, PATH: env.PATH.split(':').filter((dir) => !dir.endsWith(`${path.sep}bins${path.sep}homebrew`)).join(':') };
+  const none = captureIo();
+  assert.equal(await runCli(['review-relay', '--root', ws.rootDir, '--session', lane.laneId, '--reviewer-model', 'gpt-test'], none.io, { cwd: ws.tempDir, env: bare, platform: 'darwin', supportedReviewerVersions: LISTED, userInfo: { homedir: home }, confirm: null }), 1);
+  assert.match(none.stdout(), /codex wasn't found on PATH/);
 });

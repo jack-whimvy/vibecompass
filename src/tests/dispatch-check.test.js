@@ -167,6 +167,10 @@ test('another platform, or no memory root, is not ready, and the rest is still r
   assert.match(linux.out, /^Not ready: missing macOS; a listed Codex version\.$/m);
   const windows = await f.check({ platform: 'win32' });
   assert.match(windows.out, /^- Platform: Windows: not supported; the dispatch runs on macOS\.$/m);
+  // POSIX lookup isn't claimed for Windows (pass 1, R1.3).
+  assert.match(windows.out, /^- Claude Code and Codex: not checked: this check searches PATH as macOS and Linux do, and the dispatch doesn't run on Windows\.$/m);
+  assert.doesNotMatch(windows.out, /^- Codex: /m);
+  assert.match(windows.out, /^Not ready: missing macOS\.$/m);
   assert.equal(windows.code, 1);
   const bare = await fixture(t, { root: false });
   await bare.tool('claude-bin', 'claude', { version: '2.1.330' });
@@ -176,6 +180,25 @@ test('another platform, or no memory root, is not ready, and the rest is still r
   assert.match(noRoot.out, new RegExp(`^- Memory root: no project\\.yaml at ${bare.rootDir}\\. Pass --root <memory root>\\.$`, 'm'));
   assert.doesNotMatch(noRoot.out, /Review settings/);
   assert.match(noRoot.out, /^Not ready: missing a memory root\.$/m);
+});
+
+test('with no --root, a lane marker that can\'t be read makes the check not ready, never a fallback root (pass 1, R1.6)', async (t) => {
+  const f = await fixture(t);
+  await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  await f.tool('codex-bin', 'codex', { version: '0.171.0' });
+  // The folder's .compass is a readable root, so a fallback to it would say Ready.
+  await writeFile(path.join(f.tempDir, '.vibecompass-lane.yaml'), 'not: [a marker\n', 'utf8');
+  const result = await f.run(['dispatch', 'check']);
+  assert.equal(result.code, 1, result.out);
+  assert.match(result.out, new RegExp(`^- Memory root: the lane marker near ${f.tempDir} can't be read \\(.+\\)\\. Pass --root <memory root>\\.$`, 'm'));
+  assert.doesNotMatch(result.out, /^Ready/m);
+  assert.match(result.out, /^Not ready: missing a memory root\.$/m);
+  // An explicit --root is used as given.
+  assert.equal((await f.check()).code, 0);
+  const rules = await f.run(['dispatch', 'ask-rules']);
+  assert.equal(rules.code, 0);
+  assert.ok(rules.out.includes(`- The lane marker near ${f.tempDir} can't be read (`), rules.out);
+  assert.ok(rules.out.includes(`so the project's files below are read from ${f.tempDir}; pass --root <memory root> to name the project.`), rules.out);
 });
 
 test('missing ask rules and the default review settings are reported, never failed', async (t) => {
@@ -269,6 +292,19 @@ test('the report: every state of a settings file, and CLAUDE_CONFIG_DIR moving t
   t.after(() => chmod(f.localSettings, 0o644).catch(() => {}));
   report = await reportAskRules({ rules: SIX, env: f.env, toolingRoot });
   if (process.getuid?.() !== 0) assert.deepEqual([report[2].state, report[2].reason], ['unreadable', 'not permitted']);
+  // A pipe in a file's place is reported, never waited on, and an oversized
+  // file isn't read (pass 1, R1.7).
+  await chmod(f.localSettings, 0o644);
+  await rm(f.localSettings);
+  const { execFileSync } = await import('node:child_process');
+  execFileSync('mkfifo', [f.localSettings]);
+  await f.settings(f.projectSettings, `{"permissions":{"ask":[]},"pad":"${'x'.repeat(1024 * 1024)}"}`);
+  report = await reportAskRules({ rules: SIX, env: f.env, toolingRoot });
+  assert.deepEqual(report.slice(1).map((entry) => [entry.state, entry.reason]), [['unreadable', 'over 1 MiB'], ['unreadable', 'not a regular file']]);
+  const piped = await f.run(['dispatch', 'ask-rules', '--root', f.rootDir]);
+  assert.equal(piped.code, 0);
+  assert.ok(piped.out.includes(`- local project settings, ${f.localSettings}: can't be read (not a regular file)`), piped.out);
+  await rm(f.localSettings);
   // CLAUDE_CONFIG_DIR is where Claude Code keeps the user's settings when set.
   const moved = path.join(f.tempDir, 'claude-config');
   await f.settings(path.join(moved, 'settings.json'), withSix());

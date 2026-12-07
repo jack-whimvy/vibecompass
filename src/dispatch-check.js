@@ -24,12 +24,18 @@ import { parseSimpleYaml } from './simple-yaml.js';
 
 const PLATFORM_NAMES = { darwin: 'macOS', linux: 'Linux', win32: 'Windows' };
 
-/** The memory root as other commands find it: --root, else a lane marker, else ./.compass. */
-async function resolveCheckRoot(cwd, explicitRootDir) {
+/**
+ * The memory root as other commands find it: --root, else a lane marker,
+ * else ./.compass. With no --root, a marker that can't be read is reported
+ * and makes the check not ready, since a go there would refuse too (pass 1,
+ * R1.6), never replaced by ./.compass.
+ */
+export async function resolveCheckRoot(cwd, explicitRootDir) {
+  if (explicitRootDir) return { rootDir: path.resolve(cwd, explicitRootDir), markerError: null };
   try {
-    return (await resolveLaneMarkerContext({ cwd, explicitRootDir: explicitRootDir ?? null })).rootDir;
-  } catch {
-    return path.resolve(cwd, explicitRootDir ?? '.compass');
+    return { rootDir: (await resolveLaneMarkerContext({ cwd })).rootDir, markerError: null };
+  } catch (error) {
+    return { rootDir: null, markerError: error instanceof Error ? error.message : String(error) };
   }
 }
 
@@ -115,10 +121,10 @@ export async function runDispatchCheck(options = {}, deps = {}) {
   const platform = deps.platform ?? process.platform;
   const supported = deps.supportedReviewerVersions ?? SUPPORTED_REVIEWER_VERSIONS;
   const cwd = path.resolve(options.cwd ?? process.cwd());
-  const rootDir = await resolveCheckRoot(cwd, options.rootDir);
-  const toolingRoot = await inferToolingRootForMemoryRoot(rootDir);
+  const { rootDir, markerError } = await resolveCheckRoot(cwd, options.rootDir);
+  const toolingRoot = rootDir ? await inferToolingRootForMemoryRoot(rootDir) : cwd;
   const missing = [];
-  const lines = [`Dispatch readiness, read only (nothing is recorded or changed): ${rootDir}`];
+  const lines = [`Dispatch readiness, read only (nothing is recorded or changed): ${rootDir ?? cwd}`];
 
   if (platform === 'darwin') {
     lines.push('- Platform: macOS: the dispatch runs here.');
@@ -130,24 +136,35 @@ export async function runDispatchCheck(options = {}, deps = {}) {
     missing.push('macOS');
   }
 
-  const project = await readProjectConfig(rootDir);
+  const project = rootDir ? await readProjectConfig(rootDir) : { ok: false };
   if (project.ok) {
     lines.push(`- Memory root: ${rootDir}`);
+  } else if (markerError) {
+    lines.push(`- Memory root: the lane marker near ${cwd} can't be read (${markerError}). Pass --root <memory root>.`);
+    missing.push('a memory root');
   } else {
     lines.push(`- Memory root: ${project.reason} at ${rootDir}. Pass --root <memory root>.`);
     missing.push('a memory root');
   }
 
-  const [claudeInstalls, codexInstalls] = await Promise.all([
-    readToolInstalls('claude', { env, cwd }),
-    readToolInstalls('codex', { env, cwd }),
-  ]);
-  const claude = claudeLines(claudeInstalls);
-  lines.push(...claude.lines);
-  if (!claude.ready) missing.push(claude.missing);
-  const codex = codexLines(codexInstalls, platform, supported);
-  lines.push(...codex.lines);
-  if (!codex.ready) missing.push(codex.missing);
+  if (platform === 'win32') {
+    // The search follows POSIX lookup, so on Windows it would miss `.exe`
+    // names; the dispatch doesn't run there anyway (pass 1, R1.3).
+    lines.push('- Claude Code and Codex: not checked: this check searches PATH as macOS and Linux do, and the dispatch doesn\'t run on Windows.');
+  } else {
+    // Relative PATH entries are read from this process's folder, where the
+    // dispatch's own version reads run too.
+    const [claudeInstalls, codexInstalls] = await Promise.all([
+      readToolInstalls('claude', { env }),
+      readToolInstalls('codex', { env }),
+    ]);
+    const claude = claudeLines(claudeInstalls);
+    lines.push(...claude.lines);
+    if (!claude.ready) missing.push(claude.missing);
+    const codex = codexLines(codexInstalls, platform, supported);
+    lines.push(...codex.lines);
+    if (!codex.ready) missing.push(codex.missing);
+  }
 
   const rules = dispatchAskRules();
   const askRules = await reportAskRules({ rules, env, toolingRoot });

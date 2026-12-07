@@ -349,6 +349,8 @@ test('reviewer versions: only exact listed versions reach the launch', async (t)
     if (expected === 1) {
       // D-431 item 2: the refusal names the file that ran.
       assert.match(result.out, new RegExp(`Codex ${version.replaceAll('.', '\\.')} at \\S+/standin/bin/codex isn't a supported reviewer version on darwin \\(supported: 0\\.170\\.0, 0\\.172\\.0\\)`));
+      // The fixture's PATH holds no other codex, so no install of the machine's ran (pass 1, R1.8).
+      assert.match(result.out, /The relay checks exact versions only\. No other codex is on PATH\./);
       assert.match(result.out, /the Claude Code reviewer \(`--reviewer claude`\), which has no supported version on this platform either, or hand-run review/);
     }
   }

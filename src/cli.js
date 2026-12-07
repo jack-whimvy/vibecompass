@@ -24,7 +24,7 @@ import {
 import { shortRound, writeReadyMark } from './relay-mark.js';
 import { defaultConfirm, describeListedReviewers, refuseInsideRelayTurn, runReviewRelay } from './review-relay.js';
 import { dispatchAskRules, refuseGoInsideTurn, runDispatchGo, runDispatchRecover, runDispatchWait } from './dispatch.js';
-import { runDispatchCheck } from './dispatch-check.js';
+import { resolveCheckRoot, runDispatchCheck } from './dispatch-check.js';
 import { renderAskRulesReport, reportAskRules } from './claude-settings.js';
 import { checkProjectSessionReview, closeProjectSession, continueProjectSession, inferToolingRootForMemoryRoot, listProjectSessions, readLaneEnvironment, rebuildActiveSessionIndex, renderLaneInventoryLines, resolveActiveLaneContext, startProjectSession, switchProjectSession, writeLaneMarkerForSession } from './session.js';
 import { appendDecisionEntry, formatDecisionId, readNextDecisionId } from './decisions.js';
@@ -1993,14 +1993,11 @@ async function renderAskRulesText(options = {}, env = process.env) {
   const rules = dispatchAskRules();
   // D-431 item 3: which settings files already hold them, read only from
   // each file's permissions.ask list; nothing else is read or printed.
+  // With no --root, a lane marker that can't be read is named, and the
+  // project's files are read from the current folder (pass 1, R1.6).
   const cwd = path.resolve(options.cwd ?? process.cwd());
-  let rootDir;
-  try {
-    rootDir = (await resolveLaneMarkerContext({ cwd, explicitRootDir: options.rootDir ?? null })).rootDir;
-  } catch {
-    rootDir = path.resolve(cwd, options.rootDir ?? '.compass');
-  }
-  const toolingRoot = await inferToolingRootForMemoryRoot(rootDir);
+  const { rootDir, markerError } = await resolveCheckRoot(cwd, options.rootDir);
+  const toolingRoot = rootDir ? await inferToolingRootForMemoryRoot(rootDir) : cwd;
   const report = await reportAskRules({ rules, env, toolingRoot });
   return [
     'Ask rules for the go commands, for you to add to your own Claude Code settings (permissions.ask). The package writes no settings.',
@@ -2012,6 +2009,7 @@ async function renderAskRulesText(options = {}, env = process.env) {
     JSON.stringify({ permissions: { ask: rules } }, null, 2),
     '',
     'Already in your settings? Read only from each file\'s permissions.ask list; nothing else in them is read or printed, and nothing is written:',
+    ...(markerError ? [`- The lane marker near ${cwd} can't be read (${markerError}), so the project's files below are read from ${cwd}; pass --root <memory root> to name the project.`] : []),
     ...renderAskRulesReport(report, rules),
     '',
   ].join('\n');
