@@ -398,3 +398,39 @@ test('the check quotes a path with a space in the --version command it suggests 
   assert.ok(result.out.includes(`  Also on PATH: ${spaced} (version not read). Only the codex the OS runs was run; check another with its own --version (\`'${spaced}' --version\`).`), result.out);
   assert.match(result.out, new RegExp(`^- Codex: ${listed} `, 'm'));
 });
+
+test('from another folder, a long relative entry is looked up as written from the tooling root, never through a too-long absolute path (pass 6, R5.1)', async (t) => {
+  const f = await fixture(t);
+  await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  const relative = [...['a', 'b', 'c', 'd'].map((letter) => letter.repeat(200)), 'e'.repeat(170)].join('/');
+  const saved = process.cwd();
+  process.chdir(f.tempDir);
+  try {
+    await mkdir(relative, { recursive: true });
+    await symlink(process.execPath, `${relative}/codex`);
+  } finally {
+    process.chdir(saved);
+  }
+  const elsewhere = path.join(f.tempDir, 'worktrees', 'lane', 'app');
+  await mkdir(elsewhere, { recursive: true });
+  const result = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: elsewhere, extraEnv: { PATH: `${f.env.PATH}:${relative}` } });
+  assert.match(result.out, new RegExp(`^- Codex: .+/codex \\(${process.versions.node.replaceAll('.', '\\.')}\\) runs: not a listed reviewer version`, 'm'));
+  assert.doesNotMatch(result.out, /ENAMETOOLONG/);
+  process.chdir(f.tempDir);
+  try {
+    await rm('a'.repeat(200), { recursive: true, force: true });
+  } finally {
+    process.chdir(saved);
+  }
+});
+
+test('after a failed start the check advises no install and names the start as missing (pass 6, R5.3)', async (t) => {
+  const f = await fixture(t);
+  await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  await f.tool('codex-bin', 'codex', { version: '0.171.0' });
+  const result = await f.check({ extraEnv: { BIG: 'x'.repeat(2_000_000) } });
+  assert.equal(result.code, 1);
+  assert.match(result.out, /^- Codex: no codex on PATH starts: .+ \(starting it failed: E2BIG; the OS's search stops here\) \(listed on macOS: 0\.171\.0\)\. Its start failed, which ends the OS's search there: the cause is the start itself, not the PATH entry\.$/m);
+  assert.doesNotMatch(result.out, /Install Codex/);
+  assert.match(result.out, /a codex that starts \(E2BIG\)/);
+});

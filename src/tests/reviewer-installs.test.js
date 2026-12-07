@@ -420,6 +420,35 @@ test('on Windows: a link to a missing file is still the one Windows picks, the c
   assert.equal(listed[1].check, `& '${obrien.replace('’', '’’')}' --version`);
 });
 
+test('on Windows a quoted empty entry is the current folder, and a working link lists once with its file (pass 6, R1.1, R6.2)', async (t) => {
+  const dir = await tempDir(t);
+  const here = await tool(path.join(dir, 'here'), 'codex.exe', { version: '0.160.0' });
+  const b = await tool(path.join(dir, 'b'), 'codex.exe', { version: '0.171.0' });
+  const env = { Path: `"";${path.dirname(b)}`, NoDefaultCurrentDirectoryInExePath: '1' };
+  assert.equal((await readToolInstalls('codex', { platform: 'win32', cwd: path.dirname(here), env, uvVersion: '1.52.1' }))[0].path, path.join(path.dirname(here), 'codex.exe'));
+  // Without the quoted empty entry the setting keeps the current folder out.
+  assert.equal((await readToolInstalls('codex', { platform: 'win32', cwd: path.dirname(here), env: { ...env, Path: path.dirname(b) }, uvVersion: '1.52.1' }))[0].path, b);
+  // A link to the working install is the same file.
+  const linkDir = path.join(dir, 'link');
+  await mkdir(linkDir, { recursive: true });
+  await symlink(b, path.join(linkDir, 'codex.exe'));
+  const empty = path.join(dir, 'empty');
+  await mkdir(empty, { recursive: true });
+  const listed = await readToolInstalls('codex', { platform: 'win32', cwd: empty, env: { Path: `${path.dirname(b)};${linkDir}` } });
+  assert.deepEqual(listed.map((install) => install.path), [b]);
+});
+
+test('a relative install after the runner is checked from its folder, as written (pass 6, R5.1)', async (t) => {
+  const dir = await tempDir(t);
+  const first = await tool(path.join(dir, 'abs'), 'codex', { version: '0.147.0' });
+  await tool(path.join(dir, 'rel', 'bin'), 'codex', { version: '0.171.0' });
+  const installs = await readToolInstalls('codex', { cwd: path.join(dir, 'rel'), env: { PATH: `${path.dirname(first)}:bin` } });
+  assert.equal(installs[1].status, 'not-read');
+  assert.equal(installs[1].check, `cd ${path.join(dir, 'rel')} && bin/codex --version`);
+  const note = checkReviewerVersion({ tool: 'codex', version: '0.147.0', platform: 'darwin', supported: LISTED, installs }).message;
+  assert.ok(note.includes(`check another with its own --version (\`cd ${path.join(dir, 'rel')} && bin/codex --version\`)`), note);
+});
+
 test('file identity uses exact device and inode values, so two files never share one (pass 2, R1.9)', () => {
   const a = { dev: 16777232n, ino: 1152921500312571580n };
   const b = { dev: 16777232n, ino: 1152921500312571582n };

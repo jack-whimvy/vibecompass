@@ -29,7 +29,10 @@ package's installed text, command output, and help do.
   then each PATH entry, with `.com` then `.exe`) and prints the command to
   check another install in PowerShell's form. A start that fails at once,
   such as one with too large an environment, is reported as the start's
-  failure, not as a PATH entry to fix.
+  failure, not as a PATH entry to fix, and no install is advised then. A
+  relative PATH entry is read as written from the tooling root even when
+  the check runs elsewhere, and its install's check command runs from that
+  folder.
 - **The reviewer version refusal names the file it ran.** When the relay or
   the dispatch refuses a Codex version that isn't listed, or one whose
   version can't be read, the message now names the path of the `codex` that

@@ -319,7 +319,10 @@ async function windowsInstalls(command, { env, cwd, limit, launch, stopAfter, uv
     if (folder === '') continue;
     if (folder[0] === '"' || folder[0] === '\'') folder = folder.slice(1);
     if (folder.endsWith('"') || folder.endsWith('\'')) folder = folder.slice(0, -1);
-    if (folder !== '') folders.push(path.resolve(cwd, folder));
+    // libuv skips an empty entry before it removes quotes, so a quoted empty
+    // entry (`""`) searches the current folder at its place in PATH, even
+    // where the default current-folder search is off (pass 6, R1.1).
+    folders.push(folder === '' ? cwd : path.resolve(cwd, folder));
   }
   const hasExtension = /\.[^.]+$/.test(command);
   const names = [...(hasExtension ? [command] : []), `${command}.com`, `${command}.exe`];
@@ -340,11 +343,14 @@ async function windowsInstalls(command, { env, cwd, limit, launch, stopAfter, uv
         continue;
       }
       if (info.isDirectory()) continue;
+      // A working link counts as the file it reaches, so a file and a link to
+      // it list once (pass 6, R6.2); a broken one keeps its own identity.
+      let target = null;
       if (info.isSymbolicLink()) {
-        const target = await stat(candidate).catch(() => null);
+        target = await stat(candidate, { bigint: true }).catch(() => null);
         if (target?.isDirectory()) continue;
       }
-      const identity = fileIdentity(info);
+      const identity = fileIdentity(target ?? info);
       if (seenFiles.has(identity)) continue;
       seenFiles.add(identity);
       const check = versionCommandFor(candidate, 'win32');
@@ -446,7 +452,9 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
       continue;
     }
     if (runner) {
-      installs.push({ path: candidate, status: 'not-read', version: null });
+      // A relative entry's command runs it as written from its folder, which
+      // the absolute path might not reach within the path limit (pass 6, R5.1).
+      installs.push({ path: candidate, status: 'not-read', version: null, ...(written.startsWith('/') ? {} : { check: `cd ${shellWord(cwd)} && ${shellWord(written)} --version` }) });
       continue;
     }
     // The OS tries to start it, and so does this: the start's own result

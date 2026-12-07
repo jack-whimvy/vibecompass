@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { reportAskRules, renderAskRulesReport } from './claude-settings.js';
@@ -39,6 +40,39 @@ export async function resolveCheckRoot(cwd, explicitRootDir) {
   } catch (error) {
     return { rootDir: null, markerError: error instanceof Error ? error.message : String(error) };
   }
+}
+
+const ADAPTERS_URL = new URL('./relay-adapters.js', import.meta.url).href;
+
+/**
+ * The installs of a tool as a process whose folder is `cwd` finds them: the
+ * walk runs in a child Node process started there, with the same
+ * environment, and prints its result as JSON. Null when the child fails.
+ */
+function installsFromFolder(command, { env, cwd, platform }) {
+  return new Promise((resolve) => {
+    const script = `const m = await import(${JSON.stringify(ADAPTERS_URL)}); process.stdout.write(JSON.stringify(await m.readToolInstalls(${JSON.stringify(command)}, { platform: ${JSON.stringify(platform)} })));`;
+    let child;
+    try {
+      child = spawn(process.execPath, ['--input-type=module', '-e', script], { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch {
+      resolve(null);
+      return;
+    }
+    let out = '';
+    child.stdout.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => {
+      out += chunk;
+    });
+    child.on('error', () => resolve(null));
+    child.on('close', (code) => {
+      try {
+        resolve(code === 0 ? JSON.parse(out) : null);
+      } catch {
+        resolve(null);
+      }
+    });
+  });
 }
 
 async function realOrSame(dir) {
@@ -113,8 +147,11 @@ function codexLines(installs, platform, supported) {
     const stop = !stopped ? '' : stopped.phase === 'start'
       ? ' Its start failed, which ends the OS\'s search there: the cause is the start itself, not the PATH entry.'
       : ' The OS\'s search ends at that entry and reaches no later folder: fix or remove it.';
-    const fix = listed.length > 0 ? ` Install Codex ${listed.join(' or ')} first on PATH; the package installs nothing.` : '';
-    return { ready: false, missing, lines: [`- Codex: no codex on PATH starts: ${installs.map(describeInstall).join('; ')} (${listedText}).${stop}${fix}`] };
+    // After a failed start, installing another version isn't the fix, so no
+    // install is advised and the missing item names the start (pass 6, R5.3).
+    const startFailed = stopped?.phase === 'start';
+    const fix = listed.length > 0 && !startFailed ? ` Install Codex ${listed.join(' or ')} first on PATH; the package installs nothing.` : '';
+    return { ready: false, missing: startFailed ? `a codex that starts (${stopped.code})` : missing, lines: [`- Codex: no codex on PATH starts: ${installs.map(describeInstall).join('; ')} (${listedText}).${stop}${fix}`] };
   }
   const runs = `${first.path} (${first.version ?? 'version unreadable'}) runs`;
   if (first.version && listed.includes(first.version)) {
@@ -187,10 +224,16 @@ export async function runDispatchCheck(options = {}, deps = {}) {
   // R2.3). On Windows the search uses Windows' names and `;`, and the tool
   // lines still print (pass 2, R1.3).
   const lookup = { env, cwd: toolingRoot, platform: platform === 'win32' ? 'win32' : 'posix' };
-  const [claudeInstalls, codexInstalls] = await Promise.all([
-    readToolInstalls('claude', lookup),
-    readToolInstalls('codex', lookup),
-  ]);
+  // A relative entry is looked up as written only from the process's own
+  // folder, so from another folder the walk runs in a short child process
+  // whose folder is the tooling root, as the dispatch's runner's is, rather
+  // than through a longer absolute path (pass 6, R5.1).
+  const relativeEntries = platform !== 'win32' && typeof env?.PATH === 'string' && env.PATH.split(':').some((entry) => !entry.startsWith('/'));
+  const elsewhere = relativeEntries && (await realOrSame(toolingRoot)) !== (await realOrSame(process.cwd()));
+  const walk = (command) => (elsewhere
+    ? installsFromFolder(command, lookup).then((found) => found ?? readToolInstalls(command, lookup))
+    : readToolInstalls(command, lookup));
+  const [claudeInstalls, codexInstalls] = await Promise.all([walk('claude'), walk('codex')]);
   const claude = claudeLines(claudeInstalls);
   lines.push(...claude.lines);
   if (!claude.ready) missing.push(claude.missing);
