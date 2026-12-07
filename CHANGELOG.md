@@ -21,6 +21,9 @@ package's installed text, command output, and help do.
   since both are your choice. It records nothing, writes nothing, and runs
   anywhere, inside a dispatched turn too; it isn't a go. Run without
   `--root` next to a lane marker it can't read, it says so and isn't ready.
+  It looks the tools up from the project's tooling root, where the dispatch
+  starts them, so a relative PATH entry means the same folder for both; on
+  Windows it looks for `claude.exe` and `codex.exe` (or `.com`).
 - **The reviewer version refusal names the file it ran.** When the relay or
   the dispatch refuses a Codex version that isn't listed, or one whose
   version can't be read, the message now names the path of the `codex` that
@@ -30,8 +33,12 @@ package's installed text, command output, and help do.
   install a listed version first on PATH. A `codex` that is on PATH but
   can't start, such as a script whose interpreter is missing, is named as
   such instead of "wasn't found on PATH"; when a working one follows it, the
-  OS runs that one, as before. Before, the refusal named only the version,
-  so a second install earlier on PATH had to be found by hand.
+  OS runs that one, as before. Whether an install can start is read from the
+  file, never by running it, and where the OS's own search would stop (a
+  PATH entry it can't look in, such as a link loop), this one stops too and
+  says so. The suggested `--version` command quotes a path with spaces, and
+  a refusal runs the tool's `--version` once. Before, the refusal named only
+  the version, so a second install earlier on PATH had to be found by hand.
 - **`dispatch ask-rules` says which settings files already hold the rules.**
   After the rules it prints one line each for your user settings
   (`~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR` when

@@ -414,7 +414,7 @@ export async function runDispatchGo(options, deps = {}) {
     // (pass 1, R1.4).
     const reviewerGate = reviewerVersion.missing && (await findOnPath(reviewer, { env })).length === 0
       ? { ok: false, message: `${reviewer} wasn't found on PATH.` }
-      : await gateReviewerVersion({ tool: reviewer, version: reviewerVersion.ok ? reviewerVersion.version : null, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewer), env });
+      : await gateReviewerVersion({ tool: reviewer, version: reviewerVersion.ok ? reviewerVersion.version : null, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewer), env, observed: reviewerVersion });
     if (!reviewerGate.ok) throw new Error(`dispatch ${action} is refused: ${reviewerGate.message} Nothing was recorded or started.`);
   }
 

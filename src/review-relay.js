@@ -481,7 +481,7 @@ export async function runReviewRelay(options = {}, deps = {}) {
     if (reviewerVersion.missing && (await findOnPath(reviewerTool, { env })).length === 0) {
       throw new RelayStop('unsupported', `${reviewerTool} wasn't found on PATH. The relay installs nothing; install ${TOOL_NAMES[reviewerTool]}, choose the other reviewer, or review by hand.`);
     }
-    const reviewerGate = await gateReviewerVersion({ tool: reviewerTool, version: reviewerVersion.ok ? reviewerVersion.version : null, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewerTool), env });
+    const reviewerGate = await gateReviewerVersion({ tool: reviewerTool, version: reviewerVersion.ok ? reviewerVersion.version : null, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewerTool), env, observed: reviewerVersion });
     if (!reviewerGate.ok) {
       throw new RelayStop('unsupported', reviewerGate.message);
     }
@@ -1073,7 +1073,7 @@ async function reviewerTurn(ctx, { passNumber, mark, comparison, parsed, pastCap
   const state = ctx.getState();
   // Before each turn the installed version is checked again.
   const version = await readToolVersion(ctx.reviewerTool, { env: ctx.env });
-  const gate = await gateReviewerVersion({ tool: ctx.reviewerTool, version: version.ok ? version.version : null, platform: ctx.platform, supported: ctx.supported, env: ctx.env });
+  const gate = await gateReviewerVersion({ tool: ctx.reviewerTool, version: version.ok ? version.version : null, platform: ctx.platform, supported: ctx.supported, env: ctx.env, observed: version });
   if (!gate.ok) throw new RelayStop('unsupported', gate.message);
   // The pass is labelled with the version checked for this turn.
   ctx.reviewerVersion = version.version;

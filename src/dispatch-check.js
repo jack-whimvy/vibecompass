@@ -11,6 +11,7 @@ import {
   describeInstall,
   readToolInstalls,
   reviewerInstallsNote,
+  versionCommand,
 } from './relay-adapters.js';
 import { resolveReviewSettings } from './review-log.js';
 import { inferToolingRootForMemoryRoot } from './session.js';
@@ -58,7 +59,7 @@ function otherInstallLines(installs, tool) {
   const others = installs.filter((install) => install !== runner);
   if (others.length === 0) return [];
   const unread = others.find((install) => install.status === 'not-read');
-  return [`  Also on PATH: ${others.map(describeInstall).join('; ')}.${unread ? ` Only the ${tool} the OS runs was run; check another with its own --version (\`${unread.path} --version\`).` : ''}`];
+  return [`  Also on PATH: ${others.map(describeInstall).join('; ')}.${unread ? ` Only the ${tool} the OS runs was run; check another with its own --version (\`${versionCommand(unread.path)}\`).` : ''}`];
 }
 
 function claudeLines(installs) {
@@ -99,8 +100,9 @@ function codexLines(installs, platform, supported) {
   const missing = listed.length > 0 ? `Codex ${listed.join(' or ')} first on PATH` : 'a listed Codex version';
   const first = installs.find((install) => install.status === 'runs');
   if (!first) {
+    const stop = installs.some((install) => install.status === 'stops-search') ? ' The OS\'s search ends at that entry and reaches no later folder: fix or remove it.' : '';
     const fix = listed.length > 0 ? ` Install Codex ${listed.join(' or ')} first on PATH; the package installs nothing.` : '';
-    return { ready: false, missing, lines: [`- Codex: no codex on PATH starts: ${installs.map(describeInstall).join('; ')} (${listedText}).${fix}`] };
+    return { ready: false, missing, lines: [`- Codex: no codex on PATH starts: ${installs.map(describeInstall).join('; ')} (${listedText}).${stop}${fix}`] };
   }
   const runs = `${first.path} (${first.version ?? 'version unreadable'}) runs`;
   if (first.version && listed.includes(first.version)) {
@@ -167,24 +169,22 @@ export async function runDispatchCheck(options = {}, deps = {}) {
     missing.push('a memory root');
   }
 
-  if (platform === 'win32') {
-    // The search follows POSIX lookup, so on Windows it would miss `.exe`
-    // names; the dispatch doesn't run there anyway (pass 1, R1.3).
-    lines.push('- Claude Code and Codex: not checked: this check searches PATH as macOS and Linux do, and the dispatch doesn\'t run on Windows.');
-  } else {
-    // Relative PATH entries are read from this process's folder, where the
-    // dispatch's own version reads run too.
-    const [claudeInstalls, codexInstalls] = await Promise.all([
-      readToolInstalls('claude', { env }),
-      readToolInstalls('codex', { env }),
-    ]);
-    const claude = claudeLines(claudeInstalls);
-    lines.push(...claude.lines);
-    if (!claude.ready) missing.push(claude.missing);
-    const codex = codexLines(codexInstalls, platform, supported);
-    lines.push(...codex.lines);
-    if (!codex.ready) missing.push(codex.missing);
-  }
+  // The tools are looked up, and the one that runs is run, from the tooling
+  // root, where the dispatch's runner and its builder and reviewer turns
+  // start, so a relative PATH entry names the same folder for both (pass 2,
+  // R2.3). On Windows the search uses Windows' names and `;`, and the tool
+  // lines still print (pass 2, R1.3).
+  const lookup = { env, cwd: toolingRoot, platform: platform === 'win32' ? 'win32' : 'posix' };
+  const [claudeInstalls, codexInstalls] = await Promise.all([
+    readToolInstalls('claude', lookup),
+    readToolInstalls('codex', lookup),
+  ]);
+  const claude = claudeLines(claudeInstalls);
+  lines.push(...claude.lines);
+  if (!claude.ready) missing.push(claude.missing);
+  const codex = codexLines(codexInstalls, platform, supported);
+  lines.push(...codex.lines);
+  if (!codex.ready) missing.push(codex.missing);
 
   const rules = dispatchAskRules();
   const askRules = await reportAskRules({ rules, env, toolingRoot });

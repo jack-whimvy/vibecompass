@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
-import { access, stat } from 'node:fs/promises';
+import { access, open, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -204,11 +204,11 @@ export function compareVersions(left, right) {
 }
 
 /** Runs `<tool> --version` with a time limit. */
-export function readToolVersion(command, { env = process.env, timeoutMs = 20_000 } = {}) {
+export function readToolVersion(command, { env = process.env, timeoutMs = 20_000, cwd = undefined } = {}) {
   return new Promise((resolve) => {
     let child;
     try {
-      child = spawn(command, ['--version'], { env, stdio: ['ignore', 'pipe', 'pipe'] });
+      child = spawn(command, ['--version'], { env, stdio: ['ignore', 'pipe', 'pipe'], ...(cwd ? { cwd } : {}) });
     } catch (error) {
       resolve({ ok: false, version: null, raw: '', error: error instanceof Error ? error.message : String(error), missing: true });
       return;
@@ -249,42 +249,69 @@ export const DEFAULT_SEARCH_PATH = '/usr/bin:/bin';
  * user may run, a folder listed twice read once, and one file reached by two
  * names listed once, at its first place. The first is the one `spawn` runs.
  */
-export async function findOnPath(command, { env = process.env, cwd = process.cwd() } = {}) {
+export async function findOnPath(command, options = {}) {
+  return (await searchPath(command, options)).files;
+}
+
+// Looking a name up fails with these where the OS's own search goes on to
+// the next PATH entry; any other error ends its search there (pass 2, R1.1).
+const SEARCH_GOES_ON_CODES = new Set(['ENOENT', 'ENOTDIR', 'EACCES']);
+
+/** One file's identity, by device and inode as exact integers, so two files never share one (pass 2, R1.9). */
+export function fileIdentity(info) {
+  return `${BigInt(info.dev)}:${BigInt(info.ino)}`;
+}
+
+/** The file names Windows' search tries for a command: the name as given when it has an extension, else `.com` and `.exe`, as libuv does. */
+function windowsNames(command) {
+  return /\.[^\\/.]+$/.test(command) ? [command] : [`${command}.com`, `${command}.exe`];
+}
+
+/**
+ * The search findOnPath runs, with where it stopped: `{ files, stoppedAt }`,
+ * where `stoppedAt` is `{ path, code }` when looking a name up failed in a way
+ * that ends the OS's own search (a link loop, a name too long), so no file
+ * after it is listed, as the OS never reaches one (pass 2, R1.1). On
+ * Windows, PATH is split on `;` and each folder is tried with Windows' names
+ * (pass 2, R1.3).
+ */
+export async function searchPath(command, { env = process.env, cwd = process.cwd(), platform = process.platform } = {}) {
+  const windows = platform === 'win32';
   const seenFolders = new Set();
   const seenFiles = new Set();
-  const found = [];
+  const files = [];
   // As the OS searches (pass 1, R1.3): an unset PATH is the default search
   // path, and each entry is used as written, not normalized, so a `..` after
   // a missing folder finds nothing, as the OS finds nothing there. A
-  // relative entry is read from the folder the tool would start in.
-  const searchPath = typeof env?.PATH === 'string' ? env.PATH : DEFAULT_SEARCH_PATH;
-  for (const entry of searchPath.split(path.delimiter)) {
+  // relative entry is read from the folder the tool starts in.
+  const pathKey = windows ? Object.keys(env ?? {}).find((key) => key.toUpperCase() === 'PATH' && typeof env[key] === 'string') : 'PATH';
+  const raw = pathKey && typeof env?.[pathKey] === 'string' ? env[pathKey] : (windows ? '' : DEFAULT_SEARCH_PATH);
+  const names = windows ? windowsNames(command) : [command];
+  for (const entry of raw.split(windows ? ';' : ':')) {
     const folder = entry === '' ? '.' : entry;
     if (seenFolders.has(folder)) continue;
     seenFolders.add(folder);
-    const written = entry === '' ? command : `${folder.replace(/\/+$/, '') || '/'}/${command}`.replace(/^\/\//, '/');
-    const candidate = path.isAbsolute(written) ? written : `${cwd.replace(/\/+$/, '')}/${written}`;
-    try {
-      const info = await stat(candidate);
-      if (!info.isFile()) continue;
-      await access(candidate, fsConstants.X_OK);
-      // One file is one install, by device and inode, so a symbolic or hard
-      // link to it counts once (pass 1, R1.9).
-      const identity = `${info.dev}:${info.ino}`;
-      if (seenFiles.has(identity)) continue;
-      seenFiles.add(identity);
-      found.push(candidate);
-    } catch {
-      // Not there, not a file, or not ours to run: the shell skips it too.
+    for (const name of names) {
+      const written = entry === '' ? name : `${folder.replace(/[\\/]+$/, '') || path.sep}${path.sep}${name}`.replace(/^\/\//, '/');
+      const candidate = path.isAbsolute(written) ? written : `${cwd.replace(/[\\/]+$/, '')}${path.sep}${written}`;
+      try {
+        const info = await stat(candidate, { bigint: true });
+        if (!info.isFile()) continue;
+        await access(candidate, fsConstants.X_OK);
+        // One file is one install, so a symbolic or hard link to it counts once (pass 1, R1.9).
+        const identity = fileIdentity(info);
+        if (seenFiles.has(identity)) continue;
+        seenFiles.add(identity);
+        files.push(candidate);
+      } catch (error) {
+        // Not there, not a file, or not ours to run: the OS goes on too.
+        if (SEARCH_GOES_ON_CODES.has(error?.code)) continue;
+        return { files, stoppedAt: { path: candidate, code: error?.code ?? 'error' } };
+      }
     }
   }
-  return found;
+  return { files, stoppedAt: null };
 }
-
-// Starting a file fails with these when the OS's own search would skip it
-// and go on to the next one on PATH: not found when started (a script whose
-// interpreter is missing), or not permitted.
-const CANNOT_START_CODES = new Set(['ENOENT', 'EACCES']);
 
 /**
  * The installs of a tool on PATH, each with a status (D-432): `runs` for the
@@ -294,31 +321,73 @@ const CANNOT_START_CODES = new Set(['ENOENT', 'EACCES']);
  * one after it, which is never run. Only the files the OS itself would start
  * are run, each once, with the usual time limit.
  */
-export async function readToolInstalls(command, { env = process.env, cwd = process.cwd(), timeoutMs } = {}) {
-  const paths = await findOnPath(command, { env, cwd });
+export async function readToolInstalls(command, { env = process.env, cwd = process.cwd(), platform = process.platform, timeoutMs, observed = null } = {}) {
+  const { files, stoppedAt } = await searchPath(command, { env, cwd, platform });
   const installs = [];
   let started = false;
-  for (const file of paths) {
+  for (const file of files) {
     if (started) {
       installs.push({ path: file, status: 'not-read', version: null });
       continue;
     }
-    const read = await readToolVersion(file, { env, ...(timeoutMs ? { timeoutMs } : {}) });
-    if (CANNOT_START_CODES.has(read.code)) {
+    // Whether the OS would start it is read from the file, not by running it,
+    // so only the install that runs is ever run (pass 2, R2.2).
+    const start = await startCheck(file);
+    if (!start.starts) {
       installs.push({ path: file, status: 'cannot-start', version: null });
       continue;
     }
     started = true;
+    // A version read the caller already made, by the command's name, is this
+    // file's: one observation for the gate and the refusal (pass 2, R2.2).
+    const read = observed ?? await readToolVersion(file, { env, cwd, ...(timeoutMs ? { timeoutMs } : {}) });
     installs.push({ path: file, status: 'runs', version: read.ok ? read.version : null });
   }
+  if (!started && stoppedAt) installs.push({ path: stoppedAt.path, status: 'stops-search', code: stoppedAt.code, version: null });
   return installs;
+}
+
+/**
+ * Whether the OS would start a file, read from its first bytes, never run: a
+ * script whose `#!` interpreter is missing (ENOENT) or not permitted (EACCES)
+ * fails to start, and the OS's search goes on to the next one; anything else
+ * starts.
+ */
+export async function startCheck(file) {
+  let handle;
+  try {
+    handle = await open(file, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+    const buffer = Buffer.alloc(256);
+    const { bytesRead } = await handle.read(buffer, 0, 256, 0);
+    const head = buffer.subarray(0, bytesRead).toString('latin1');
+    if (!head.startsWith('#!')) return { starts: true };
+    const interpreter = head.slice(2).split('\n')[0].trim().split(/\s+/)[0];
+    if (!interpreter || !path.isAbsolute(interpreter)) return { starts: true };
+    try {
+      if (!(await stat(interpreter)).isFile()) return { starts: false, code: 'EACCES' };
+      await access(interpreter, fsConstants.X_OK);
+      return { starts: true };
+    } catch (error) {
+      return { starts: false, code: error?.code === 'EACCES' ? 'EACCES' : 'ENOENT' };
+    }
+  } catch {
+    return { starts: true };
+  } finally {
+    await handle?.close();
+  }
 }
 
 /** "/a/codex (0.171.0)", "/a/codex (version unreadable)", "/b/codex (version not read)", "/c/codex (can't start)". */
 export function describeInstall(install) {
   if (install.status === 'not-read') return `${install.path} (version not read)`;
   if (install.status === 'cannot-start') return `${install.path} (can't start)`;
+  if (install.status === 'stops-search') return `${install.path} (the OS's search stops here: ${install.code})`;
   return `${install.path} (${install.version ?? 'version unreadable'})`;
+}
+
+/** The command that reads one install's version, its path quoted for a shell (pass 2, R2.1). */
+export function versionCommand(file) {
+  return `${shellWord(file)} --version`;
 }
 
 /**
@@ -331,18 +400,22 @@ export function reviewerInstallsNote({ tool, name = TOOL_NAMES[tool] ?? tool, li
   const ran = installs.find((install) => install.status === 'runs') ?? null;
   // The install the refusal names: the one that runs, or, when none starts,
   // the first that can't.
-  const named = ran ?? installs.find((install) => install.status === 'cannot-start') ?? null;
+  const named = ran ?? installs.find((install) => install.status === 'cannot-start') ?? installs.find((install) => install.status === 'stops-search') ?? null;
   const others = installs.filter((install) => install !== named);
   const unread = others.filter((install) => install.status === 'not-read');
+  const stop = installs.find((install) => install.status === 'stops-search') ?? null;
   const wanted = `${name} ${listed.join(' or ')}`;
   const parts = [];
   if (others.length > 0) {
     parts.push(`Also on PATH: ${others.map(describeInstall).join('; ')}.`);
-  } else if (named) {
+  } else if (named && !stop) {
     parts.push(`No other ${tool} is on PATH.`);
   }
-  if (unread.length > 0) {
-    parts.push(`Only the ${tool} the OS runs was run; check another with its own --version (\`${unread[0].path} --version\`). If one is ${wanted}, put its folder ahead of ${ran ? path.dirname(ran.path) : 'the others'} on PATH; otherwise install ${wanted} first on PATH. The package installs nothing.`);
+  if (stop) {
+    // The OS's search ended there, so no later folder is searched (pass 2, R1.1).
+    parts.push(`The OS's search for ${tool} stops at ${stop.path} (${stop.code}) and reaches no later folder: fix or remove that PATH entry, and install ${wanted} first on PATH if none is there. The package installs nothing.`);
+  } else if (unread.length > 0) {
+    parts.push(`Only the ${tool} the OS runs was run; check another with its own --version (\`${versionCommand(unread[0].path)}\`). If one is ${wanted}, put its folder ahead of ${ran ? path.dirname(ran.path) : 'the others'} on PATH; otherwise install ${wanted} first on PATH. The package installs nothing.`);
   } else {
     parts.push(`Install ${wanted} first on PATH${ran ? `, ahead of ${path.dirname(ran.path)}` : ''}; the package installs nothing.`);
   }
@@ -364,11 +437,12 @@ export function checkReviewerVersion({ tool, version, platform, supported = SUPP
   const choices = `${otherTool ? `the ${TOOL_NAMES[otherTool]} reviewer (\`--reviewer ${otherTool}\`)${(supported?.[otherTool]?.[platform] ?? []).length > 0 ? '' : ', which has no supported version on this platform either'}, or ` : ''}hand-run review (\`review handoff <lane-id>\` in a reviewer you start)`;
   const ran = installs?.find((install) => install.status === 'runs')?.path ?? null;
   const stuck = !ran ? installs?.find((install) => install.status === 'cannot-start')?.path ?? null : null;
+  const stopped = !ran && !stuck ? installs?.find((install) => install.status === 'stops-search') ?? null : null;
   const at = ran ? ` at ${ran}` : '';
   const note = installs && listed.length > 0 ? reviewerInstallsNote({ tool, name, listed, installs }) : null;
   const withChoices = (text) => (note ? `${text} ${note} Or choose ${choices}.` : `${text} Choose ${choices}.`);
   if (!version) {
-    const where = ran ? ` from ${ran}` : stuck ? `: ${stuck} is on PATH but can't start` : '';
+    const where = ran ? ` from ${ran}` : stuck ? `: ${stuck} is on PATH but can't start` : stopped ? `: the OS's search stops at ${stopped.path} (${stopped.code})` : '';
     return { ok: false, listed, message: withChoices(`The ${name} reviewer's version couldn't be read${where}.`) };
   }
   if (listed.length === 0) {
@@ -386,10 +460,12 @@ export function checkReviewerVersion({ tool, version, platform, supported = SUPP
  * the file that ran and the others (D-431 item 2). The search runs only on a
  * refusal.
  */
-export async function gateReviewerVersion({ tool, version, platform, supported = SUPPORTED_REVIEWER_VERSIONS, otherTool = null, env = process.env }) {
+export async function gateReviewerVersion({ tool, version, platform, supported = SUPPORTED_REVIEWER_VERSIONS, otherTool = null, env = process.env, observed = null }) {
   const gate = checkReviewerVersion({ tool, version, platform, supported, otherTool });
   if (gate.ok) return gate;
-  const installs = await readToolInstalls(tool, { env }).catch(() => []);
+  // The caller's own version read (`observed`) stands for the install that
+  // runs, so a refusal runs no second probe (pass 2, R2.2).
+  const installs = await readToolInstalls(tool, { env, observed }).catch(() => []);
   return checkReviewerVersion({ tool, version, platform, supported, otherTool, installs });
 }
 

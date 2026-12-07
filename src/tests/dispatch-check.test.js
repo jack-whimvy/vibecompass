@@ -193,11 +193,19 @@ test('another platform, or no memory root, is not ready, and the rest is still r
   assert.match(linux.out, /^Not ready: missing macOS; a listed Codex version\.$/m);
   const windows = await f.check({ platform: 'win32' });
   assert.match(windows.out, /^- Platform: Windows: not supported; the dispatch runs on macOS\.$/m);
-  // POSIX lookup isn't claimed for Windows (pass 1, R1.3).
-  assert.match(windows.out, /^- Claude Code and Codex: not checked: this check searches PATH as macOS and Linux do, and the dispatch doesn't run on Windows\.$/m);
-  assert.doesNotMatch(windows.out, /^- Codex: /m);
-  assert.match(windows.out, /^Not ready: missing macOS\.$/m);
   assert.equal(windows.code, 1);
+  // On Windows the tools are still reported, found by Windows' names
+  // (`.com`, `.exe`) on a `;`-separated PATH (pass 2, R1.3).
+  const winBin = path.join(f.tempDir, 'win-bin');
+  await mkdir(winBin, { recursive: true });
+  for (const [name, line] of [['claude.exe', "echo '2.1.330 (Claude Code)'"], ['codex.exe', "echo 'codex-cli 0.171.0'"]]) {
+    await writeFile(path.join(winBin, name), `#!/bin/sh\n${line}\n`, 'utf8');
+    await chmod(path.join(winBin, name), 0o755);
+  }
+  const onWindows = await f.check({ platform: 'win32', extraEnv: { PATH: undefined, Path: `${path.join(f.tempDir, 'nothing')};${winBin}` } });
+  assert.match(onWindows.out, new RegExp(`^- Claude Code: ${path.join(winBin, 'claude.exe')} \\(2\\.1\\.330\\) runs: it meets the dispatch's minimum`, 'm'));
+  assert.match(onWindows.out, new RegExp(`^- Codex: ${path.join(winBin, 'codex.exe')} \\(0\\.171\\.0\\) runs: not a listed reviewer version \\(no Codex version is listed on Windows\\)\\.$`, 'm'));
+  assert.match(onWindows.out, /^Not ready: missing macOS; a listed Codex version\.$/m);
   const bare = await fixture(t, { root: false });
   await bare.tool('claude-bin', 'claude', { version: '2.1.330' });
   await bare.tool('codex-bin', 'codex', { version: '0.171.0' });
@@ -340,4 +348,33 @@ test('the report: every state of a settings file, and CLAUDE_CONFIG_DIR moving t
   const printed = await f.run(['dispatch', 'ask-rules', '--root', f.rootDir], { extraEnv: { CLAUDE_CONFIG_DIR: moved } });
   assert.ok(printed.out.includes(`- user settings, ${path.join(moved, 'settings.json')}: all six`), printed.out);
   assertNothingPrintedFromSettings(printed.out);
+});
+
+test('a relative PATH entry is read from the tooling root, where the dispatch starts its tools (pass 2, R2.3)', async (t) => {
+  const f = await fixture(t);
+  // The tools sit in <tooling root>/bin, named on PATH only as "bin".
+  const bin = path.join(f.tempDir, 'bin');
+  await mkdir(bin, { recursive: true });
+  for (const [name, line] of [['claude', "echo '2.1.330 (Claude Code)'"], ['codex', "echo 'codex-cli 0.171.0'"]]) {
+    await writeFile(path.join(bin, name), `#!/bin/sh\n${line}\n`, 'utf8');
+    await chmod(path.join(bin, name), 0o755);
+  }
+  // Run from another folder, as from a lane worktree, naming the root.
+  const elsewhere = path.join(f.tempDir, 'worktrees', 'lane', 'app');
+  await mkdir(elsewhere, { recursive: true });
+  const result = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: elsewhere, extraEnv: { PATH: 'bin' } });
+  assert.equal(result.code, 0, result.out);
+  assert.match(result.out, new RegExp(`^- Codex: ${path.join(bin, 'codex')} \\(0\\.171\\.0\\) runs: a listed reviewer version`, 'm'));
+  assert.match(result.out, new RegExp(`^- Claude Code: ${path.join(bin, 'claude')} \\(2\\.1\\.330\\) runs: `, 'm'));
+});
+
+test('the check quotes a path with a space in the --version command it suggests (pass 2, R2.1)', async (t) => {
+  const f = await fixture(t);
+  await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  const listed = await f.tool('npm-bin', 'codex', { version: '0.171.0' });
+  const spaced = await f.tool('Example Tools', 'codex', { version: '0.160.0' });
+  const result = await f.check();
+  assert.equal(result.code, 0, result.out);
+  assert.ok(result.out.includes(`  Also on PATH: ${spaced} (version not read). Only the codex the OS runs was run; check another with its own --version (\`'${spaced}' --version\`).`), result.out);
+  assert.match(result.out, new RegExp(`^- Codex: ${listed} `, 'm'));
 });
