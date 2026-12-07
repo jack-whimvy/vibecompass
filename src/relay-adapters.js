@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
-import { access, lstat, stat } from 'node:fs/promises';
+import { access, lstat, realpath, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -275,6 +275,14 @@ function candidateFor(entry, command, cwd) {
   return written.startsWith('/') ? written : `${cwd === '/' ? '' : cwd}/${written}`;
 }
 
+async function realOrResolved(dir) {
+  try {
+    return await realpath(dir);
+  } catch {
+    return path.resolve(dir);
+  }
+}
+
 /** The OS's longest path, which libuv's search measures each PATH entry against. */
 const PATH_MAX_BYTES = process.platform === 'linux' ? 4096 : 1024;
 
@@ -401,6 +409,7 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
   // libuv skips an entry at least as long as the whole PATH would be, capped
   // at PATH_MAX, before it builds the file name (pass 4, R1.1).
   const longest = Math.min(Buffer.byteLength(searchPath), PATH_MAX_BYTES - 1) + 1;
+  const sameFolder = (await realOrResolved(cwd)) === (await realOrResolved(process.cwd()));
   const installs = [];
   const seenEntries = new Set();
   const seenFiles = new Set();
@@ -417,7 +426,9 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
     // process's, which a relative lookup here couldn't reach.
     // An empty entry is the current folder; `./` keeps spawn from searching PATH again.
     const written = entry === '' ? `./${command}` : `${entry}/${command}`;
-    const probe = written.startsWith('/') || path.resolve(cwd) !== process.cwd() ? candidate : written;
+    // The same folder by any spelling (/tmp and /private/tmp) counts as this
+    // process's own, as the check compares it (pass 7, R5.1).
+    const probe = written.startsWith('/') || !sameFolder ? candidate : written;
     let info;
     try {
       info = await stat(probe, { bigint: true });
@@ -454,7 +465,9 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
     if (runner) {
       // A relative entry's command runs it as written from its folder, which
       // the absolute path might not reach within the path limit (pass 6, R5.1).
-      installs.push({ path: candidate, status: 'not-read', version: null, ...(written.startsWith('/') ? {} : { check: `cd ${shellWord(cwd)} && ${shellWord(written)} --version` }) });
+      // `./` in front keeps a first segment such as `TOOLS=v2` from being
+      // read as an assignment by the shell (pass 7, R5.1).
+      installs.push({ path: candidate, status: 'not-read', version: null, ...(written.startsWith('/') ? {} : { check: `cd ${shellWord(cwd)} && ${shellWord(written.startsWith('./') || written.startsWith('../') ? written : `./${written}`)} --version` }) });
       continue;
     }
     // The OS tries to start it, and so does this: the start's own result

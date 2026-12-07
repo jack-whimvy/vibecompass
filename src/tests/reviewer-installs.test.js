@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
@@ -387,6 +388,14 @@ test('a long relative PATH entry is looked up as written, as the OS looks it up,
     const gate = await gateReviewerVersion({ tool: 'codex', platform: 'darwin', supported: listedNode, env: { PATH: relative } });
     assert.equal(gate.ok, true, gate.message);
     if (process.platform === 'darwin') assert.equal((await readToolVersion('codex', { env: { PATH: relative } })).version, node);
+    // The same folder by another path (a link to it) is still this process's
+    // own, so the entry is looked up as written, not through the longer
+    // absolute path (pass 7, R5.1).
+    await symlink('.', 'self');
+    const aliased = await readToolInstalls('codex', { cwd: path.join(dir, 'self'), env: { PATH: relative } });
+    assert.equal(aliased.length, 1);
+    assert.equal(aliased[0].status, 'runs', JSON.stringify(aliased[0]));
+    assert.equal(aliased[0].version, node);
   } finally {
     // Removed by its relative path too, before the folder's own removal.
     await rm(parts[0], { recursive: true, force: true });
@@ -444,9 +453,16 @@ test('a relative install after the runner is checked from its folder, as written
   await tool(path.join(dir, 'rel', 'bin'), 'codex', { version: '0.171.0' });
   const installs = await readToolInstalls('codex', { cwd: path.join(dir, 'rel'), env: { PATH: `${path.dirname(first)}:bin` } });
   assert.equal(installs[1].status, 'not-read');
-  assert.equal(installs[1].check, `cd ${path.join(dir, 'rel')} && bin/codex --version`);
+  assert.equal(installs[1].check, `cd ${path.join(dir, 'rel')} && ./bin/codex --version`);
   const note = checkReviewerVersion({ tool: 'codex', version: '0.147.0', platform: 'darwin', supported: LISTED, installs }).message;
-  assert.ok(note.includes(`check another with its own --version (\`cd ${path.join(dir, 'rel')} && bin/codex --version\`)`), note);
+  assert.ok(note.includes(`check another with its own --version (\`cd ${path.join(dir, 'rel')} && ./bin/codex --version\`)`), note);
+  // A folder the shell would read as an assignment still runs the file
+  // (pass 7, R5.1): the command, run as given, prints its version.
+  await tool(path.join(dir, 'rel', 'TOOLS=v2'), 'codex', { version: '0.170.0' });
+  const assigned = await readToolInstalls('codex', { cwd: path.join(dir, 'rel'), env: { PATH: `${path.dirname(first)}:TOOLS=v2` } });
+  assert.equal(assigned[1].check, `cd ${path.join(dir, 'rel')} && ./TOOLS=v2/codex --version`);
+  const ran = spawnSync('/bin/sh', ['-c', assigned[1].check], { encoding: 'utf8' });
+  assert.equal(ran.stdout.trim(), 'codex-cli 0.170.0', ran.stderr);
 });
 
 test('file identity uses exact device and inode values, so two files never share one (pass 2, R1.9)', () => {

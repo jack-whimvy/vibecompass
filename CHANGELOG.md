@@ -32,7 +32,10 @@ package's installed text, command output, and help do.
   failure, not as a PATH entry to fix, and no install is advised then. A
   relative PATH entry is read as written from the tooling root even when
   the check runs elsewhere, and its install's check command runs from that
-  folder.
+  folder, by the same folder's other paths too. That lookup starts without
+  your `NODE_*` variables, so a `NODE_OPTIONS` preload in the project isn't
+  loaded by it (the tools still get your whole environment), and when it
+  fails the check says so and runs nothing again.
 - **The reviewer version refusal names the file it ran.** When the relay or
   the dispatch refuses a Codex version that isn't listed, or one whose
   version can't be read, the message now names the path of the `codex` that

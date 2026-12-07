@@ -7,6 +7,7 @@ import test from 'node:test';
 import { runCli } from '../cli.js';
 import { reportAskRules } from '../claude-settings.js';
 import { dispatchAskRules } from '../dispatch.js';
+import { runDispatchCheck } from '../dispatch-check.js';
 import { initializeProjectMemory } from '../init.js';
 import { captureIo } from './fixtures/relay-fixtures.js';
 
@@ -422,6 +423,47 @@ test('from another folder, a long relative entry is looked up as written from th
   } finally {
     process.chdir(saved);
   }
+});
+
+test('the lookup helper starts with no NODE_* setting, the probes still get the whole environment, and a failed helper is reported, never followed by a second run (pass 7, R7.1, R7.2)', async (t) => {
+  const f = await fixture(t);
+  await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  // A codex stand-in that records each run and the NODE_OPTIONS it was given.
+  const log = path.join(f.tempDir, 'ran.log');
+  const codexDir = path.join(f.tempDir, 'bins', 'codex-bin');
+  await mkdir(codexDir, { recursive: true });
+  await writeFile(path.join(codexDir, 'codex'), `#!/bin/sh\necho "ran $NODE_OPTIONS" >> '${log}'\necho 'codex-cli 0.171.0'\n`, 'utf8');
+  await chmod(path.join(codexDir, 'codex'), 0o755);
+  // A relative preload in the tooling root, which the helper would load if
+  // it started with the project's NODE_OPTIONS.
+  const marker = path.join(f.tempDir, 'preloaded');
+  await writeFile(path.join(f.tempDir, 'preload.cjs'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');\n`, 'utf8');
+  // A relative entry, so the check walks PATH from the tooling root in a helper.
+  const env = { ...f.env, PATH: `${f.env.PATH}:${codexDir}:relative-bin`, NODE_OPTIONS: '--require ./preload.cjs' };
+  assert.notEqual(await realpath(process.cwd()), f.tempDir);
+  const deps = { env, platform: 'darwin', supportedReviewerVersions: LISTED };
+
+  const ready = await runDispatchCheck({ rootDir: f.rootDir, cwd: f.tempDir }, deps);
+  assert.equal(ready.exitCode, 0, ready.text);
+  assert.equal(existsSync(marker), false, 'the helper loaded the project\'s preload');
+  assert.deepEqual((await readFile(log, 'utf8')).trim().split('\n'), ['ran --require ./preload.cjs']);
+
+  // A helper that prints to its stdout leaves the result alone (R7.2).
+  const noisy = path.join(f.tempDir, 'noisy-node');
+  await writeFile(noisy, `#!/bin/sh\necho noise\nexec '${process.execPath}' "$@"\n`, 'utf8');
+  await chmod(noisy, 0o755);
+  assert.equal((await runDispatchCheck({ rootDir: f.rootDir, cwd: f.tempDir }, { ...deps, helperNodePath: noisy })).exitCode, 0);
+
+  // A helper that fails after its walk ran the tool: reported, not run again.
+  await rm(log);
+  const failing = path.join(f.tempDir, 'failing-node');
+  await writeFile(failing, `#!/bin/sh\n'${process.execPath}' "$@"\nexit 3\n`, 'utf8');
+  await chmod(failing, 0o755);
+  const failed = await runDispatchCheck({ rootDir: f.rootDir, cwd: f.tempDir }, { ...deps, helperNodePath: failing });
+  assert.equal(failed.exitCode, 1);
+  assert.ok(failed.text.includes(`- Codex: couldn't be looked up from the tooling root, ${f.tempDir} (the helper ended with 3); nothing was run again here.`), failed.text);
+  assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 1, 'the tool ran again after the helper failed');
+  assert.match(failed.text, /^Not ready: missing Claude Code's lookup; Codex's lookup\.$/m);
 });
 
 test('after a failed start the check advises no install and names the start as missing (pass 6, R5.3)', async (t) => {

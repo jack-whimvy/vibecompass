@@ -44,32 +44,49 @@ export async function resolveCheckRoot(cwd, explicitRootDir) {
 
 const ADAPTERS_URL = new URL('./relay-adapters.js', import.meta.url).href;
 
+/** An environment for starting the helper itself: no `NODE_*` setting, so nothing the project sets (a `NODE_OPTIONS` preload) runs in it (pass 7, R7.1). */
+function helperStartEnv(env) {
+  const clean = {};
+  for (const [name, value] of Object.entries(env ?? {})) {
+    if (!name.toUpperCase().startsWith('NODE_')) clean[name] = value;
+  }
+  return clean;
+}
+
 /**
  * The installs of a tool as a process whose folder is `cwd` finds them: the
- * walk runs in a child Node process started there, with the same
- * environment, and prints its result as JSON. Null when the child fails.
+ * walk runs in a child Node process started there. The child starts with no
+ * `NODE_*` setting (pass 7, R7.1), gets the full environment for the tool
+ * probes on its stdin, and returns its result on a channel of its own, file
+ * descriptor 3, so nothing printed elsewhere can spoil it (R7.2). Resolves
+ * `{ ok, installs }`, or `{ ok: false, reason }` when the child fails; the
+ * caller never runs the walk again then, since the child may have started a
+ * tool (R7.2).
  */
-function installsFromFolder(command, { env, cwd, platform }) {
+export function installsFromFolder(command, { env, cwd, platform, nodePath = process.execPath }) {
   return new Promise((resolve) => {
-    const script = `const m = await import(${JSON.stringify(ADAPTERS_URL)}); process.stdout.write(JSON.stringify(await m.readToolInstalls(${JSON.stringify(command)}, { platform: ${JSON.stringify(platform)} })));`;
+    const script = `import { readFileSync, writeSync } from 'node:fs'; const m = await import(${JSON.stringify(ADAPTERS_URL)}); const env = JSON.parse(readFileSync(0, 'utf8')); const out = Buffer.from(JSON.stringify(await m.readToolInstalls(${JSON.stringify(command)}, { env, platform: ${JSON.stringify(platform)} }))); for (let at = 0; at < out.length;) at += writeSync(3, out, at);`;
     let child;
     try {
-      child = spawn(process.execPath, ['--input-type=module', '-e', script], { cwd, env, stdio: ['ignore', 'pipe', 'ignore'] });
-    } catch {
-      resolve(null);
+      child = spawn(nodePath, ['--input-type=module', '-e', script], { cwd, env: helperStartEnv(env), stdio: ['pipe', 'ignore', 'ignore', 'pipe'] });
+    } catch (error) {
+      resolve({ ok: false, reason: error?.code ?? 'the helper didn\'t start' });
       return;
     }
     let out = '';
-    child.stdout.setEncoding('utf8');
-    child.stdout.on('data', (chunk) => {
+    child.stdio[3].setEncoding('utf8');
+    child.stdio[3].on('data', (chunk) => {
       out += chunk;
     });
-    child.on('error', () => resolve(null));
+    child.stdin.on('error', () => {});
+    child.stdin.end(JSON.stringify(env ?? {}));
+    child.on('error', (error) => resolve({ ok: false, reason: error?.code ?? 'the helper didn\'t start' }));
     child.on('close', (code) => {
       try {
-        resolve(code === 0 ? JSON.parse(out) : null);
+        const installs = JSON.parse(out);
+        resolve(code === 0 && Array.isArray(installs) ? { ok: true, installs } : { ok: false, reason: `the helper ended with ${code}` });
       } catch {
-        resolve(null);
+        resolve({ ok: false, reason: 'the helper returned no result' });
       }
     });
   });
@@ -104,7 +121,15 @@ function otherInstallLines(installs, tool) {
   return [`  Also on PATH: ${others.map(describeInstall).join('; ')}.${unread ? ` Only the ${tool} the OS runs was run; check another with its own --version (\`${unread.check ?? versionCommand(unread.path)}\`).` : ''}`];
 }
 
+/** The line for a tool whose lookup from the tooling root failed (pass 7, R7.2). */
+function lookupFailedLine(name, install) {
+  return `- ${name}: couldn't be looked up from the tooling root, ${install.path} (${install.reason}); nothing was run again here.`;
+}
+
 function claudeLines(installs) {
+  if (installs[0]?.status === 'lookup-failed') {
+    return { ready: false, missing: 'Claude Code\'s lookup', lines: [lookupFailedLine('Claude Code', installs[0])] };
+  }
   if (installs.length === 0) {
     return { ready: false, missing: `Claude Code ${DISPATCH_BUILDER_MIN_VERSION} or later on PATH`, lines: [`- Claude Code: no claude on PATH. A dispatched builder needs Claude Code ${DISPATCH_BUILDER_MIN_VERSION} or later.`] };
   }
@@ -132,6 +157,9 @@ function claudeLines(installs) {
 function codexLines(installs, platform, supported) {
   const listed = [...(supported?.codex?.[platform] ?? [])];
   const listedText = listed.length > 0 ? `listed on ${PLATFORM_NAMES[platform] ?? platform}: ${listed.join(', ')}` : `no Codex version is listed on ${PLATFORM_NAMES[platform] ?? platform}`;
+  if (installs[0]?.status === 'lookup-failed') {
+    return { ready: false, missing: 'Codex\'s lookup', lines: [lookupFailedLine('Codex', installs[0])] };
+  }
   if (installs.length === 0) {
     return {
       ready: false,
@@ -230,8 +258,10 @@ export async function runDispatchCheck(options = {}, deps = {}) {
   // than through a longer absolute path (pass 6, R5.1).
   const relativeEntries = platform !== 'win32' && typeof env?.PATH === 'string' && env.PATH.split(':').some((entry) => !entry.startsWith('/'));
   const elsewhere = relativeEntries && (await realOrSame(toolingRoot)) !== (await realOrSame(process.cwd()));
+  // A helper that fails is reported, never followed by a second walk here,
+  // since it may already have started a tool (pass 7, R7.2).
   const walk = (command) => (elsewhere
-    ? installsFromFolder(command, lookup).then((found) => found ?? readToolInstalls(command, lookup))
+    ? installsFromFolder(command, { ...lookup, ...(deps.helperNodePath ? { nodePath: deps.helperNodePath } : {}) }).then((found) => (found.ok ? found.installs : [{ path: toolingRoot, status: 'lookup-failed', reason: found.reason, version: null }]))
     : readToolInstalls(command, lookup));
   const [claudeInstalls, codexInstalls] = await Promise.all([walk('claude'), walk('codex')]);
   const claude = claudeLines(claudeInstalls);
