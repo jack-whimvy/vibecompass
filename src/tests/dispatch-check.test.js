@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,12 +35,14 @@ async function fixture(t, { review = ['check: block', 'round_cap: 5'], root = tr
   await mkdir(home, { recursive: true });
   const bins = path.join(tempDir, 'bins');
   const env = { PATH: '', HOME: home };
-  const tool = async (folder, name, { version = null, exit = 0 } = {}) => {
+  const tool = async (folder, name, { version = null, exit = 0, log = null, broken = false } = {}) => {
     const dir = path.join(bins, folder);
     await mkdir(dir, { recursive: true });
     const file = path.join(dir, name);
     const print = version ? (name === 'claude' ? `echo '${version} (Claude Code)'` : `echo 'codex-cli ${version}'`) : '';
-    await writeFile(file, `#!/bin/sh\n${print}\nexit ${exit}\n`, 'utf8');
+    const ran = log ? `echo ran >> '${log}'\n` : '';
+    // `broken`: a script whose interpreter is missing, which can't start.
+    await writeFile(file, broken ? '#!/nonexistent/interpreter\n' : `#!/bin/sh\n${ran}${print}\nexit ${exit}\n`, 'utf8');
     await chmod(file, 0o755);
     env.PATH = env.PATH ? `${env.PATH}:${dir}` : dir;
     return file;
@@ -94,16 +97,37 @@ test('ready: the platform, the tools that run, the ask rules, and the review set
   assertNothingPrintedFromSettings(result.out);
 });
 
-test('a wrong codex ahead of a listed one: not ready, with every install and the fix', async (t) => {
+test('a wrong codex ahead of another: not ready, the other listed by path and never run, the fix once', async (t) => {
   const f = await fixture(t);
   await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  const log = path.join(f.tempDir, 'ran.log');
   const wrong = await f.tool('homebrew', 'codex', { version: '0.147.0' });
-  const listed = await f.tool('npm-bin', 'codex', { version: '0.171.0' });
+  const listed = await f.tool('npm-bin', 'codex', { version: '0.171.0', log });
   const result = await f.check();
   assert.equal(result.code, 1, result.out);
-  assert.match(result.out, new RegExp(`^- Codex: ${wrong} \\(0\\.147\\.0\\) runs: not a listed reviewer version \\(listed on macOS: 0\\.171\\.0\\)\\. Also on PATH: ${listed} \\(0\\.171\\.0, listed\\)\\. The first codex on PATH runs: put ${path.dirname(listed)} ahead of ${path.dirname(wrong)} on PATH, or remove ${wrong}\\.$`, 'm'));
-  assert.match(result.out, new RegExp(`^  Also on PATH: ${listed} \\(0\\.171\\.0, listed\\)$`, 'm'));
+  assert.match(result.out, new RegExp(`^- Codex: ${wrong} \\(0\\.147\\.0\\) runs: not a listed reviewer version \\(listed on macOS: 0\\.171\\.0\\)\\. Also on PATH: ${listed} \\(version not read\\)\\. Only the codex the OS runs was run; check another with its own --version \\(\`${listed} --version\`\\)\\. If one is Codex 0\\.171\\.0, put its folder ahead of ${path.dirname(wrong)} on PATH; otherwise install Codex 0\\.171\\.0 first on PATH\\. The package installs nothing\\.$`, 'm'));
+  // The other install prints once, in the fix (pass 1, R1.9), and was never run (D-432).
+  assert.equal(result.out.split(`${listed} (version not read)`).length - 1, 1, result.out);
+  assert.equal(existsSync(log), false, 'the check ran no install the OS wouldn\'t run');
+  assert.doesNotMatch(result.out, /remove/);
   assert.match(result.out, /^Not ready: missing Codex 0\.171\.0 first on PATH\.$/m);
+});
+
+test('a codex that can\'t start is skipped as the OS skips it, and the next one runs (D-432)', async (t) => {
+  const f = await fixture(t);
+  await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  const broken = await f.tool('homebrew', 'codex', { broken: true });
+  const listed = await f.tool('npm-bin', 'codex', { version: '0.171.0' });
+  const ready = await f.check();
+  assert.equal(ready.code, 0, ready.out);
+  assert.match(ready.out, new RegExp(`^- Codex: ${listed} \\(0\\.171\\.0\\) runs: a listed reviewer version \\(listed on macOS: 0\\.171\\.0\\)\\.$`, 'm'));
+  assert.match(ready.out, new RegExp(`^  Also on PATH: ${broken} \\(can't start\\)\\.$`, 'm'));
+  const alone = await fixture(t);
+  await alone.tool('claude-bin', 'claude', { version: '2.1.330' });
+  const only = await alone.tool('homebrew', 'codex', { broken: true });
+  const none = await alone.check();
+  assert.equal(none.code, 1);
+  assert.match(none.out, new RegExp(`^- Codex: no codex on PATH starts: ${only} \\(can't start\\) \\(listed on macOS: 0\\.171\\.0\\)\\. Install Codex 0\\.171\\.0 first on PATH; the package installs nothing\\.$`, 'm'));
 });
 
 test('each tool missing, unreadable, too old, or newer than checked', async (t) => {
@@ -120,7 +144,7 @@ test('each tool missing, unreadable, too old, or newer than checked', async (t) 
   const unreadable = await f.check();
   assert.equal(unreadable.code, 1);
   assert.match(unreadable.out, new RegExp(`^- Claude Code: ${claude} \\(version unreadable\\) runs: Claude Code's version couldn't be read; a dispatched builder needs Claude Code 2\\.1\\.330 or later\\.$`, 'm'));
-  assert.match(unreadable.out, new RegExp(`^- Codex: ${codex} \\(version unreadable\\) runs: its version couldn't be read \\(listed on macOS: 0\\.171\\.0\\)\\. No other codex is on PATH\\. Install Codex 0\\.171\\.0 first on PATH, ahead of ${path.dirname(codex)}, or remove ${codex}; the package installs nothing\\.$`, 'm'));
+  assert.match(unreadable.out, new RegExp(`^- Codex: ${codex} \\(version unreadable\\) runs: its version couldn't be read \\(listed on macOS: 0\\.171\\.0\\)\\. No other codex is on PATH\\. Install Codex 0\\.171\\.0 first on PATH, ahead of ${path.dirname(codex)}; the package installs nothing\\.$`, 'm'));
 });
 
 test('Claude Code older than the minimum is not ready; newer runs, with the newest checked named', async (t) => {
@@ -139,10 +163,11 @@ test('Claude Code older than the minimum is not ready; newer runs, with the newe
   assert.match(ran.out, /runs: Claude Code 2\.2\.0 is newer than the newest version checked with the dispatch \(2\.1\.330\); it runs, and each turn's init is checked\.$/m);
 });
 
-test('two Claude Code installs are both listed, and one file reached by two names once', async (t) => {
+test('two Claude Code installs are both listed, the second unread, and one file reached by two names once', async (t) => {
   const f = await fixture(t);
+  const log = path.join(f.tempDir, 'ran.log');
   const first = await f.tool('native', 'claude', { version: '2.1.330' });
-  const second = await f.tool('npm-claude', 'claude', { version: '2.1.318' });
+  const second = await f.tool('npm-claude', 'claude', { version: '2.1.318', log });
   const linkDir = path.join(f.tempDir, 'bins', 'link');
   await mkdir(linkDir, { recursive: true });
   await symlink(first, path.join(linkDir, 'claude'));
@@ -151,8 +176,9 @@ test('two Claude Code installs are both listed, and one file reached by two name
   const result = await f.check();
   assert.equal(result.code, 0, result.out);
   assert.match(result.out, new RegExp(`^- Claude Code: ${first} \\(2\\.1\\.330\\) runs: `, 'm'));
-  assert.match(result.out, new RegExp(`^  Also on PATH: ${second} \\(2\\.1\\.318\\)$`, 'm'));
+  assert.match(result.out, new RegExp(`^  Also on PATH: ${second} \\(version not read\\)\\. Only the claude the OS runs was run; check another with its own --version \\(\`${second} --version\`\\)\\.$`, 'm'));
   assert.equal(result.out.split('Also on PATH').length - 1, 1, 'the linked name is the same file');
+  assert.equal(existsSync(log), false, 'the second install was never run (D-432)');
 });
 
 test('another platform, or no memory root, is not ready, and the rest is still reported', async (t) => {

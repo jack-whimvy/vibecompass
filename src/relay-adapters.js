@@ -228,7 +228,7 @@ export function readToolVersion(command, { env = process.env, timeoutMs = 20_000
     });
     child.on('error', (error) => {
       clearTimeout(timer);
-      resolve({ ok: false, version: null, raw: '', error: error instanceof Error ? error.message : String(error), missing: error?.code === 'ENOENT' });
+      resolve({ ok: false, version: null, raw: '', error: error instanceof Error ? error.message : String(error), missing: error?.code === 'ENOENT', code: error?.code ?? null });
     });
     child.on('close', (code) => {
       clearTimeout(timer);
@@ -281,44 +281,70 @@ export async function findOnPath(command, { env = process.env, cwd = process.cwd
   return found;
 }
 
+// Starting a file fails with these when the OS's own search would skip it
+// and go on to the next one on PATH: not found when started (a script whose
+// interpreter is missing), or not permitted.
+const CANNOT_START_CODES = new Set(['ENOENT', 'EACCES']);
+
 /**
- * Each install of a tool on PATH with the version its own `--version`
- * prints, the one that runs first (D-431 items 1 and 2). It runs each file's
- * `--version`, with the usual time limit, and nothing else.
+ * The installs of a tool on PATH, each with a status (D-432): `runs` for the
+ * one the OS runs, the first that starts, with the version its own
+ * `--version` prints (null when it printed none); `cannot-start` for one
+ * before it that failed to start, which the OS skips; and `not-read` for every
+ * one after it, which is never run. Only the files the OS itself would start
+ * are run, each once, with the usual time limit.
  */
 export async function readToolInstalls(command, { env = process.env, cwd = process.cwd(), timeoutMs } = {}) {
   const paths = await findOnPath(command, { env, cwd });
-  return Promise.all(paths.map(async (file) => {
+  const installs = [];
+  let started = false;
+  for (const file of paths) {
+    if (started) {
+      installs.push({ path: file, status: 'not-read', version: null });
+      continue;
+    }
     const read = await readToolVersion(file, { env, ...(timeoutMs ? { timeoutMs } : {}) });
-    return { path: file, version: read.ok ? read.version : null };
-  }));
+    if (CANNOT_START_CODES.has(read.code)) {
+      installs.push({ path: file, status: 'cannot-start', version: null });
+      continue;
+    }
+    started = true;
+    installs.push({ path: file, status: 'runs', version: read.ok ? read.version : null });
+  }
+  return installs;
 }
 
-/** "/a/codex (0.171.0, listed)", "/b/codex (0.147.0)", "/c/codex (version unreadable)". */
-export function describeInstall(install, listed = []) {
-  if (!install.version) return `${install.path} (version unreadable)`;
-  return `${install.path} (${install.version}${listed.includes(install.version) ? ', listed' : ''})`;
+/** "/a/codex (0.171.0)", "/a/codex (version unreadable)", "/b/codex (version not read)", "/c/codex (can't start)". */
+export function describeInstall(install) {
+  if (install.status === 'not-read') return `${install.path} (version not read)`;
+  if (install.status === 'cannot-start') return `${install.path} (can't start)`;
+  return `${install.path} (${install.version ?? 'version unreadable'})`;
 }
 
 /**
- * What a refusal says about the files on PATH (D-431 item 2): the one that
- * ran, every other with its version, and the fix. `installs` comes from
- * readToolInstalls; empty when the search found none.
+ * What a refusal or the check says about the installs on PATH (D-432 items
+ * 2 and 3): every install but the one that runs, as describeInstall lists
+ * it, and the fix. It never advises removing the install that runs, since
+ * the next one's version isn't read (pass 1, R1.2).
  */
 export function reviewerInstallsNote({ tool, name = TOOL_NAMES[tool] ?? tool, listed, installs }) {
-  const ran = installs[0] ?? null;
-  const others = installs.slice(1);
+  const ran = installs.find((install) => install.status === 'runs') ?? null;
+  // The install the refusal names: the one that runs, or, when none starts,
+  // the first that can't.
+  const named = ran ?? installs.find((install) => install.status === 'cannot-start') ?? null;
+  const others = installs.filter((install) => install !== named);
+  const unread = others.filter((install) => install.status === 'not-read');
+  const wanted = `${name} ${listed.join(' or ')}`;
   const parts = [];
   if (others.length > 0) {
-    parts.push(`Also on PATH: ${others.map((install) => describeInstall(install, listed)).join('; ')}.`);
-  } else if (ran) {
+    parts.push(`Also on PATH: ${others.map(describeInstall).join('; ')}.`);
+  } else if (named) {
     parts.push(`No other ${tool} is on PATH.`);
   }
-  const usable = others.find((install) => install.version && listed.includes(install.version));
-  if (usable && ran) {
-    parts.push(`The first ${tool} on PATH runs: put ${path.dirname(usable.path)} ahead of ${path.dirname(ran.path)} on PATH, or remove ${ran.path}.`);
+  if (unread.length > 0) {
+    parts.push(`Only the ${tool} the OS runs was run; check another with its own --version (\`${unread[0].path} --version\`). If one is ${wanted}, put its folder ahead of ${ran ? path.dirname(ran.path) : 'the others'} on PATH; otherwise install ${wanted} first on PATH. The package installs nothing.`);
   } else {
-    parts.push(`Install ${name} ${listed.join(' or ')} first on PATH${ran ? `, ahead of ${path.dirname(ran.path)}, or remove ${ran.path}` : ''}; the package installs nothing.`);
+    parts.push(`Install ${wanted} first on PATH${ran ? `, ahead of ${path.dirname(ran.path)}` : ''}; the package installs nothing.`);
   }
   return parts.join(' ');
 }
@@ -328,19 +354,22 @@ export function reviewerInstallsNote({ tool, name = TOOL_NAMES[tool] ?? tool, li
  * this adapter and platform reaches the launch. An unlisted one, even between
  * two listed ones, stops with the choices. Given the installs on PATH
  * (readToolInstalls), an unlisted or unreadable version's refusal names the
- * file that ran, every other install with its version, and the fix (D-431
- * item 2); `gateReviewerVersion` reads them when the gate refuses.
+ * file that ran (or, when none starts, the one that can't), the other
+ * installs, and the fix (D-431 item 2, D-432); `gateReviewerVersion` reads
+ * them when the gate refuses.
  */
 export function checkReviewerVersion({ tool, version, platform, supported = SUPPORTED_REVIEWER_VERSIONS, otherTool = null, installs = null }) {
   const listed = [...(supported?.[tool]?.[platform] ?? [])];
   const name = TOOL_NAMES[tool] ?? tool;
   const choices = `${otherTool ? `the ${TOOL_NAMES[otherTool]} reviewer (\`--reviewer ${otherTool}\`)${(supported?.[otherTool]?.[platform] ?? []).length > 0 ? '' : ', which has no supported version on this platform either'}, or ` : ''}hand-run review (\`review handoff <lane-id>\` in a reviewer you start)`;
-  const ran = installs?.[0]?.path ?? null;
+  const ran = installs?.find((install) => install.status === 'runs')?.path ?? null;
+  const stuck = !ran ? installs?.find((install) => install.status === 'cannot-start')?.path ?? null : null;
   const at = ran ? ` at ${ran}` : '';
   const note = installs && listed.length > 0 ? reviewerInstallsNote({ tool, name, listed, installs }) : null;
   const withChoices = (text) => (note ? `${text} ${note} Or choose ${choices}.` : `${text} Choose ${choices}.`);
   if (!version) {
-    return { ok: false, listed, message: withChoices(`The ${name} reviewer's version couldn't be read${ran ? ` from ${ran}` : ''}.`) };
+    const where = ran ? ` from ${ran}` : stuck ? `: ${stuck} is on PATH but can't start` : '';
+    return { ok: false, listed, message: withChoices(`The ${name} reviewer's version couldn't be read${where}.`) };
   }
   if (listed.length === 0) {
     return { ok: false, listed, message: `The ${name} reviewer isn't enabled on ${platform}: no ${name} version has passed its capability checks there yet. Installed: ${version}${at}. Choose ${choices}.` }; // D-419 item 5

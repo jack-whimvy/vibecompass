@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { chmod, link, mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -82,43 +82,59 @@ test('the relay fixtures\' PATH keeps no folder that holds a codex or claude (pa
   assert.equal(standinPath(bin, [withCodex, plain, '', withClaude, '/usr/bin'].join(':')), [bin, plain, '/usr/bin'].join(':'));
 });
 
-test('readToolInstalls reads each install\'s own version, unreadable ones as null', async (t) => {
+test('readToolInstalls runs only the install the OS runs, skipping one that can\'t start, and lists the rest unread (D-432)', async (t) => {
   const dir = await tempDir(t);
+  const log = path.join(dir, 'ran.log');
   const first = await tool(path.join(dir, 'a'), 'codex', { version: '0.147.0' });
-  const broken = await tool(path.join(dir, 'b'), 'codex', { version: '0.171.0', exit: 1 });
-  const third = await tool(path.join(dir, 'c'), 'codex', { version: '0.171.0' });
-  const env = { PATH: [path.dirname(first), path.dirname(broken), path.dirname(third)].join(':') };
+  const second = await tool(path.join(dir, 'b'), 'codex', { version: '0.171.0', log });
+  const third = await tool(path.join(dir, 'c'), 'codex', { version: '0.171.0', log });
+  const env = { PATH: [path.dirname(first), path.dirname(second), path.dirname(third)].join(':') };
   assert.deepEqual(await readToolInstalls('codex', { env }), [
-    { path: first, version: '0.147.0' },
-    { path: broken, version: null },
-    { path: third, version: '0.171.0' },
+    { path: first, status: 'runs', version: '0.147.0' },
+    { path: second, status: 'not-read', version: null },
+    { path: third, status: 'not-read', version: null },
   ]);
+  assert.equal(existsSync(log), false, 'no install after the one that runs was run');
+  // The one that runs printed no version: it still runs, its version unreadable.
+  const silent = await tool(path.join(dir, 's'), 'codex', { version: '0.171.0', exit: 1 });
+  assert.deepEqual(await readToolInstalls('codex', { env: { PATH: [path.dirname(silent), path.dirname(second)].join(':') } }), [
+    { path: silent, status: 'runs', version: null },
+    { path: second, status: 'not-read', version: null },
+  ]);
+  assert.equal(existsSync(log), false);
+  // A first that can't start (its interpreter missing) is skipped, as the OS skips it, and the next one runs.
+  const broken = await tool(path.join(dir, 'x'), 'codex', { version: '0.147.0' });
+  await writeFile(broken, '#!/nonexistent/interpreter\n', 'utf8');
+  assert.deepEqual(await readToolInstalls('codex', { env: { PATH: [path.dirname(broken), path.dirname(third), path.dirname(second)].join(':') } }), [
+    { path: broken, status: 'cannot-start', version: null },
+    { path: third, status: 'runs', version: '0.171.0' },
+    { path: second, status: 'not-read', version: null },
+  ]);
+  assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 1, 'only the install the OS runs ran');
 });
 
-test('the refusal names the file that ran, the others with their versions, and the fix', () => {
+test('the refusal names the file that ran, the others by path, and a fix that never removes the one that runs', () => {
   const base = { tool: 'codex', platform: 'darwin', supported: LISTED, otherTool: 'claude' };
   const choices = 'the Claude Code reviewer (`--reviewer claude`), which has no supported version on this platform either, or hand-run review (`review handoff <lane-id>` in a reviewer you start)';
-  // Homebrew's older Codex ahead of npm's listed one, brushd's case.
-  const wrongFirst = checkReviewerVersion({
-    ...base,
-    version: '0.147.0',
-    installs: [{ path: '/opt/homebrew/bin/codex', version: '0.147.0' }, { path: '/Users/me/.npm-global/bin/codex', version: '0.171.0' }],
-  });
+  const runs = (p, version) => ({ path: p, status: 'runs', version });
+  const unread = (p) => ({ path: p, status: 'not-read', version: null });
+  const stuck = (p) => ({ path: p, status: 'cannot-start', version: null });
+  // Homebrew's older Codex ahead of npm's, brushd's case: the second isn't run.
+  const wrongFirst = checkReviewerVersion({ ...base, version: '0.147.0', installs: [runs('/opt/homebrew/bin/codex', '0.147.0'), unread('/Users/me/.npm-global/bin/codex')] });
   assert.equal(wrongFirst.ok, false);
-  assert.equal(wrongFirst.message, `Codex 0.147.0 at /opt/homebrew/bin/codex isn't a supported reviewer version on darwin (supported: 0.171.0). The relay checks exact versions only. Also on PATH: /Users/me/.npm-global/bin/codex (0.171.0, listed). The first codex on PATH runs: put /Users/me/.npm-global/bin ahead of /opt/homebrew/bin on PATH, or remove /opt/homebrew/bin/codex. Or choose ${choices}.`);
-  // An unreadable version, with another install that is listed.
-  const unreadable = checkReviewerVersion({
-    ...base,
-    version: null,
-    installs: [{ path: '/usr/local/bin/codex', version: null }, { path: '/opt/old/codex', version: '0.160.0' }, { path: '/Users/me/.npm-global/bin/codex', version: '0.171.0' }],
-  });
-  assert.equal(unreadable.message, `The Codex reviewer's version couldn't be read from /usr/local/bin/codex. Also on PATH: /opt/old/codex (0.160.0); /Users/me/.npm-global/bin/codex (0.171.0, listed). The first codex on PATH runs: put /Users/me/.npm-global/bin ahead of /usr/local/bin on PATH, or remove /usr/local/bin/codex. Or choose ${choices}.`);
-  // No other install: install a listed version.
-  const alone = checkReviewerVersion({ ...base, version: '0.172.0', installs: [{ path: '/opt/homebrew/bin/codex', version: '0.172.0' }] });
-  assert.equal(alone.message, `Codex 0.172.0 at /opt/homebrew/bin/codex isn't a supported reviewer version on darwin (supported: 0.171.0). The relay checks exact versions only. No other codex is on PATH. Install Codex 0.171.0 first on PATH, ahead of /opt/homebrew/bin, or remove /opt/homebrew/bin/codex; the package installs nothing. Or choose ${choices}.`);
-  // Others, none listed.
-  const noneListed = checkReviewerVersion({ ...base, version: '0.147.0', installs: [{ path: '/a/codex', version: '0.147.0' }, { path: '/b/codex', version: null }] });
-  assert.match(noneListed.message, /Also on PATH: \/b\/codex \(version unreadable\)\. Install Codex 0\.171\.0 first on PATH, ahead of \/a, or remove \/a\/codex; the package installs nothing\. Or choose /);
+  assert.equal(wrongFirst.message, `Codex 0.147.0 at /opt/homebrew/bin/codex isn't a supported reviewer version on darwin (supported: 0.171.0). The relay checks exact versions only. Also on PATH: /Users/me/.npm-global/bin/codex (version not read). Only the codex the OS runs was run; check another with its own --version (\`/Users/me/.npm-global/bin/codex --version\`). If one is Codex 0.171.0, put its folder ahead of /opt/homebrew/bin on PATH; otherwise install Codex 0.171.0 first on PATH. The package installs nothing. Or choose ${choices}.`);
+  assert.doesNotMatch(wrongFirst.message, /remove/, 'never advises removing the install that runs (pass 1, R1.2)');
+  // An unreadable version from the one that runs, after one that can't start.
+  const unreadable = checkReviewerVersion({ ...base, version: null, installs: [stuck('/opt/old/codex'), runs('/usr/local/bin/codex', null), unread('/Users/me/.npm-global/bin/codex')] });
+  assert.equal(unreadable.message, `The Codex reviewer's version couldn't be read from /usr/local/bin/codex. Also on PATH: /opt/old/codex (can't start); /Users/me/.npm-global/bin/codex (version not read). Only the codex the OS runs was run; check another with its own --version (\`/Users/me/.npm-global/bin/codex --version\`). If one is Codex 0.171.0, put its folder ahead of /usr/local/bin on PATH; otherwise install Codex 0.171.0 first on PATH. The package installs nothing. Or choose ${choices}.`);
+  // No other install: install a listed version ahead of it; nothing is removed.
+  const alone = checkReviewerVersion({ ...base, version: '0.172.0', installs: [runs('/opt/homebrew/bin/codex', '0.172.0')] });
+  assert.equal(alone.message, `Codex 0.172.0 at /opt/homebrew/bin/codex isn't a supported reviewer version on darwin (supported: 0.171.0). The relay checks exact versions only. No other codex is on PATH. Install Codex 0.171.0 first on PATH, ahead of /opt/homebrew/bin; the package installs nothing. Or choose ${choices}.`);
+  // None starts.
+  const none = checkReviewerVersion({ ...base, version: null, installs: [stuck('/a/codex')] });
+  assert.equal(none.message, `The Codex reviewer's version couldn't be read: /a/codex is on PATH but can't start. No other codex is on PATH. Install Codex 0.171.0 first on PATH; the package installs nothing. Or choose ${choices}.`);
+  const twoStuck = checkReviewerVersion({ ...base, version: null, installs: [stuck('/a/codex'), stuck('/b/codex')] });
+  assert.match(twoStuck.message, /^The Codex reviewer's version couldn't be read: \/a\/codex is on PATH but can't start\. Also on PATH: \/b\/codex \(can't start\)\. Install Codex 0\.171\.0 first on PATH; the package installs nothing\./);
   // The search found nothing it could name.
   const unfound = checkReviewerVersion({ ...base, version: '0.147.0', installs: [] });
   assert.match(unfound.message, /^Codex 0\.147\.0 isn't a supported reviewer version on darwin \(supported: 0\.171\.0\)\. The relay checks exact versions only\. Install Codex 0\.171\.0 first on PATH; the package installs nothing\. Or choose /);
@@ -126,11 +142,11 @@ test('the refusal names the file that ran, the others with their versions, and t
   assert.equal(checkReviewerVersion({ ...base, version: '0.147.0' }).message, `Codex 0.147.0 isn't a supported reviewer version on darwin (supported: 0.171.0). The relay checks exact versions only. Choose ${choices}.`);
   assert.equal(checkReviewerVersion({ ...base, version: null }).message, `The Codex reviewer's version couldn't be read. Choose ${choices}.`);
   // An adapter with no listed version names where it ran and offers no install.
-  const disabled = checkReviewerVersion({ ...base, version: '0.171.0', supported: { codex: { darwin: [] }, claude: { darwin: [] } }, installs: [{ path: '/a/codex', version: '0.171.0' }, { path: '/b/codex', version: '0.147.0' }] });
+  const disabled = checkReviewerVersion({ ...base, version: '0.171.0', supported: { codex: { darwin: [] }, claude: { darwin: [] } }, installs: [runs('/a/codex', '0.171.0'), unread('/b/codex')] });
   assert.equal(disabled.message, `The Codex reviewer isn't enabled on darwin: no Codex version has passed its capability checks there yet. Installed: 0.171.0 at /a/codex. Choose ${choices}.`);
 });
 
-test('gateReviewerVersion searches PATH only when the gate refuses', async (t) => {
+test('gateReviewerVersion searches PATH only when the gate refuses, and never runs an install the OS wouldn\'t (D-432)', async (t) => {
   const dir = await tempDir(t);
   const log = path.join(dir, 'ran.log');
   const listed = await tool(path.join(dir, 'a'), 'codex', { version: '0.171.0', log });
@@ -141,8 +157,9 @@ test('gateReviewerVersion searches PATH only when the gate refuses', async (t) =
   const wrong = await tool(path.join(dir, 'w'), 'codex', { version: '0.147.0' });
   const refused = await gateReviewerVersion({ tool: 'codex', version: '0.147.0', platform: 'darwin', supported: LISTED, env: { PATH: `${path.dirname(wrong)}:${path.dirname(listed)}` } });
   assert.equal(refused.ok, false);
-  assert.match(refused.message, new RegExp(`^Codex 0\\.147\\.0 at ${wrong} isn't a supported reviewer version .+ Also on PATH: ${listed} \\(0\\.171\\.0, listed\\)\\. The first codex on PATH runs: put ${path.dirname(listed)} ahead of ${path.dirname(wrong)} on PATH, or remove ${wrong}\\.`));
-  assert.equal(existsSync(log), true, 'the refusal read the other install\'s version');
+  assert.match(refused.message, new RegExp(`^Codex 0\\.147\\.0 at ${wrong} isn't a supported reviewer version .+ Also on PATH: ${listed} \\(version not read\\)\\. Only the codex the OS runs was run; check another with its own --version \\(\`${listed} --version\`\\)\\. If one is Codex 0\\.171\\.0, put its folder ahead of ${path.dirname(wrong)} on PATH`));
+  // The install after the one that runs was never run (pass 1, R1.1): its probe would write the log.
+  assert.equal(existsSync(log), false, 'the refusal ran no install the OS wouldn\'t run');
 });
 
 /**
@@ -164,7 +181,7 @@ async function wrongCodexFirst(t, ws, { broken = false } = {}) {
 }
 
 function fixMessage(wrong, listed) {
-  return new RegExp(`Codex 0\\.147\\.0 at ${wrong} isn't a supported reviewer version on darwin \\(supported: 0\\.171\\.0\\)\\. The relay checks exact versions only\\. Also on PATH: ${listed} \\(0\\.171\\.0, listed\\)\\. The first codex on PATH runs: put ${path.dirname(listed)} ahead of ${path.dirname(wrong)} on PATH, or remove ${wrong}\\.`);
+  return new RegExp(`Codex 0\\.147\\.0 at ${wrong} isn't a supported reviewer version on darwin \\(supported: 0\\.171\\.0\\)\\. The relay checks exact versions only\\. Also on PATH: ${listed} \\(version not read\\)\\. Only the codex the OS runs was run; check another with its own --version \\(\`${listed} --version\`\\)\\. If one is Codex 0\\.171\\.0, put its folder ahead of ${path.dirname(wrong)} on PATH; otherwise install Codex 0\\.171\\.0 first on PATH\\. The package installs nothing\\.`);
 }
 
 test('the dispatch prints the refusal with the paths, and records nothing', async (t) => {
@@ -200,7 +217,7 @@ test('the relay prints the refusal with the paths', async (t) => {
 });
 
 function unreadableMessage(wrong) {
-  return new RegExp(`The Codex reviewer's version couldn't be read from ${wrong}\\. No other codex is on PATH\\. Install Codex 0\\.171\\.0 first on PATH, ahead of ${path.dirname(wrong)}, or remove ${wrong}; the package installs nothing\\.`);
+  return new RegExp(`The Codex reviewer's version couldn't be read: ${wrong} is on PATH but can't start\\. No other codex is on PATH\\. Install Codex 0\\.171\\.0 first on PATH; the package installs nothing\\.`);
 }
 
 test('a codex whose interpreter is missing is an unreadable version, named with its path, not "not found" (pass 1, R1.4)', async (t) => {

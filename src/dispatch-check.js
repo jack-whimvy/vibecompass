@@ -16,7 +16,8 @@ import { resolveReviewSettings } from './review-log.js';
 import { inferToolingRootForMemoryRoot } from './session.js';
 import { parseSimpleYaml } from './simple-yaml.js';
 
-// D-431 items 1 and 2: `vibecompass dispatch check`, a read-only report on
+// D-431 items 1 and 2, as D-432 amends them (only the install the OS runs is
+// run): `vibecompass dispatch check`, a read-only report on
 // whether the dispatch can run here with the Codex reviewer. It records
 // nothing, takes no lock, writes no file, and runs anywhere, inside a
 // dispatched or relayed turn too. It isn't a go. The ask rules and the review
@@ -48,15 +49,30 @@ async function readProjectConfig(rootDir) {
   }
 }
 
-function otherInstallLines(installs, listed) {
-  return installs.slice(1).map((install) => `  Also on PATH: ${describeInstall(install, listed)}`);
+/**
+ * The installs other than the one that runs, on one line, with how to check
+ * one that wasn't run (D-432 item 2), or nothing when there are none.
+ */
+function otherInstallLines(installs, tool) {
+  const runner = installs.find((install) => install.status === 'runs');
+  const others = installs.filter((install) => install !== runner);
+  if (others.length === 0) return [];
+  const unread = others.find((install) => install.status === 'not-read');
+  return [`  Also on PATH: ${others.map(describeInstall).join('; ')}.${unread ? ` Only the ${tool} the OS runs was run; check another with its own --version (\`${unread.path} --version\`).` : ''}`];
 }
 
 function claudeLines(installs) {
   if (installs.length === 0) {
     return { ready: false, missing: `Claude Code ${DISPATCH_BUILDER_MIN_VERSION} or later on PATH`, lines: [`- Claude Code: no claude on PATH. A dispatched builder needs Claude Code ${DISPATCH_BUILDER_MIN_VERSION} or later.`] };
   }
-  const first = installs[0];
+  const first = installs.find((install) => install.status === 'runs');
+  if (!first) {
+    return {
+      ready: false,
+      missing: `Claude Code ${DISPATCH_BUILDER_MIN_VERSION} or later on PATH`,
+      lines: [`- Claude Code: no claude on PATH starts: ${installs.map(describeInstall).join('; ')}. A dispatched builder needs Claude Code ${DISPATCH_BUILDER_MIN_VERSION} or later.`],
+    };
+  }
   const gate = checkDispatchBuilderVersion({ version: first.version });
   const runs = `${first.path} (${first.version ?? 'version unreadable'}) runs`;
   let verdict;
@@ -66,7 +82,7 @@ function claudeLines(installs) {
   return {
     ready: gate.ok,
     missing: gate.ok ? null : `Claude Code ${DISPATCH_BUILDER_MIN_VERSION} or later first on PATH`,
-    lines: [`- Claude Code: ${runs}: ${verdict}`, ...otherInstallLines(installs, [])],
+    lines: [`- Claude Code: ${runs}: ${verdict}`, ...otherInstallLines(installs, 'claude')],
   };
 }
 
@@ -80,18 +96,22 @@ function codexLines(installs, platform, supported) {
       lines: [`- Codex: no codex on PATH (${listedText}). The relay's Codex reviewer needs a listed version; the package installs nothing.`],
     };
   }
-  const first = installs[0];
+  const missing = listed.length > 0 ? `Codex ${listed.join(' or ')} first on PATH` : 'a listed Codex version';
+  const first = installs.find((install) => install.status === 'runs');
+  if (!first) {
+    const fix = listed.length > 0 ? ` Install Codex ${listed.join(' or ')} first on PATH; the package installs nothing.` : '';
+    return { ready: false, missing, lines: [`- Codex: no codex on PATH starts: ${installs.map(describeInstall).join('; ')} (${listedText}).${fix}`] };
+  }
   const runs = `${first.path} (${first.version ?? 'version unreadable'}) runs`;
   if (first.version && listed.includes(first.version)) {
-    return { ready: true, missing: null, lines: [`- Codex: ${runs}: a listed reviewer version (${listedText}).`, ...otherInstallLines(installs, listed)] };
+    return { ready: true, missing: null, lines: [`- Codex: ${runs}: a listed reviewer version (${listedText}).`, ...otherInstallLines(installs, 'codex')] };
   }
   const why = first.version ? 'not a listed reviewer version' : 'its version couldn\'t be read';
-  const fix = listed.length > 0 ? ` ${reviewerInstallsNote({ tool: 'codex', listed, installs })}` : '';
-  return {
-    ready: false,
-    missing: listed.length > 0 ? `Codex ${listed.join(' or ')} first on PATH` : 'a listed Codex version',
-    lines: [`- Codex: ${runs}: ${why} (${listedText}).${fix}`, ...otherInstallLines(installs, listed)],
-  };
+  // The fix lists the other installs itself, so they print once (pass 1, R1.9).
+  if (listed.length > 0) {
+    return { ready: false, missing, lines: [`- Codex: ${runs}: ${why} (${listedText}). ${reviewerInstallsNote({ tool: 'codex', listed, installs })}`] };
+  }
+  return { ready: false, missing, lines: [`- Codex: ${runs}: ${why} (${listedText}).`, ...otherInstallLines(installs, 'codex')] };
 }
 
 function reviewSettingsLines(config) {

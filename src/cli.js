@@ -4305,9 +4305,10 @@ function usageText() {
     '  recover … --settle <turn-id>         The owner settles a turn recorded without its process once no process carries its id (its prompt was never sent)',
     '  ask-rules                            Print the ask rules for running the relay and the go commands, for you to add to your own settings, and',
     '                                        which of your settings files already hold them (read only from each file\'s permissions.ask list)', // D-431
-    '  check                                Read-only: the platform, every claude and codex on PATH with its version and the one that runs, which',
-    '                                        settings files hold the ask rules, and the review settings. Exits 0 when the dispatch can run here with',
-    '                                        the Codex reviewer, 1 with what\'s missing; the ask rules and review settings are reported, never required', // D-431
+    '  check                                Read-only: the platform, the claude and codex the OS runs with their versions (any other install is listed',
+    '                                        by path, never run), which settings files hold the ask rules, and the review settings. Exits 0 when the',
+    '                                        dispatch can run here with the Codex reviewer, 1 with what\'s missing; the ask rules and review settings are',
+    '                                        reported, never required', // D-431, D-432
     '                                        Each go checks first (the digest, Claude Code 2.1.330 or later, the lane, any live run), records the go, then starts the run detached and',
     '                                        prints its id. Each stop prints the reason, the builder\'s last message, refusals, open findings, and the choices, each with its exact go',
     '',

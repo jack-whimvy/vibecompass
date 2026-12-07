@@ -9,24 +9,29 @@ package's installed text, command output, and help do.
 
 - **A readiness check for the dispatch.** `vibecompass dispatch check
   [--root <path>]` says, in one read-only command, whether the dispatch can
-  run in a project with the Codex reviewer: the platform (macOS); every
-  `claude` on PATH with its path and version, the one that runs, and that one
-  against the dispatch's minimum and the newest version checked; every
-  `codex` on PATH the same way, and whether the one that runs is a listed
-  reviewer version; which of your Claude Code settings files hold the six ask
-  rules; and the review check and cap, each with where it comes from. It
-  exits 0 when the dispatch can run here and 1 with a last line naming what's
-  missing. Missing ask rules and the default review settings are reported and
-  never make it fail, since both are your choice. It records nothing, writes
-  nothing, and runs anywhere, inside a dispatched turn too; it isn't a go.
+  run in a project with the Codex reviewer: the platform (macOS); the
+  `claude` the OS runs, with its path and version, against the dispatch's
+  minimum and the newest version checked; the `codex` the OS runs the same
+  way, and whether its version is listed; every other install of each by
+  path, never run, with how to check one with its own `--version`; which of
+  your Claude Code settings files hold the six ask rules; and the review
+  check and cap, each with where it comes from. It exits 0 when the dispatch
+  can run here and 1 with a last line naming what's missing. Missing ask
+  rules and the default review settings are reported and never make it fail,
+  since both are your choice. It records nothing, writes nothing, and runs
+  anywhere, inside a dispatched turn too; it isn't a go. Run without
+  `--root` next to a lane marker it can't read, it says so and isn't ready.
 - **The reviewer version refusal names the file it ran.** When the relay or
   the dispatch refuses a Codex version that isn't listed, or one whose
   version can't be read, the message now names the path of the `codex` that
-  ran, every other `codex` on PATH with its version and whether it is listed,
-  and the fix: put the folder of a listed version ahead on PATH, or remove
-  the other; with no listed version on PATH, install one. Before, it named
-  only the version, so a second install earlier on PATH had to be found by
-  hand.
+  ran, every other `codex` on PATH by path (its version not read, since only
+  the install the OS runs is ever run), and the fix: check another with its
+  own `--version`, and if one is listed put its folder ahead on PATH, or
+  install a listed version first on PATH. A `codex` that is on PATH but
+  can't start, such as a script whose interpreter is missing, is named as
+  such instead of "wasn't found on PATH"; when a working one follows it, the
+  OS runs that one, as before. Before, the refusal named only the version,
+  so a second install earlier on PATH had to be found by hand.
 - **`dispatch ask-rules` says which settings files already hold the rules.**
   After the rules it prints one line each for your user settings
   (`~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR` when
@@ -35,7 +40,9 @@ package's installed text, command output, and help do.
   missing, not there, or can't be read, with the reason. It reads only each
   file's `permissions.ask` list, prints nothing else from them, and still
   writes no settings. A rule is matched by its exact text; managed settings
-  and a `--settings` file aren't read.
+  and a `--settings` file aren't read. Only a regular file of at most 1 MiB
+  is read, so a pipe or device in a settings file's place can't hold the
+  command.
 - **`status` warns about version control.** It warns when a repository
   `project.yaml` lists has no folder where the package looks for it (beside
   the memory root, at its `path`, else at its id) or that folder isn't a git
@@ -45,14 +52,15 @@ package's installed text, command output, and help do.
   inside its repository gets the warning until the entry gains `path: .`,
   which the warning suggests. These are warnings only: `status` still exits
   0, its `Status:` line is unchanged, and `--json` lists them under
-  `versionControl.warnings`.
+  `versionControl.warnings`. The check ignores `GIT_DIR` and `GIT_WORK_TREE`
+  and reads git in one language, so it reads the same in every locale.
 - **The managed block keeps the gap after it.** Rewriting an agent file whose
   managed block has other text after it, such as another tool's rules in an
   `AGENTS.md`, added one blank line between the block and that text on every
   write. The gap now stays as it was, so a second write changes nothing, and
   a gap you trimmed by hand reads as current in `status` and a
-  `refresh-workflow --dry-run`. A file with nothing after the block is
-  written exactly as before.
+  `refresh-workflow --dry-run`, also with spaces after the end marker. A file
+  with nothing after the block is written exactly as before.
 - **A past-cap go's turn asks for every changed file.** The fixed line in the
   turn of `dispatch answer --past-cap` now asks the builder to mark with the
   same `--root` and `--session` as its last mark and a `--path` for every

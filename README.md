@@ -402,8 +402,9 @@ vibecompass review-relay --session auth-flow --reviewer codex --reviewer-model <
   each listed once its read-only checks held (on macOS: Codex 0.171.0); an
   unlisted version stops before launch, and you review by hand as before. The
   refusal names the path of the `codex` that ran, every other `codex` on PATH
-  with its version, and the fix: put a listed version first on PATH, or remove
-  the other. No
+  by path (never run, so its version isn't read; check one with its own
+  `--version`), and the fix: put the folder of a listed version first on PATH,
+  or install one there. No
   Claude Code reviewer version is listed yet: its read-only `git` commands can
   run helpers a repository's own configuration names, which nothing confines to
   reading. The builder needs Claude Code 2.1.318 or later. For programmatic Codex use, OpenAI
@@ -488,10 +489,11 @@ vibecompass dispatch answer --session auth-flow --text "One more pass." --past-c
 
 - **Before the first go,** `vibecompass dispatch check` reports, read-only,
   whether the dispatch can run in this project with the Codex reviewer: macOS;
-  every `claude` and `codex` on PATH with its path and version, and the one
-  that runs; Claude Code against the dispatch's minimum (2.1.330) and Codex
-  against the listed versions; which of your settings files hold the ask
-  rules; and the review check and cap with where each comes from. It exits 0
+  the `claude` and `codex` the OS runs, with their paths and versions, and
+  every other install by path (never run); Claude Code against the dispatch's
+  minimum (2.1.330) and Codex against the listed versions; which of your
+  settings files hold the ask rules; and the review check and cap with where
+  each comes from. It exits 0
   when the dispatch can run, and 1 with what's missing. The ask rules and the
   review settings are reported, never required: they're your choice.
 - **A go** is your own act on the exact command. The command line carries
