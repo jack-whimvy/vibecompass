@@ -90,6 +90,14 @@ Check what to do next:
 npx -y @vibecompass/vibecompass@latest status --root .compass
 ```
 
+`status` also warns when a repository `project.yaml` lists has no folder
+where the package looks for it (beside the memory root, at its `path`, else
+at its id) or isn't a git repository's top level, and when the memory root is
+in no git repository, so project memory keeps no history. A single-repository
+project whose memory root sits inside its repository lists that repository
+with `path: .`. The warnings change neither the `Status:` line nor the exit
+code.
+
 Start a builder session:
 
 ```bash
@@ -219,7 +227,8 @@ eval "$(npx -y @vibecompass/vibecompass@latest lane-env)"
 # root's path, the project name, and the Project Snapshot: latest session,
 # latest decision, repos) and create a missing file, so a package upgrade
 # changes the block's instructions only when you refresh. They say when an
-# existing block's instructions differ from the running package's.
+# existing block's instructions differ from the running package's. Text you
+# keep after the block, and the gap before it, stay as they are.
 npx -y @vibecompass/vibecompass@latest sync-agents --root .compass
 
 # Secret check: the check push runs before it uploads, over the whole root;
@@ -391,7 +400,10 @@ vibecompass review-relay --session auth-flow --reviewer codex --reviewer-model <
   reviewer) and writes it as the pass, in the reviewer's two sections only. A
   reviewer runs only on an exact version listed as supported for your platform,
   each listed once its read-only checks held (on macOS: Codex 0.171.0); an
-  unlisted version stops before launch, and you review by hand as before. No
+  unlisted version stops before launch, and you review by hand as before. The
+  refusal names the path of the `codex` that ran, every other `codex` on PATH
+  with its version, and the fix: put a listed version first on PATH, or remove
+  the other. No
   Claude Code reviewer version is listed yet: its read-only `git` commands can
   run helpers a repository's own configuration names, which nothing confines to
   reading. The builder needs Claude Code 2.1.318 or later. For programmatic Codex use, OpenAI
@@ -460,6 +472,8 @@ in that conversation (or Claude Code's permission dialog, under an ask rule
 you add), on the exact command:
 
 ```bash
+# Before a project's first go: can the dispatch run here? (read-only)
+vibecompass dispatch check --root .compass
 # Print the prompt and its digest, then give the go:
 cat prompt.md; shasum -a 256 prompt.md
 vibecompass dispatch start --session auth-flow --prompt prompt.md --sha256 <digest> --reviewer codex --reviewer-model <model>
@@ -472,6 +486,14 @@ vibecompass dispatch answer --session auth-flow --close --text "Close the lane."
 vibecompass dispatch answer --session auth-flow --text "One more pass." --past-cap --reviewer codex --reviewer-model <model>
 ```
 
+- **Before the first go,** `vibecompass dispatch check` reports, read-only,
+  whether the dispatch can run in this project with the Codex reviewer: macOS;
+  every `claude` and `codex` on PATH with its path and version, and the one
+  that runs; Claude Code against the dispatch's minimum (2.1.330) and Codex
+  against the listed versions; which of your settings files hold the ask
+  rules; and the review check and cap with where each comes from. It exits 0
+  when the dispatch can run, and 1 with what's missing. The ask rules and the
+  review settings are reported, never required: they're your choice.
 - **A go** is your own act on the exact command. The command line carries
   everything it approves: the lane, the mode (`auto` by default, or
   `acceptEdits` or `default`), the reviewer and model, and every word sent to
@@ -481,7 +503,10 @@ vibecompass dispatch answer --session auth-flow --text "One more pass." --past-c
   (`Bash(* review-relay)`, `Bash(* review-relay *)`, and the same for
   `dispatch start` and `dispatch answer`) you can add to your own settings, so
   an attempt by the project manager raises the permission dialog; the package
-  writes no settings. They match the command's words as words of the command
+  writes no settings. After the rules it says which of your settings files
+  already hold them (your user settings, and the project's `.claude/settings.json`
+  and `.claude/settings.local.json`), reading only each file's
+  `permissions.ask` list and printing nothing else from them. They match the command's words as words of the command
   line, so a path such as `review-relay.md` doesn't ask. Claude Code removes
   quotes before it matches a rule, so a search whose pattern is exactly the
   words still asks, quoted or not. If you added the earlier rules, which match
@@ -525,8 +550,9 @@ vibecompass dispatch answer --session auth-flow --text "One more pass." --past-c
   a reviewer, taken once the lane has run the cap's passes and refused below
   it, with nothing recorded. Its turn tells the builder that your go covers
   one pass past the cap; the builder answers any finding that waits for it and
-  runs `ready-for-review`, again even over a mark that still stands and with
-  the paths its last mark named. The go covers the one pass it names: if the
+  runs `ready-for-review`, again even over a mark that still stands, with a
+  `--path` for every file outside the lane's worktrees that the work under
+  review changed (not only the paths its last mark named). The go covers the one pass it names: if the
   lane's log holds another count of passes when the relay starts, no pass
   runs. The relay
   then runs that one pass, recorded with an `another round` owner line as

@@ -19,12 +19,12 @@ import {
   checkBuilderInit,
   checkDispatchBuilderVersion,
   checkReviewerEffort,
-  checkReviewerVersion,
   claudeUsageLimit,
   cliSpelling,
   denialMatchesDenyList,
   dispatchBuilderLaunch,
   dispatchTurnEnv,
+  gateReviewerVersion,
   readClaudeStream,
   readCodexModelCatalog,
   readToolVersion,
@@ -410,7 +410,7 @@ export async function runDispatchGo(options, deps = {}) {
     reviewerVersion = await readToolVersion(reviewer, { env });
     const reviewerGate = reviewerVersion.missing
       ? { ok: false, message: `${reviewer} wasn't found on PATH.` }
-      : checkReviewerVersion({ tool: reviewer, version: reviewerVersion.ok ? reviewerVersion.version : null, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewer) });
+      : await gateReviewerVersion({ tool: reviewer, version: reviewerVersion.ok ? reviewerVersion.version : null, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewer), env });
     if (!reviewerGate.ok) throw new Error(`dispatch ${action} is refused: ${reviewerGate.message} Nothing was recorded or started.`);
   }
 

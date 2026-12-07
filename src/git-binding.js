@@ -81,6 +81,32 @@ export async function captureBaseRevisions(options) {
 }
 
 /**
+ * Where a folder stands with git, for `status`'s warnings (D-431 item 4):
+ * `top-level` (a repository's top level), `inside` (inside the repository at
+ * `toplevel`, not its top level), `none` (in no repository), `missing` (no
+ * folder there), `no-git` (git isn't on PATH), or `unknown` with git's
+ * `reason`. Read only: one `git rev-parse --show-toplevel`.
+ */
+export async function inspectGitFolder(dir) {
+  try {
+    if (!(await stat(dir)).isDirectory()) return { state: 'missing' };
+  } catch {
+    return { state: 'missing' };
+  }
+  try {
+    const { stdout } = await execFileAsync('git', ['-C', dir, 'rev-parse', '--show-toplevel'], { timeout: QUICK_GIT_TIMEOUT_MS, maxBuffer: GIT_OUTPUT_MAX_BUFFER });
+    const toplevel = stdout.trim();
+    if (toplevel === '') return { state: 'none' };
+    return (await isSameDirectoryReal(toplevel, dir)) ? { state: 'top-level', toplevel } : { state: 'inside', toplevel };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { state: 'no-git' };
+    const stderr = typeof error?.stderr === 'string' ? error.stderr.trim() : '';
+    if (/not a git repository/i.test(stderr)) return { state: 'none' };
+    return { state: 'unknown', reason: stderr.split('\n')[0] || (error?.killed ? 'git timed out' : 'git failed') };
+  }
+}
+
+/**
  * S3-4 base-revision staleness probe: the current HEAD of a repo source
  * checkout, with the same repository-root-only semantics as
  * captureBaseRevisions (a nested directory would report the outer repo's

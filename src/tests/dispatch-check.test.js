@@ -1,0 +1,281 @@
+import assert from 'node:assert/strict';
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { runCli } from '../cli.js';
+import { reportAskRules } from '../claude-settings.js';
+import { dispatchAskRules } from '../dispatch.js';
+import { initializeProjectMemory } from '../init.js';
+import { captureIo } from './fixtures/relay-fixtures.js';
+
+// D-431 items 1 and 3: `dispatch check` and `dispatch ask-rules`' report.
+// Every tool is a stand-in script on a PATH of temporary folders only, and
+// every settings file is a fixture under a temporary home and tooling root,
+// never the owner's real settings.
+
+const LISTED = { codex: { darwin: ['0.171.0'] }, claude: { darwin: [] } };
+const SIX = dispatchAskRules();
+const NEVER_PRINTED = ['sk-ant-api03-never-printed-value', 'Bash(rm -rf private-marker)', 'PRIVATE_SETTING_KEY'];
+
+async function fixture(t, { review = ['check: block', 'round_cap: 5'], root = true } = {}) {
+  const tempDir = await realpath(await mkdtemp(path.join(os.tmpdir(), 'vibecompass-check-')));
+  t.after(() => rm(tempDir, { recursive: true, force: true }));
+  const rootDir = path.join(tempDir, '.compass');
+  if (root) {
+    await initializeProjectMemory({ cwd: tempDir, rootDir, name: 'Check Test', mode: 'local-only', repos: [{ id: 'app', remote: 'https://github.com/example/app.git' }], bootstrap: { workflow: true } });
+    if (review) {
+      const projectPath = path.join(rootDir, 'project.yaml');
+      const source = await readFile(projectPath, 'utf8');
+      await writeFile(projectPath, source.replace('\n  workflow:\n', `\n  workflow:\n    review:\n${review.map((line) => `      ${line}`).join('\n')}\n`), 'utf8');
+    }
+  }
+  const home = path.join(tempDir, 'home');
+  await mkdir(home, { recursive: true });
+  const bins = path.join(tempDir, 'bins');
+  const env = { PATH: '', HOME: home };
+  const tool = async (folder, name, { version = null, exit = 0 } = {}) => {
+    const dir = path.join(bins, folder);
+    await mkdir(dir, { recursive: true });
+    const file = path.join(dir, name);
+    const print = version ? (name === 'claude' ? `echo '${version} (Claude Code)'` : `echo 'codex-cli ${version}'`) : '';
+    await writeFile(file, `#!/bin/sh\n${print}\nexit ${exit}\n`, 'utf8');
+    await chmod(file, 0o755);
+    env.PATH = env.PATH ? `${env.PATH}:${dir}` : dir;
+    return file;
+  };
+  const settings = async (file, value) => {
+    await mkdir(path.dirname(file), { recursive: true });
+    await writeFile(file, typeof value === 'string' ? value : JSON.stringify(value, null, 2), 'utf8');
+  };
+  const userSettings = path.join(home, '.claude', 'settings.json');
+  const projectSettings = path.join(tempDir, '.claude', 'settings.json');
+  const localSettings = path.join(tempDir, '.claude', 'settings.local.json');
+  const run = async (args, { platform = 'darwin', extraEnv = {}, cwd = tempDir } = {}) => {
+    const capture = captureIo();
+    const code = await runCli(args, capture.io, { cwd, env: { ...env, ...extraEnv }, platform, supportedReviewerVersions: LISTED });
+    return { code, out: capture.stdout(), err: capture.stderr() };
+  };
+  const check = (options = {}) => run(['dispatch', 'check', '--root', rootDir], options);
+  return { tempDir, rootDir, home, env, tool, settings, userSettings, projectSettings, localSettings, run, check };
+}
+
+/** The settings a user who added the six has, with other keys the report must never print. */
+function withSix(extraAsk = []) {
+  return { env: { PRIVATE_SETTING_KEY: NEVER_PRINTED[0] }, permissions: { allow: ['Bash(npm test *)'], ask: [...SIX, ...extraAsk, NEVER_PRINTED[1]] }, model: 'opus' };
+}
+
+function assertNothingPrintedFromSettings(text) {
+  for (const value of NEVER_PRINTED) assert.ok(!text.includes(value), `printed ${value}`);
+}
+
+test('ready: the platform, the tools that run, the ask rules, and the review settings, exit 0', async (t) => {
+  const f = await fixture(t);
+  const claude = await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  const codex = await f.tool('npm-bin', 'codex', { version: '0.171.0' });
+  await f.settings(f.userSettings, withSix());
+  const result = await f.check();
+  assert.equal(result.code, 0, result.out);
+  assert.equal(result.out, [
+    `Dispatch readiness, read only (nothing is recorded or changed): ${f.rootDir}`,
+    '- Platform: macOS: the dispatch runs here.',
+    `- Memory root: ${f.rootDir}`,
+    `- Claude Code: ${claude} (2.1.330) runs: it meets the dispatch's minimum, 2.1.330; the newest version checked with the dispatch is 2.1.330.`,
+    `- Codex: ${codex} (0.171.0) runs: a listed reviewer version (listed on macOS: 0.171.0).`,
+    '- Ask rules (reported, not required), read only from each file\'s permissions.ask list:',
+    `  - user settings, ${f.userSettings}: all six`,
+    `  - project settings, ${f.projectSettings}: not there`,
+    `  - local project settings, ${f.localSettings}: not there`,
+    '  - Managed settings and a --settings file aren\'t read, so a rule there isn\'t shown; a rule is matched by its exact text.',
+    '- Review settings (reported, not required): check block (project.yaml), cap 5 (project.yaml).',
+    'Ready: the dispatch can run here with the Codex reviewer.',
+    '',
+  ].join('\n'));
+  assertNothingPrintedFromSettings(result.out);
+});
+
+test('a wrong codex ahead of a listed one: not ready, with every install and the fix', async (t) => {
+  const f = await fixture(t);
+  await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  const wrong = await f.tool('homebrew', 'codex', { version: '0.147.0' });
+  const listed = await f.tool('npm-bin', 'codex', { version: '0.171.0' });
+  const result = await f.check();
+  assert.equal(result.code, 1, result.out);
+  assert.match(result.out, new RegExp(`^- Codex: ${wrong} \\(0\\.147\\.0\\) runs: not a listed reviewer version \\(listed on macOS: 0\\.171\\.0\\)\\. Also on PATH: ${listed} \\(0\\.171\\.0, listed\\)\\. The first codex on PATH runs: put ${path.dirname(listed)} ahead of ${path.dirname(wrong)} on PATH, or remove ${wrong}\\.$`, 'm'));
+  assert.match(result.out, new RegExp(`^  Also on PATH: ${listed} \\(0\\.171\\.0, listed\\)$`, 'm'));
+  assert.match(result.out, /^Not ready: missing Codex 0\.171\.0 first on PATH\.$/m);
+});
+
+test('each tool missing, unreadable, too old, or newer than checked', async (t) => {
+  const f = await fixture(t);
+  // No tools at all.
+  const none = await f.check();
+  assert.equal(none.code, 1);
+  assert.match(none.out, /^- Claude Code: no claude on PATH\. A dispatched builder needs Claude Code 2\.1\.330 or later\.$/m);
+  assert.match(none.out, /^- Codex: no codex on PATH \(listed on macOS: 0\.171\.0\)\. The relay's Codex reviewer needs a listed version; the package installs nothing\.$/m);
+  assert.match(none.out, /^Not ready: missing Claude Code 2\.1\.330 or later on PATH; Codex 0\.171\.0 on PATH\.$/m);
+  // Unreadable versions.
+  const claude = await f.tool('claude-bin', 'claude', { version: '2.1.330', exit: 1 });
+  const codex = await f.tool('codex-bin', 'codex', { version: '0.171.0', exit: 1 });
+  const unreadable = await f.check();
+  assert.equal(unreadable.code, 1);
+  assert.match(unreadable.out, new RegExp(`^- Claude Code: ${claude} \\(version unreadable\\) runs: Claude Code's version couldn't be read; a dispatched builder needs Claude Code 2\\.1\\.330 or later\\.$`, 'm'));
+  assert.match(unreadable.out, new RegExp(`^- Codex: ${codex} \\(version unreadable\\) runs: its version couldn't be read \\(listed on macOS: 0\\.171\\.0\\)\\. No other codex is on PATH\\. Install Codex 0\\.171\\.0 first on PATH, ahead of ${path.dirname(codex)}, or remove ${codex}; the package installs nothing\\.$`, 'm'));
+});
+
+test('Claude Code older than the minimum is not ready; newer runs, with the newest checked named', async (t) => {
+  const older = await fixture(t);
+  await older.tool('claude-bin', 'claude', { version: '2.1.329' });
+  await older.tool('codex-bin', 'codex', { version: '0.171.0' });
+  const refused = await older.check();
+  assert.equal(refused.code, 1);
+  assert.match(refused.out, /runs: Claude Code 2\.1\.329 is older than the dispatch's minimum, 2\.1\.330: a dispatched turn passes --permission-prompts none/);
+  assert.match(refused.out, /^Not ready: missing Claude Code 2\.1\.330 or later first on PATH\.$/m);
+  const newer = await fixture(t);
+  await newer.tool('claude-bin', 'claude', { version: '2.2.0' });
+  await newer.tool('codex-bin', 'codex', { version: '0.171.0' });
+  const ran = await newer.check();
+  assert.equal(ran.code, 0, ran.out);
+  assert.match(ran.out, /runs: Claude Code 2\.2\.0 is newer than the newest version checked with the dispatch \(2\.1\.330\); it runs, and each turn's init is checked\.$/m);
+});
+
+test('two Claude Code installs are both listed, and one file reached by two names once', async (t) => {
+  const f = await fixture(t);
+  const first = await f.tool('native', 'claude', { version: '2.1.330' });
+  const second = await f.tool('npm-claude', 'claude', { version: '2.1.318' });
+  const linkDir = path.join(f.tempDir, 'bins', 'link');
+  await mkdir(linkDir, { recursive: true });
+  await symlink(first, path.join(linkDir, 'claude'));
+  f.env.PATH = `${f.env.PATH}:${linkDir}`;
+  await f.tool('codex-bin', 'codex', { version: '0.171.0' });
+  const result = await f.check();
+  assert.equal(result.code, 0, result.out);
+  assert.match(result.out, new RegExp(`^- Claude Code: ${first} \\(2\\.1\\.330\\) runs: `, 'm'));
+  assert.match(result.out, new RegExp(`^  Also on PATH: ${second} \\(2\\.1\\.318\\)$`, 'm'));
+  assert.equal(result.out.split('Also on PATH').length - 1, 1, 'the linked name is the same file');
+});
+
+test('another platform, or no memory root, is not ready, and the rest is still reported', async (t) => {
+  const f = await fixture(t);
+  await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  await f.tool('codex-bin', 'codex', { version: '0.171.0' });
+  const linux = await f.check({ platform: 'linux' });
+  assert.equal(linux.code, 1);
+  assert.match(linux.out, /^- Platform: Linux: not supported yet; no Linux acceptance run is recorded\.$/m);
+  assert.match(linux.out, /^- Codex: .+ \(0\.171\.0\) runs: not a listed reviewer version \(no Codex version is listed on Linux\)\.$/m);
+  assert.match(linux.out, /^- Review settings /m);
+  assert.match(linux.out, /^Not ready: missing macOS; a listed Codex version\.$/m);
+  const windows = await f.check({ platform: 'win32' });
+  assert.match(windows.out, /^- Platform: Windows: not supported; the dispatch runs on macOS\.$/m);
+  assert.equal(windows.code, 1);
+  const bare = await fixture(t, { root: false });
+  await bare.tool('claude-bin', 'claude', { version: '2.1.330' });
+  await bare.tool('codex-bin', 'codex', { version: '0.171.0' });
+  const noRoot = await bare.check();
+  assert.equal(noRoot.code, 1);
+  assert.match(noRoot.out, new RegExp(`^- Memory root: no project\\.yaml at ${bare.rootDir}\\. Pass --root <memory root>\\.$`, 'm'));
+  assert.doesNotMatch(noRoot.out, /Review settings/);
+  assert.match(noRoot.out, /^Not ready: missing a memory root\.$/m);
+});
+
+test('missing ask rules and the default review settings are reported, never failed', async (t) => {
+  const f = await fixture(t, { review: null });
+  await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  await f.tool('codex-bin', 'codex', { version: '0.171.0' });
+  const result = await f.check();
+  assert.equal(result.code, 0, result.out);
+  assert.match(result.out, /^  - user settings, .+: not there$/m);
+  assert.match(result.out, /^- Review settings \(reported, not required\): check warn \(the package's default\), cap 3 \(the package's default\)\.$/m);
+  const invalid = await fixture(t, { review: ['check: strict', 'round_cap: 40'] });
+  await invalid.tool('claude-bin', 'claude', { version: '2.1.330' });
+  await invalid.tool('codex-bin', 'codex', { version: '0.171.0' });
+  const ignored = await invalid.check();
+  assert.equal(ignored.code, 0, ignored.out);
+  assert.match(ignored.out, /^- Review settings \(reported, not required\): check warn \(the package's default, since project\.yaml's value is ignored\), cap 3 \(the package's default, since project\.yaml's value is ignored\)\.$/m);
+  assert.match(ignored.out, /^  Warning: project\.yaml metadata\.workflow\.review\.check is "strict"/m);
+});
+
+async function tree(dir) {
+  const entries = [];
+  const walk = async (current) => {
+    for (const entry of await readdir(current, { withFileTypes: true }).catch(() => [])) {
+      const full = path.join(current, entry.name);
+      const info = await stat(full);
+      entries.push(`${path.relative(dir, full)} ${info.size} ${info.mtimeMs}`);
+      if (entry.isDirectory()) await walk(full);
+    }
+  };
+  await walk(dir);
+  return entries.sort();
+}
+
+test('the check and the ask rules record and change nothing, and run inside a dispatched turn', async (t) => {
+  const f = await fixture(t);
+  await f.tool('claude-bin', 'claude', { version: '2.1.330' });
+  await f.tool('codex-bin', 'codex', { version: '0.171.0' });
+  await f.settings(f.userSettings, withSix());
+  await f.settings(f.projectSettings, { permissions: { ask: SIX.slice(0, 4) } });
+  const before = await tree(f.tempDir);
+  const inTurn = await f.check({ extraEnv: { VIBECOMPASS_DISPATCH_TURN: 'aaaaaaaaaaaa/bbbbbbbbbbbb' } });
+  assert.equal(inTurn.code, 0, inTurn.out);
+  const rules = await f.run(['dispatch', 'ask-rules', '--root', f.rootDir], { extraEnv: { VIBECOMPASS_DISPATCH_TURN: 'aaaaaaaaaaaa/bbbbbbbbbbbb' } });
+  assert.equal(rules.code, 0);
+  assert.deepEqual(await tree(f.tempDir), before, 'no file was written, created, or touched');
+});
+
+test('ask-rules prints the rules, then which settings files hold them, reading only their ask lists', async (t) => {
+  const f = await fixture(t);
+  await f.settings(f.userSettings, withSix());
+  await f.settings(f.projectSettings, { env: { PRIVATE_SETTING_KEY: NEVER_PRINTED[0] }, permissions: { ask: [SIX[0], SIX[1], SIX[4], SIX[5], NEVER_PRINTED[1]] } });
+  await f.settings(f.localSettings, '{ "permissions": { "ask": [ "Bash(* review-relay)", ');
+  const result = await f.run(['dispatch', 'ask-rules', '--root', f.rootDir]);
+  assert.equal(result.code, 0);
+  const jsonStart = result.out.indexOf('{');
+  const jsonEnd = result.out.indexOf('\n}\n', jsonStart) + 2;
+  assert.deepEqual(JSON.parse(result.out.slice(jsonStart, jsonEnd)).permissions.ask, SIX);
+  assert.equal(result.out.slice(jsonEnd), [
+    '',
+    '',
+    'Already in your settings? Read only from each file\'s permissions.ask list; nothing else in them is read or printed, and nothing is written:',
+    `- user settings, ${f.userSettings}: all six`,
+    `- project settings, ${f.projectSettings}: missing 2 of the six: ${SIX[2]}, ${SIX[3]}`,
+    `- local project settings, ${f.localSettings}: can't be read (not JSON)`,
+    '- Managed settings and a --settings file aren\'t read, so a rule there isn\'t shown; a rule is matched by its exact text.',
+    '',
+  ].join('\n'));
+  assertNothingPrintedFromSettings(result.out);
+  // Without --root, from the tooling root, the project files are the same.
+  const fromFolder = await f.run(['dispatch', 'ask-rules']);
+  assert.ok(fromFolder.out.includes(`- project settings, ${f.projectSettings}: missing 2 of the six`), fromFolder.out);
+});
+
+test('the report: every state of a settings file, and CLAUDE_CONFIG_DIR moving the user file', async (t) => {
+  const f = await fixture(t);
+  const toolingRoot = f.tempDir;
+  // No ask list at all, and a broader rule that isn't one of the six.
+  await f.settings(f.userSettings, { permissions: { allow: ['Read'] } });
+  await f.settings(f.projectSettings, { permissions: { ask: ['Bash(*review-relay*)'] } });
+  await mkdir(f.localSettings, { recursive: true });
+  let report = await reportAskRules({ rules: SIX, env: f.env, toolingRoot });
+  assert.deepEqual(report.map((entry) => [entry.scope, entry.path, entry.state, entry.reason, entry.present.length]), [
+    ['user', f.userSettings, 'read', null, 0],
+    ['project', f.projectSettings, 'read', null, 0],
+    ['local', f.localSettings, 'unreadable', 'a folder, not a file', 0],
+  ]);
+  // A file the user may not read, unless the suite runs as root, which reads anything.
+  await rm(f.localSettings, { recursive: true });
+  await f.settings(f.localSettings, { permissions: { ask: SIX } });
+  await chmod(f.localSettings, 0o000);
+  t.after(() => chmod(f.localSettings, 0o644).catch(() => {}));
+  report = await reportAskRules({ rules: SIX, env: f.env, toolingRoot });
+  if (process.getuid?.() !== 0) assert.deepEqual([report[2].state, report[2].reason], ['unreadable', 'not permitted']);
+  // CLAUDE_CONFIG_DIR is where Claude Code keeps the user's settings when set.
+  const moved = path.join(f.tempDir, 'claude-config');
+  await f.settings(path.join(moved, 'settings.json'), withSix());
+  report = await reportAskRules({ rules: SIX, env: { ...f.env, CLAUDE_CONFIG_DIR: moved }, toolingRoot });
+  assert.equal(report[0].path, path.join(moved, 'settings.json'));
+  assert.equal(report[0].missing.length, 0);
+  const printed = await f.run(['dispatch', 'ask-rules', '--root', f.rootDir], { extraEnv: { CLAUDE_CONFIG_DIR: moved } });
+  assert.ok(printed.out.includes(`- user settings, ${path.join(moved, 'settings.json')}: all six`), printed.out);
+  assertNothingPrintedFromSettings(printed.out);
+});

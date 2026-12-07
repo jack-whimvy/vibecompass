@@ -5,6 +5,61 @@ VibeCompass project's own decision log, which is private, not in your
 project's log. From 0.18.0 on, entries state each rule without a number, as the
 package's installed text, command output, and help do.
 
+## Unreleased
+
+- **A readiness check for the dispatch.** `vibecompass dispatch check
+  [--root <path>]` says, in one read-only command, whether the dispatch can
+  run in a project with the Codex reviewer: the platform (macOS); every
+  `claude` on PATH with its path and version, the one that runs, and that one
+  against the dispatch's minimum and the newest version checked; every
+  `codex` on PATH the same way, and whether the one that runs is a listed
+  reviewer version; which of your Claude Code settings files hold the six ask
+  rules; and the review check and cap, each with where it comes from. It
+  exits 0 when the dispatch can run here and 1 with a last line naming what's
+  missing. Missing ask rules and the default review settings are reported and
+  never make it fail, since both are your choice. It records nothing, writes
+  nothing, and runs anywhere, inside a dispatched turn too; it isn't a go.
+- **The reviewer version refusal names the file it ran.** When the relay or
+  the dispatch refuses a Codex version that isn't listed, or one whose
+  version can't be read, the message now names the path of the `codex` that
+  ran, every other `codex` on PATH with its version and whether it is listed,
+  and the fix: put the folder of a listed version ahead on PATH, or remove
+  the other; with no listed version on PATH, install one. Before, it named
+  only the version, so a second install earlier on PATH had to be found by
+  hand.
+- **`dispatch ask-rules` says which settings files already hold the rules.**
+  After the rules it prints one line each for your user settings
+  (`~/.claude/settings.json`, or `settings.json` in `CLAUDE_CONFIG_DIR` when
+  that is set) and the project's `.claude/settings.json` and
+  `.claude/settings.local.json` in the tooling root: all six, which ones are
+  missing, not there, or can't be read, with the reason. It reads only each
+  file's `permissions.ask` list, prints nothing else from them, and still
+  writes no settings. A rule is matched by its exact text; managed settings
+  and a `--settings` file aren't read.
+- **`status` warns about version control.** It warns when a repository
+  `project.yaml` lists has no folder where the package looks for it (beside
+  the memory root, at its `path`, else at its id) or that folder isn't a git
+  repository's top level, and when the memory root is in no git repository,
+  so project memory keeps no history. A repository listed with no `path` is
+  looked for at its id; a single-repository project whose memory root sits
+  inside its repository gets the warning until the entry gains `path: .`,
+  which the warning suggests. These are warnings only: `status` still exits
+  0, its `Status:` line is unchanged, and `--json` lists them under
+  `versionControl.warnings`.
+- **The managed block keeps the gap after it.** Rewriting an agent file whose
+  managed block has other text after it, such as another tool's rules in an
+  `AGENTS.md`, added one blank line between the block and that text on every
+  write. The gap now stays as it was, so a second write changes nothing, and
+  a gap you trimmed by hand reads as current in `status` and a
+  `refresh-workflow --dry-run`. A file with nothing after the block is
+  written exactly as before.
+- **A past-cap go's turn asks for every changed file.** The fixed line in the
+  turn of `dispatch answer --past-cap` now asks the builder to mark with the
+  same `--root` and `--session` as its last mark and a `--path` for every
+  file outside the lane's worktrees that the work under review changed, such
+  as docs, decisions, and the plan. It used to ask for the last mark's paths,
+  which could leave out files the round changed after that mark.
+
 ## 0.20.2 - 2026-12-05
 
 A dispatch patch: one go for a pass past the review cap, and the package's

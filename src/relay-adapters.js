@@ -1,4 +1,7 @@
 import { spawn } from 'node:child_process';
+import { constants as fsConstants } from 'node:fs';
+import { access, realpath, stat } from 'node:fs/promises';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 // D-419 items 5, 7, 8, and 12: the built-in adapters. The relay launches the
@@ -237,24 +240,116 @@ export function readToolVersion(command, { env = process.env, timeoutMs = 20_000
 }
 
 /**
+ * Every executable file named `command` on PATH, in the order the shell
+ * finds them (D-431 item 2): each PATH folder in order (an empty entry is the
+ * current folder, a relative one is resolved against it), a regular file the
+ * user may run, a folder listed twice read once, and one file reached by two
+ * names listed once, at its first place. The first is the one `spawn` runs.
+ */
+export async function findOnPath(command, { env = process.env, cwd = process.cwd() } = {}) {
+  const seenFolders = new Set();
+  const seenFiles = new Set();
+  const found = [];
+  for (const entry of String(env?.PATH ?? '').split(path.delimiter)) {
+    const folder = path.resolve(cwd, entry === '' ? '.' : entry);
+    if (seenFolders.has(folder)) continue;
+    seenFolders.add(folder);
+    const candidate = path.join(folder, command);
+    try {
+      if (!(await stat(candidate)).isFile()) continue;
+      await access(candidate, fsConstants.X_OK);
+      const real = await realpath(candidate);
+      if (seenFiles.has(real)) continue;
+      seenFiles.add(real);
+      found.push(candidate);
+    } catch {
+      // Not there, not a file, or not ours to run: the shell skips it too.
+    }
+  }
+  return found;
+}
+
+/**
+ * Each install of a tool on PATH with the version its own `--version`
+ * prints, the one that runs first (D-431 items 1 and 2). It runs each file's
+ * `--version`, with the usual time limit, and nothing else.
+ */
+export async function readToolInstalls(command, { env = process.env, cwd = process.cwd(), timeoutMs } = {}) {
+  const paths = await findOnPath(command, { env, cwd });
+  return Promise.all(paths.map(async (file) => {
+    const read = await readToolVersion(file, { env, ...(timeoutMs ? { timeoutMs } : {}) });
+    return { path: file, version: read.ok ? read.version : null };
+  }));
+}
+
+/** "/a/codex (0.171.0, listed)", "/b/codex (0.147.0)", "/c/codex (version unreadable)". */
+export function describeInstall(install, listed = []) {
+  if (!install.version) return `${install.path} (version unreadable)`;
+  return `${install.path} (${install.version}${listed.includes(install.version) ? ', listed' : ''})`;
+}
+
+/**
+ * What a refusal says about the files on PATH (D-431 item 2): the one that
+ * ran, every other with its version, and the fix. `installs` comes from
+ * readToolInstalls; empty when the search found none.
+ */
+export function reviewerInstallsNote({ tool, name = TOOL_NAMES[tool] ?? tool, listed, installs }) {
+  const ran = installs[0] ?? null;
+  const others = installs.slice(1);
+  const parts = [];
+  if (others.length > 0) {
+    parts.push(`Also on PATH: ${others.map((install) => describeInstall(install, listed)).join('; ')}.`);
+  } else if (ran) {
+    parts.push(`No other ${tool} is on PATH.`);
+  }
+  const usable = others.find((install) => install.version && listed.includes(install.version));
+  if (usable && ran) {
+    parts.push(`The first ${tool} on PATH runs: put ${path.dirname(usable.path)} ahead of ${path.dirname(ran.path)} on PATH, or remove ${ran.path}.`);
+  } else {
+    parts.push(`Install ${name} ${listed.join(' or ')} first on PATH${ran ? `, ahead of ${path.dirname(ran.path)}, or remove ${ran.path}` : ''}; the package installs nothing.`);
+  }
+  return parts.join(' ');
+}
+
+/**
  * The reviewer's version gate (D-419 item 5): only an exact listed version for
  * this adapter and platform reaches the launch. An unlisted one, even between
- * two listed ones, stops with the choices.
+ * two listed ones, stops with the choices. Given the installs on PATH
+ * (readToolInstalls), an unlisted or unreadable version's refusal names the
+ * file that ran, every other install with its version, and the fix (D-431
+ * item 2); `gateReviewerVersion` reads them when the gate refuses.
  */
-export function checkReviewerVersion({ tool, version, platform, supported = SUPPORTED_REVIEWER_VERSIONS, otherTool = null }) {
+export function checkReviewerVersion({ tool, version, platform, supported = SUPPORTED_REVIEWER_VERSIONS, otherTool = null, installs = null }) {
   const listed = [...(supported?.[tool]?.[platform] ?? [])];
   const name = TOOL_NAMES[tool] ?? tool;
   const choices = `${otherTool ? `the ${TOOL_NAMES[otherTool]} reviewer (\`--reviewer ${otherTool}\`)${(supported?.[otherTool]?.[platform] ?? []).length > 0 ? '' : ', which has no supported version on this platform either'}, or ` : ''}hand-run review (\`review handoff <lane-id>\` in a reviewer you start)`;
+  const ran = installs?.[0]?.path ?? null;
+  const at = ran ? ` at ${ran}` : '';
+  const note = installs && listed.length > 0 ? reviewerInstallsNote({ tool, name, listed, installs }) : null;
+  const withChoices = (text) => (note ? `${text} ${note} Or choose ${choices}.` : `${text} Choose ${choices}.`);
   if (!version) {
-    return { ok: false, listed, message: `The ${name} reviewer's version couldn't be read. Choose ${choices}.` };
+    return { ok: false, listed, message: withChoices(`The ${name} reviewer's version couldn't be read${ran ? ` from ${ran}` : ''}.`) };
   }
   if (listed.length === 0) {
-    return { ok: false, listed, message: `The ${name} reviewer isn't enabled on ${platform}: no ${name} version has passed its capability checks there yet. Installed: ${version}. Choose ${choices}.` }; // D-419 item 5
+    return { ok: false, listed, message: `The ${name} reviewer isn't enabled on ${platform}: no ${name} version has passed its capability checks there yet. Installed: ${version}${at}. Choose ${choices}.` }; // D-419 item 5
   }
   if (!listed.includes(version)) {
-    return { ok: false, listed, message: `${name} ${version} isn't a supported reviewer version on ${platform} (supported: ${listed.join(', ')}). The relay checks exact versions only. Choose ${choices}.` }; // D-419 item 5
+    return { ok: false, listed, message: withChoices(`${name} ${version}${at} isn't a supported reviewer version on ${platform} (supported: ${listed.join(', ')}). The relay checks exact versions only.`) }; // D-419 item 5
   }
   return { ok: true, listed, message: null };
+}
+
+/**
+ * The reviewer's gate as the relay and the dispatch run it: checkReviewerVersion,
+ * and, when it refuses, again with the installs on PATH, so the refusal names
+ * the file that ran and the others (D-431 item 2). The search runs only on a
+ * refusal.
+ */
+export async function gateReviewerVersion({ tool, version, platform, supported = SUPPORTED_REVIEWER_VERSIONS, otherTool = null, env = process.env }) {
+  const gate = checkReviewerVersion({ tool, version, platform, supported, otherTool });
+  if (gate.ok) return gate;
+  const installs = await readToolInstalls(tool, { env }).catch(() => []);
+  return checkReviewerVersion({ tool, version, platform, supported, otherTool, installs });
 }
 
 /** The builder's gate (D-419 item 12): at least the minimum; newer runs. */
@@ -539,8 +634,13 @@ export function checkDispatchBuilderVersion({ version, minimum = DISPATCH_BUILDE
   return { ok: true, newer, message: newer ? `Claude Code ${version} is newer than the newest version checked with the dispatch (${newestChecked}); it runs, and each turn's init is checked.` : null };
 }
 
-/** The fixed line a past-cap go's turn carries after the owner's text (D-429 item 3). */
-export const PAST_CAP_FRAME_LINE = 'This is the owner\'s go for one review pass past the cap: the lane has run the cap\'s passes, and this go covers one more. Answer any finding that still waits for you, then run ready-for-review, again even if your last mark still stands, with the same --root, --session, and --path values as your last mark (ready.json in the lane\'s folder lists that mark\'s paths), so the new mark covers the same work; the relay then runs that one pass. If you need the owner instead, stop with your question and don\'t mark.';
+/**
+ * The fixed line a past-cap go's turn carries after the owner's text (D-429
+ * item 3). The new mark names every file outside the lane's worktrees that the
+ * work under review changed, not only what the last mark named, which may
+ * predate that work (D-431 item 5).
+ */
+export const PAST_CAP_FRAME_LINE = 'This is the owner\'s go for one review pass past the cap: the lane has run the cap\'s passes, and this go covers one more. Answer any finding that still waits for you, then run ready-for-review, again even if your last mark still stands, with the same --root and --session as your last mark and a --path for every file outside the lane\'s worktrees that the work under review changed, such as docs, decisions, and the plan (ready.json in the lane\'s folder lists your last mark\'s paths, which may not cover them all), so the new mark covers all of that work; the relay then runs that one pass. If you need the owner instead, stop with your question and don\'t mark.';
 
 /**
  * The answer turn's input (D-425 item 6): the package's fixed frame around

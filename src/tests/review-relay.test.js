@@ -347,7 +347,8 @@ test('reviewer versions: only exact listed versions reach the launch', async (t)
     const after = (await s.standin.calls()).filter((item) => item.kind === 'review').length;
     assert.equal(after - before, expected === 0 ? 1 : 0, `version ${version}`);
     if (expected === 1) {
-      assert.match(result.out, new RegExp(`Codex ${version.replaceAll('.', '\\.')} isn't a supported reviewer version on darwin \\(supported: 0\\.170\\.0, 0\\.172\\.0\\)`));
+      // D-431 item 2: the refusal names the file that ran.
+      assert.match(result.out, new RegExp(`Codex ${version.replaceAll('.', '\\.')} at \\S+/standin/bin/codex isn't a supported reviewer version on darwin \\(supported: 0\\.170\\.0, 0\\.172\\.0\\)`));
       assert.match(result.out, /the Claude Code reviewer \(`--reviewer claude`\), which has no supported version on this platform either, or hand-run review/);
     }
   }
@@ -957,7 +958,8 @@ test('a version command that fails is no version, even when it prints one', asyn
   await later.mark(null);
   const turn = await later.relay(codexArgs);
   assert.match(turn.out, /Review relay on lane version-later/);
-  assert.match(turn.out, /version couldn't be read/);
+  // D-431 item 2: the check before each turn names the file it ran, too.
+  assert.match(turn.out, /The Codex reviewer's version couldn't be read from \S+\/standin\/bin\/codex\./);
   assert.equal((await later.standin.calls()).filter((item) => item.kind === 'review').length, 0);
 });
 

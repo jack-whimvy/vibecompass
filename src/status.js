@@ -1,6 +1,7 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { inspectProjectCompatibility } from './compatibility.js';
+import { inspectGitFolder, resolveRepoSourceDir } from './git-binding.js';
 import { sha256Text } from './hash.js';
 import { resolveLaneMarkerContext } from './lane-marker.js';
 import { parseSimpleYaml } from './simple-yaml.js';
@@ -32,11 +33,10 @@ export async function getProjectStatus(options = {}) {
     readAgentFileStatus(rootDir, toolingRootDir),
     readProjectMemoryStatus(rootDir),
   ]);
-  const hostedSync = await readHostedModeCheck(
-    compatibility.projectFilePath,
-    project.mode ?? null,
-    options,
-  );
+  const [hostedSync, versionControl] = await Promise.all([
+    readHostedModeCheck(compatibility.projectFilePath, project.mode ?? null, options),
+    readVersionControlStatus(rootDir, project),
+  ]);
 
   return {
     generatedAt: new Date().toISOString(),
@@ -58,6 +58,7 @@ export async function getProjectStatus(options = {}) {
         ...compatibility.warnings,
       ],
     },
+    versionControl,
     sessions,
     docsReview,
     agentFiles,
@@ -141,9 +142,12 @@ export function renderStatusText(status) {
     `- State manifest: ${formatStateStatus(status.compatibility.state)}`,
   ];
 
-  if (status.compatibility.warnings.length > 0) {
+  // D-431 item 4: the version-control warnings print here too, and, as
+  // warnings only, leave the Status line and the exit code as they are.
+  const warnings = [...status.compatibility.warnings, ...(status.versionControl?.warnings ?? [])];
+  if (warnings.length > 0) {
     lines.push('', 'Warnings:');
-    for (const warning of status.compatibility.warnings) {
+    for (const warning of warnings) {
       lines.push(`- ${warning.message}`);
     }
   }
@@ -183,6 +187,7 @@ export function toStatusJson(status) {
     toolingRootDir: status.toolingRootDir,
     project: status.project,
     compatibility: status.compatibility,
+    versionControl: status.versionControl ?? null,
     sessions: status.sessions,
     docsReview: status.docsReview,
     agentFiles: status.agentFiles,
@@ -414,6 +419,63 @@ async function readDocsReviewOutputDrift(rootDir, marker) {
     hasDrift: reasons.length > 0,
     reasons,
   };
+}
+
+/**
+ * D-431 item 4: warnings for a repository project.yaml lists whose folder
+ * isn't there or isn't a git repository's top level, and for a memory root in
+ * no git repository. Each repository is looked for where the package always
+ * looks for it: beside the memory root, at its path, else its id. Warnings
+ * only: git stays optional for lanes.
+ */
+async function readVersionControlStatus(rootDir, project) {
+  if (project.status !== 'ok') return { status: 'skipped', warnings: [] };
+  const workspaceDir = path.dirname(rootDir);
+  const root = await inspectGitFolder(rootDir);
+  if (root.state === 'no-git') {
+    return {
+      status: 'no-git',
+      warnings: [{ code: 'git-unavailable', message: 'git wasn\'t found on PATH, so the repositories project.yaml lists and the memory root weren\'t checked for version control.' }],
+    };
+  }
+  const warnings = [];
+  if (root.state === 'none') {
+    warnings.push({ code: 'memory-root-outside-git', path: rootDir, message: `The memory root ${rootDir} isn't in a git repository, so project memory keeps no history. Run git init there, or in a folder that holds it, to keep one.` });
+  } else if (root.state === 'unknown') {
+    warnings.push({ code: 'memory-root-git-unreadable', path: rootDir, message: `git couldn't read the memory root ${rootDir} (${root.reason}), so its version control wasn't checked.` });
+  }
+  // `path: .` names the folder beside the memory root, so it fits when that
+  // folder is the repository holding the memory root.
+  const rootRepoIsWorkspace = Boolean(root.toplevel) && (await realOrResolved(root.toplevel)) === (await realOrResolved(workspaceDir));
+  const repos = project.repos ?? [];
+  const states = await Promise.all(repos.map(async (repo) => {
+    const dir = resolveRepoSourceDir(workspaceDir, repo.id, repos);
+    return { repo, dir, ...(await inspectGitFolder(dir)) };
+  }));
+  for (const { repo, dir, state, toplevel, reason } of states) {
+    const name = `Repository "${repo.id}" in project.yaml`;
+    if (state === 'missing') {
+      const hint = repo.path
+        ? ''
+        : ` With no path, a repository is looked for at its id beside the memory root; give it a path relative to ${workspaceDir}${rootRepoIsWorkspace ? ', such as "path: ." for the repository that holds the memory root' : ''}.`;
+      warnings.push({ code: 'repo-folder-missing', repo: repo.id, path: dir, message: `${name} has no folder at ${dir}: a lane can't bind a branch there.${hint}` });
+    } else if (state === 'none') {
+      warnings.push({ code: 'repo-outside-git', repo: repo.id, path: dir, message: `${name} is at ${dir}, which isn't in a git repository: a lane can't bind a branch there, and its files keep no history.` });
+    } else if (state === 'inside') {
+      warnings.push({ code: 'repo-not-top-level', repo: repo.id, path: dir, message: `${name} is at ${dir}, which is inside the git repository at ${toplevel}, not its top level: a lane can't bind a branch there.` });
+    } else if (state === 'unknown') {
+      warnings.push({ code: 'repo-git-unreadable', repo: repo.id, path: dir, message: `git couldn't read ${name.charAt(0).toLowerCase()}${name.slice(1)} at ${dir} (${reason}), so its version control wasn't checked.` });
+    }
+  }
+  return { status: 'ok', warnings };
+}
+
+async function realOrResolved(dir) {
+  try {
+    return await realpath(dir);
+  } catch {
+    return path.resolve(dir);
+  }
 }
 
 async function readAgentFileStatus(rootDir, toolingRootDir) {

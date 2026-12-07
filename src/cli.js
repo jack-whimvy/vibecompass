@@ -24,7 +24,9 @@ import {
 import { shortRound, writeReadyMark } from './relay-mark.js';
 import { defaultConfirm, describeListedReviewers, refuseInsideRelayTurn, runReviewRelay } from './review-relay.js';
 import { dispatchAskRules, refuseGoInsideTurn, runDispatchGo, runDispatchRecover, runDispatchWait } from './dispatch.js';
-import { checkProjectSessionReview, closeProjectSession, continueProjectSession, listProjectSessions, readLaneEnvironment, rebuildActiveSessionIndex, renderLaneInventoryLines, resolveActiveLaneContext, startProjectSession, switchProjectSession, writeLaneMarkerForSession } from './session.js';
+import { runDispatchCheck } from './dispatch-check.js';
+import { renderAskRulesReport, reportAskRules } from './claude-settings.js';
+import { checkProjectSessionReview, closeProjectSession, continueProjectSession, inferToolingRootForMemoryRoot, listProjectSessions, readLaneEnvironment, rebuildActiveSessionIndex, renderLaneInventoryLines, resolveActiveLaneContext, startProjectSession, switchProjectSession, writeLaneMarkerForSession } from './session.js';
 import { appendDecisionEntry, formatDecisionId, readNextDecisionId } from './decisions.js';
 import { countPassesPastCap } from './review-log.js';
 import { parseRoundCapValue, runReviewSettings } from './review-settings.js';
@@ -304,8 +306,18 @@ export async function runCli(argv, io = createDefaultIo(), runtime = {}) {
   if (parsed.command === 'dispatch') {
     const { action } = parsed.options;
     if (action === 'ask-rules') {
-      io.stdout.write(renderAskRulesText());
+      io.stdout.write(await renderAskRulesText({ ...parsed.options, ...(runtime.cwd ? { cwd: runtime.cwd } : {}) }, runtime.env ?? process.env));
       return 0;
+    }
+    if (action === 'check') {
+      // D-431 item 1: read-only, so it runs anywhere and records nothing.
+      const result = await runDispatchCheck({ ...parsed.options, ...(runtime.cwd ? { cwd: runtime.cwd } : {}) }, {
+        env: runtime.env ?? process.env,
+        platform: runtime.platform,
+        supportedReviewerVersions: runtime.supportedReviewerVersions,
+      });
+      io.stdout.write(result.text);
+      return result.exitCode;
     }
     await writeCompatibilityPreflightWarnings(io, parsed.options, runtime);
     const deps = {
@@ -1877,7 +1889,7 @@ function parseReviewRelayArgs(argv) {
   };
 }
 
-const DISPATCH_ACTIONS = ['start', 'answer', 'wait', 'recover', 'ask-rules'];
+const DISPATCH_ACTIONS = ['start', 'answer', 'wait', 'recover', 'ask-rules', 'check'];
 
 function parseDispatchArgs(argv) {
   const [action, ...rest] = argv;
@@ -1966,6 +1978,7 @@ function parseDispatchArgs(argv) {
     wait: ['rootDir', 'runId', 'timeout'],
     recover: ['rootDir', 'sessionId', 'settle'],
     'ask-rules': ['rootDir'],
+    check: ['rootDir'],
   }[action];
   for (const key of Object.keys(parsed)) {
     if (key === 'action' || (key === 'allow' && parsed.allow.length === 0)) continue;
@@ -1976,8 +1989,19 @@ function parseDispatchArgs(argv) {
   return { command: 'dispatch', options: parsed };
 }
 
-function renderAskRulesText() {
+async function renderAskRulesText(options = {}, env = process.env) {
   const rules = dispatchAskRules();
+  // D-431 item 3: which settings files already hold them, read only from
+  // each file's permissions.ask list; nothing else is read or printed.
+  const cwd = path.resolve(options.cwd ?? process.cwd());
+  let rootDir;
+  try {
+    rootDir = (await resolveLaneMarkerContext({ cwd, explicitRootDir: options.rootDir ?? null })).rootDir;
+  } catch {
+    rootDir = path.resolve(cwd, options.rootDir ?? '.compass');
+  }
+  const toolingRoot = await inferToolingRootForMemoryRoot(rootDir);
+  const report = await reportAskRules({ rules, env, toolingRoot });
   return [
     'Ask rules for the go commands, for you to add to your own Claude Code settings (permissions.ask). The package writes no settings.',
     'With them, a go command the project manager tries raises Claude Code\'s permission dialog instead of running; your own `!` line runs it as typed.',
@@ -1986,6 +2010,9 @@ function renderAskRulesText() {
     'A rule covers the spellings Claude Code usually produces and isn\'t a boundary around the program: a go is still only your own act on the exact command.',
     '',
     JSON.stringify({ permissions: { ask: rules } }, null, 2),
+    '',
+    'Already in your settings? Read only from each file\'s permissions.ask list; nothing else in them is read or printed, and nothing is written:',
+    ...renderAskRulesReport(report, rules),
     '',
   ].join('\n');
 }
@@ -4017,6 +4044,8 @@ function usageText() {
     '  vibecompass dispatch answer --session <lane-id> --text <owner\'s words> [--reviewer codex --reviewer-model <model> [--reviewer-effort <level>] [--past-cap] | --close] [--builder-effort <level>] [options]',
     '  vibecompass dispatch wait <run-id> | dispatch recover --session <lane-id> | dispatch ask-rules',
     '                                        Owner\'s go: start a lane\'s builder headless, or send it your answer, detached; wait reads the stop; macOS only', // D-424, D-425
+    '  vibecompass dispatch check [--root <path>]',
+    '                                        Read-only: can the dispatch run here with the Codex reviewer? Exits 0 if so, 1 with what\'s missing', // D-431
     '  vibecompass ready-for-review [--session <lane-id>] [--path <repo-id>:<path>|<root-path>...] [--json] [options]',
     '                                        Builder: mark the round ready for review (fingerprints the handoff, the record, and the work)', // D-419
     '  vibecompass review-settings [--round-cap <n>] [--json] [options]',
@@ -4276,7 +4305,11 @@ function usageText() {
     '                                        recorded stop to print (no such run, or the run\'s process ended without recording one)',
     '  recover --session <lane-id>          Inspect a run that stopped without recording its end and settle it; never signals, never starts a turn',
     '  recover … --settle <turn-id>         The owner settles a turn recorded without its process once no process carries its id (its prompt was never sent)',
-    '  ask-rules                            Print the ask rules for running the relay and the go commands, for you to add to your own settings',
+    '  ask-rules                            Print the ask rules for running the relay and the go commands, for you to add to your own settings, and',
+    '                                        which of your settings files already hold them (read only from each file\'s permissions.ask list)', // D-431
+    '  check                                Read-only: the platform, every claude and codex on PATH with its version and the one that runs, which',
+    '                                        settings files hold the ask rules, and the review settings. Exits 0 when the dispatch can run here with',
+    '                                        the Codex reviewer, 1 with what\'s missing; the ask rules and review settings are reported, never required', // D-431
     '                                        Each go checks first (the digest, Claude Code 2.1.330 or later, the lane, any live run), records the go, then starts the run detached and',
     '                                        prints its id. Each stop prints the reason, the builder\'s last message, refusals, open findings, and the choices, each with its exact go',
     '',

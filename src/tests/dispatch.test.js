@@ -162,7 +162,8 @@ test('a go whose check fails is refused with nothing recorded: a changed prompt,
   nothing();
   await s.standin.setScenario({ claude: { version: '2.1.330' }, codex: { version: '0.147.0' } });
   const badReviewer = await s.start(['--reviewer-model', 'gpt-test']);
-  assert.match(badReviewer.error?.message ?? '', /Codex 0\.147\.0 isn't a supported reviewer version/);
+  // D-431 item 2: the refusal names the file that ran.
+  assert.match(badReviewer.error?.message ?? '', /Codex 0\.147\.0 at \S+\/standin\/bin\/codex isn't a supported reviewer version/);
   nothing();
   const bypass = await s.start(['--mode', 'bypassPermissions']);
   assert.match(bypass.error?.message ?? '', /--mode bypassPermissions is refused/);
@@ -466,9 +467,14 @@ test('a usage limit stops the run by name', async (t) => {
 
 test('the printed ask rules match each go command\'s spellings', async (t) => {
   const s = await setup(t);
-  const printed = await s.cli(['dispatch', 'ask-rules']);
+  // A fixture home, so the report reads no real settings file (D-431 item 3).
+  const env = { ...s.standin.env, HOME: s.home };
+  delete env.CLAUDE_CONFIG_DIR;
+  const printed = await s.cli(['dispatch', 'ask-rules'], { env });
   assert.equal(printed.code, 0);
-  const rules = JSON.parse(printed.out.slice(printed.out.indexOf('{'))).permissions.ask;
+  // The JSON block, before the report on which settings files hold the rules (D-431 item 3).
+  const jsonStart = printed.out.indexOf('{');
+  const rules = JSON.parse(printed.out.slice(jsonStart, printed.out.indexOf('\n}\n', jsonStart) + 2)).permissions.ask;
   // D-427 item 7: running the relay or a go command, not text that names them.
   assert.deepEqual(rules, ['Bash(* review-relay)', 'Bash(* review-relay *)', 'Bash(* dispatch start)', 'Bash(* dispatch start *)', 'Bash(* dispatch answer)', 'Bash(* dispatch answer *)']);
   const matched = (command) => rules.filter((rule) => matchesDenyRule(command, rule));

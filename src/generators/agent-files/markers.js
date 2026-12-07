@@ -47,13 +47,17 @@ export function applyManagedBlock(existingContent, generatedContent, options = {
 
   const before = existingContent.slice(0, startIndex);
   const rawAfter = existingContent.slice(endIndex + END_MARKER.length);
-  const after = rawAfter.trim() === '' ? '' : rawAfter;
+  // The new block ends in its own line break, so the line break that ended
+  // the old block, which starts the text after it, is dropped: the gap
+  // between the block and what follows stays as it was, and a second write
+  // is byte-identical. Keeping it added one blank line per write (D-431
+  // item 6). With nothing after the block, the file ends with the block.
+  const after = rawAfter.trim() === '' ? '' : rawAfter.replace(/^\r?\n/, '');
   const beforeSeparator = before === '' || before.endsWith('\n') ? '' : '\n';
-  const afterSeparator = after === '' || after.startsWith('\n') ? '' : '\n';
 
   return {
     status: 'update',
-    content: `${before}${beforeSeparator}${block}${afterSeparator}${after}`,
+    content: `${before}${beforeSeparator}${block}${after}`,
     warning: null,
   };
 }

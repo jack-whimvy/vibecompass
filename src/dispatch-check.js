@@ -1,0 +1,164 @@
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
+import { reportAskRules, renderAskRulesReport } from './claude-settings.js';
+import { dispatchAskRules } from './dispatch.js';
+import { resolveLaneMarkerContext } from './lane-marker.js';
+import {
+  DISPATCH_BUILDER_MIN_VERSION,
+  DISPATCH_BUILDER_NEWEST_CHECKED,
+  SUPPORTED_REVIEWER_VERSIONS,
+  checkDispatchBuilderVersion,
+  describeInstall,
+  readToolInstalls,
+  reviewerInstallsNote,
+} from './relay-adapters.js';
+import { resolveReviewSettings } from './review-log.js';
+import { inferToolingRootForMemoryRoot } from './session.js';
+import { parseSimpleYaml } from './simple-yaml.js';
+
+// D-431 items 1 and 2: `vibecompass dispatch check`, a read-only report on
+// whether the dispatch can run here with the Codex reviewer. It records
+// nothing, takes no lock, writes no file, and runs anywhere, inside a
+// dispatched or relayed turn too. It isn't a go. The ask rules and the review
+// settings are reported and never make it fail: both are the owner's choice.
+
+const PLATFORM_NAMES = { darwin: 'macOS', linux: 'Linux', win32: 'Windows' };
+
+/** The memory root as other commands find it: --root, else a lane marker, else ./.compass. */
+async function resolveCheckRoot(cwd, explicitRootDir) {
+  try {
+    return (await resolveLaneMarkerContext({ cwd, explicitRootDir: explicitRootDir ?? null })).rootDir;
+  } catch {
+    return path.resolve(cwd, explicitRootDir ?? '.compass');
+  }
+}
+
+async function readProjectConfig(rootDir) {
+  try {
+    const source = await readFile(path.join(rootDir, 'project.yaml'), 'utf8');
+    return { ok: true, config: parseSimpleYaml(source, { sourceName: 'project.yaml' }) };
+  } catch (error) {
+    return { ok: false, reason: error?.code === 'ENOENT' ? 'no project.yaml' : `project.yaml can't be read (${error?.code ?? error?.message ?? 'error'})` };
+  }
+}
+
+function otherInstallLines(installs, listed) {
+  return installs.slice(1).map((install) => `  Also on PATH: ${describeInstall(install, listed)}`);
+}
+
+function claudeLines(installs) {
+  if (installs.length === 0) {
+    return { ready: false, missing: `Claude Code ${DISPATCH_BUILDER_MIN_VERSION} or later on PATH`, lines: [`- Claude Code: no claude on PATH. A dispatched builder needs Claude Code ${DISPATCH_BUILDER_MIN_VERSION} or later.`] };
+  }
+  const first = installs[0];
+  const gate = checkDispatchBuilderVersion({ version: first.version });
+  const runs = `${first.path} (${first.version ?? 'version unreadable'}) runs`;
+  let verdict;
+  if (!gate.ok) verdict = gate.message;
+  else if (gate.newer) verdict = gate.message;
+  else verdict = `it meets the dispatch's minimum, ${DISPATCH_BUILDER_MIN_VERSION}; the newest version checked with the dispatch is ${DISPATCH_BUILDER_NEWEST_CHECKED}.`;
+  return {
+    ready: gate.ok,
+    missing: gate.ok ? null : `Claude Code ${DISPATCH_BUILDER_MIN_VERSION} or later first on PATH`,
+    lines: [`- Claude Code: ${runs}: ${verdict}`, ...otherInstallLines(installs, [])],
+  };
+}
+
+function codexLines(installs, platform, supported) {
+  const listed = [...(supported?.codex?.[platform] ?? [])];
+  const listedText = listed.length > 0 ? `listed on ${PLATFORM_NAMES[platform] ?? platform}: ${listed.join(', ')}` : `no Codex version is listed on ${PLATFORM_NAMES[platform] ?? platform}`;
+  if (installs.length === 0) {
+    return {
+      ready: false,
+      missing: listed.length > 0 ? `Codex ${listed.join(' or ')} on PATH` : 'a listed Codex version',
+      lines: [`- Codex: no codex on PATH (${listedText}). The relay's Codex reviewer needs a listed version; the package installs nothing.`],
+    };
+  }
+  const first = installs[0];
+  const runs = `${first.path} (${first.version ?? 'version unreadable'}) runs`;
+  if (first.version && listed.includes(first.version)) {
+    return { ready: true, missing: null, lines: [`- Codex: ${runs}: a listed reviewer version (${listedText}).`, ...otherInstallLines(installs, listed)] };
+  }
+  const why = first.version ? 'not a listed reviewer version' : 'its version couldn\'t be read';
+  const fix = listed.length > 0 ? ` ${reviewerInstallsNote({ tool: 'codex', listed, installs })}` : '';
+  return {
+    ready: false,
+    missing: listed.length > 0 ? `Codex ${listed.join(' or ')} first on PATH` : 'a listed Codex version',
+    lines: [`- Codex: ${runs}: ${why} (${listedText}).${fix}`, ...otherInstallLines(installs, listed)],
+  };
+}
+
+function reviewSettingsLines(config) {
+  const raw = config?.metadata?.workflow?.review;
+  const settings = resolveReviewSettings(raw);
+  const mapping = Boolean(raw) && typeof raw === 'object' && !Array.isArray(raw);
+  // A key's source is project.yaml when it holds a value the check accepts;
+  // an invalid value falls back to the default, with resolveReviewSettings'
+  // warning.
+  const source = (key, used) => {
+    if (!mapping || !Object.hasOwn(raw, key)) return 'the package\'s default';
+    const value = typeof raw[key] === 'string' ? raw[key].trim() : raw[key];
+    return value === used ? 'project.yaml' : 'the package\'s default, since project.yaml\'s value is ignored';
+  };
+  return [
+    `- Review settings (reported, not required): check ${settings.check} (${source('check', settings.check)}), cap ${settings.roundCap} (${source('round_cap', settings.roundCap)}).`,
+    ...settings.warnings.map((warning) => `  Warning: ${warning}`),
+  ];
+}
+
+/**
+ * Runs the readiness check. Returns `{ exitCode, text, ready, missing }`:
+ * exit 0 when the dispatch can run here with the Codex reviewer, 1 otherwise.
+ */
+export async function runDispatchCheck(options = {}, deps = {}) {
+  const env = deps.env ?? process.env;
+  const platform = deps.platform ?? process.platform;
+  const supported = deps.supportedReviewerVersions ?? SUPPORTED_REVIEWER_VERSIONS;
+  const cwd = path.resolve(options.cwd ?? process.cwd());
+  const rootDir = await resolveCheckRoot(cwd, options.rootDir);
+  const toolingRoot = await inferToolingRootForMemoryRoot(rootDir);
+  const missing = [];
+  const lines = [`Dispatch readiness, read only (nothing is recorded or changed): ${rootDir}`];
+
+  if (platform === 'darwin') {
+    lines.push('- Platform: macOS: the dispatch runs here.');
+  } else {
+    const name = PLATFORM_NAMES[platform] ?? platform;
+    lines.push(platform === 'linux'
+      ? '- Platform: Linux: not supported yet; no Linux acceptance run is recorded.'
+      : `- Platform: ${name}: not supported; the dispatch runs on macOS.`);
+    missing.push('macOS');
+  }
+
+  const project = await readProjectConfig(rootDir);
+  if (project.ok) {
+    lines.push(`- Memory root: ${rootDir}`);
+  } else {
+    lines.push(`- Memory root: ${project.reason} at ${rootDir}. Pass --root <memory root>.`);
+    missing.push('a memory root');
+  }
+
+  const [claudeInstalls, codexInstalls] = await Promise.all([
+    readToolInstalls('claude', { env, cwd }),
+    readToolInstalls('codex', { env, cwd }),
+  ]);
+  const claude = claudeLines(claudeInstalls);
+  lines.push(...claude.lines);
+  if (!claude.ready) missing.push(claude.missing);
+  const codex = codexLines(codexInstalls, platform, supported);
+  lines.push(...codex.lines);
+  if (!codex.ready) missing.push(codex.missing);
+
+  const rules = dispatchAskRules();
+  const askRules = await reportAskRules({ rules, env, toolingRoot });
+  lines.push('- Ask rules (reported, not required), read only from each file\'s permissions.ask list:');
+  lines.push(...renderAskRulesReport(askRules, rules, { prefix: '  - ' }));
+
+  if (project.ok) lines.push(...reviewSettingsLines(project.config));
+
+  const ready = missing.length === 0;
+  lines.push(ready
+    ? 'Ready: the dispatch can run here with the Codex reviewer.'
+    : `Not ready: missing ${missing.join('; ')}.`);
+  return { exitCode: ready ? 0 : 1, ready, missing, text: `${lines.join('\n')}\n` };
+}
