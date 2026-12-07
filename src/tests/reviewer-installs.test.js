@@ -68,6 +68,10 @@ test('findOnPath lists each install in PATH order, once per folder and once per 
   assert.ok(unset.length > 0 && unset.every((file) => file === '/usr/bin/ls' || file === '/bin/ls'), JSON.stringify(unset));
   assert.deepEqual(await findOnPath('codex', { env: { PATH: `${path.join(dir, 'nonexistent')}/../a` } }), []);
   assert.deepEqual(await findOnPath('codex', { env: { PATH: `${b}/` } }), [second]);
+  // On macOS and Linux a backslash is a filename character: `<b>\` names
+  // another folder, where the OS finds nothing (pass 3, R1.3).
+  assert.deepEqual(await findOnPath('codex', { env: { PATH: `${b}\\` } }), []);
+  assert.deepEqual(await readToolInstalls('codex', { env: { PATH: `${b}\\` } }), []);
 });
 
 test('the relay fixtures\' PATH keeps no folder that holds a codex or claude (pass 1, R1.8)', async (t) => {
@@ -146,20 +150,23 @@ test('the refusal names the file that ran, the others by path, and a fix that ne
   assert.equal(disabled.message, `The Codex reviewer isn't enabled on darwin: no Codex version has passed its capability checks there yet. Installed: 0.171.0 at /a/codex. Choose ${choices}.`);
 });
 
-test('gateReviewerVersion searches PATH only when the gate refuses, and never runs an install the OS wouldn\'t (D-432)', async (t) => {
+test('gateReviewerVersion runs the install the OS runs once, and never one the OS wouldn\'t (D-432; pass 3, R2.2)', async (t) => {
   const dir = await tempDir(t);
   const log = path.join(dir, 'ran.log');
   const listed = await tool(path.join(dir, 'a'), 'codex', { version: '0.171.0', log });
-  const env = { PATH: path.dirname(listed) };
-  const passing = await gateReviewerVersion({ tool: 'codex', version: '0.171.0', platform: 'darwin', supported: LISTED, env });
-  assert.deepEqual(passing, { ok: true, listed: ['0.171.0'], message: null });
-  assert.equal(existsSync(log), false, 'no install ran for a version that passes');
+  const passing = await gateReviewerVersion({ tool: 'codex', platform: 'darwin', supported: LISTED, env: { PATH: path.dirname(listed) } });
+  assert.deepEqual(passing, { ok: true, listed: ['0.171.0'], message: null, missing: false, version: '0.171.0' });
+  assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 1, 'the gate\'s one version read');
+  await rm(log);
   const wrong = await tool(path.join(dir, 'w'), 'codex', { version: '0.147.0' });
-  const refused = await gateReviewerVersion({ tool: 'codex', version: '0.147.0', platform: 'darwin', supported: LISTED, env: { PATH: `${path.dirname(wrong)}:${path.dirname(listed)}` } });
+  const refused = await gateReviewerVersion({ tool: 'codex', platform: 'darwin', supported: LISTED, env: { PATH: `${path.dirname(wrong)}:${path.dirname(listed)}` } });
   assert.equal(refused.ok, false);
+  assert.equal(refused.version, '0.147.0');
   assert.match(refused.message, new RegExp(`^Codex 0\\.147\\.0 at ${wrong} isn't a supported reviewer version .+ Also on PATH: ${listed} \\(version not read\\)\\. Only the codex the OS runs was run; check another with its own --version \\(\`${listed} --version\`\\)\\. If one is Codex 0\\.171\\.0, put its folder ahead of ${path.dirname(wrong)} on PATH`));
   // The install after the one that runs was never run (pass 1, R1.1): its probe would write the log.
   assert.equal(existsSync(log), false, 'the refusal ran no install the OS wouldn\'t run');
+  const none = await gateReviewerVersion({ tool: 'codex', platform: 'darwin', supported: LISTED, env: { PATH: path.join(dir, 'empty') } });
+  assert.deepEqual([none.ok, none.missing, none.message], [false, true, 'codex wasn\'t found on PATH.']);
 });
 
 /**
@@ -269,10 +276,42 @@ test('a lookup error that ends the OS\'s search ends this one too, and no later 
   assert.equal(existsSync(log), false, 'the install after the stop was never run');
   const refused = checkReviewerVersion({ tool: 'codex', version: null, platform: 'darwin', supported: LISTED, installs });
   assert.match(refused.message, new RegExp(`^The Codex reviewer's version couldn't be read: the OS's search stops at ${path.join(loop, 'codex')} \\(ELOOP\\)\\. The OS's search for codex stops at ${path.join(loop, 'codex')} \\(ELOOP\\) and reaches no later folder: fix or remove that PATH entry, and install Codex 0\\.171\\.0 first on PATH if none is there\\.`));
-  // An install before the stop is still found and runs.
+  // An install before the stop runs; the folder after it that couldn't be
+  // searched is listed as such, so nothing claims every folder was seen
+  // (pass 3, R3.1), and the later install is listed, never run.
   const earlier = await tool(path.join(dir, 'earlier'), 'codex', { version: '0.147.0' });
-  assert.deepEqual(await readToolInstalls('codex', { env: { PATH: [path.dirname(earlier), loop, path.dirname(later)].join(':') } }), [{ path: earlier, status: 'runs', version: '0.147.0' }]);
+  const withRunner = await readToolInstalls('codex', { env: { PATH: [path.dirname(earlier), loop, path.dirname(later)].join(':') } });
+  assert.deepEqual(withRunner, [
+    { path: earlier, status: 'runs', version: '0.147.0' },
+    { path: path.join(loop, 'codex'), status: 'unsearched', code: 'ELOOP', version: null },
+    { path: later, status: 'not-read', version: null },
+  ]);
   assert.equal(existsSync(log), false);
+  const note = checkReviewerVersion({ tool: 'codex', version: '0.147.0', platform: 'darwin', supported: LISTED, installs: withRunner }).message;
+  assert.match(note, new RegExp(`Also on PATH: ${path.join(loop, 'codex')} \\(couldn't be searched: ELOOP\\); ${later} \\(version not read\\)\\.`));
+  assert.doesNotMatch(note, /No other codex is on PATH/);
+  // Through the relay's and the dispatch's gate, the stop is named, not "wasn't found on PATH" (pass 3, R3.1).
+  const stopped = await gateReviewerVersion({ tool: 'codex', platform: 'darwin', supported: LISTED, env });
+  assert.equal(stopped.missing, false);
+  assert.match(stopped.message, /the OS's search stops at .+\(ELOOP\)/);
+});
+
+test('an install whose #! interpreter path isn\'t ASCII still runs: the start itself decides, never a guess (pass 3, R1.1, R2.2)', async (t) => {
+  const dir = await tempDir(t);
+  const log = path.join(dir, 'ran.log');
+  const interpreterDir = path.join(dir, 'Éditeur');
+  await mkdir(interpreterDir, { recursive: true });
+  await symlink('/bin/sh', path.join(interpreterDir, 'sh'));
+  const first = path.join(dir, 'a', 'codex');
+  await mkdir(path.dirname(first), { recursive: true });
+  await writeFile(first, `#!${path.join(interpreterDir, 'sh')}\necho 'codex-cli 0.147.0'\n`, 'utf8');
+  await chmod(first, 0o755);
+  const second = await tool(path.join(dir, 'b'), 'codex', { version: '0.171.0', log });
+  assert.deepEqual(await readToolInstalls('codex', { env: { PATH: [path.dirname(first), path.dirname(second)].join(':') } }), [
+    { path: first, status: 'runs', version: '0.147.0' },
+    { path: second, status: 'not-read', version: null },
+  ]);
+  assert.equal(existsSync(log), false, 'the second install never ran');
 });
 
 test('file identity uses exact device and inode values, so two files never share one (pass 2, R1.9)', () => {
@@ -294,15 +333,15 @@ test('the --version command a refusal suggests quotes a path with a space (pass 
   assert.ok(refused.message.includes(`check another with its own --version (\`'${spaced}' --version\`)`), refused.message);
 });
 
-test('a refusal runs the install no second time: the caller\'s own version read stands for it (pass 2, R2.2)', async (t) => {
+test('a refusal runs the install once, and its path and version come from that one run (pass 2 and pass 3, R2.2)', async (t) => {
   const dir = await tempDir(t);
   const log = path.join(dir, 'ran.log');
   const wrong = await tool(path.join(dir, 'a'), 'codex', { version: '0.147.0', log });
   const env = { PATH: path.dirname(wrong) };
-  const observed = { ok: true, version: '0.147.0', code: null };
-  const refused = await gateReviewerVersion({ tool: 'codex', version: '0.147.0', platform: 'darwin', supported: LISTED, env, observed });
+  const refused = await gateReviewerVersion({ tool: 'codex', platform: 'darwin', supported: LISTED, env });
   assert.match(refused.message, new RegExp(`^Codex 0\\.147\\.0 at ${wrong} isn't a supported reviewer version`));
-  assert.equal(existsSync(log), false, 'the refusal didn\'t run the install again');
+  assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 1, 'one run for the gate and its refusal');
+  await rm(log);
   // Through the dispatch: the go's own version read is the only run.
   const ws = await createWorkspace(t, { prefix: 'vibecompass-installs-once-' });
   const claude = await tool(path.join(ws.tempDir, 'claude-bin'), 'claude', { version: '2.1.330' });

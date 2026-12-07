@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { reportAskRules, renderAskRulesReport } from './claude-settings.js';
 import { dispatchAskRules } from './dispatch.js';
@@ -38,6 +38,14 @@ export async function resolveCheckRoot(cwd, explicitRootDir) {
     return { rootDir: (await resolveLaneMarkerContext({ cwd })).rootDir, markerError: null };
   } catch (error) {
     return { rootDir: null, markerError: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+async function realOrSame(dir) {
+  try {
+    return await realpath(dir);
+  } catch {
+    return path.resolve(dir);
   }
 }
 
@@ -185,6 +193,17 @@ export async function runDispatchCheck(options = {}, deps = {}) {
   const codex = codexLines(codexInstalls, platform, supported);
   lines.push(...codex.lines);
   if (!codex.ready) missing.push(codex.missing);
+  if (platform === 'win32') {
+    lines.push('  On Windows each tool is run once by its name, through Windows\' own search, and no path is listed: the dispatch doesn\'t run there.');
+  }
+  // A go looks its own tools up from the folder it is given in, before its
+  // run starts them from the tooling root, so a relative PATH entry read from
+  // another folder can name other files (pass 3, R2.3).
+  const relative = platform === 'win32' ? [] : (typeof env?.PATH === 'string' ? env.PATH.split(':') : []).filter((entry) => !entry.startsWith('/'));
+  const fromElsewhere = relative.length > 0 && (await realOrSame(cwd)) !== (await realOrSame(toolingRoot));
+  if (fromElsewhere) {
+    lines.push(`- PATH has relative entries (${relative.map((entry) => (entry === '' ? 'an empty one, the current folder' : entry)).join(', ')}): they were read from the tooling root, ${toolingRoot}, where the dispatch starts its tools, but a go looks its tools up from the folder it is given in, so give the go from ${toolingRoot}.`);
+  }
 
   const rules = dispatchAskRules();
   const askRules = await reportAskRules({ rules, env, toolingRoot });
@@ -195,7 +214,7 @@ export async function runDispatchCheck(options = {}, deps = {}) {
 
   const ready = missing.length === 0;
   lines.push(ready
-    ? 'Ready: the dispatch can run here with the Codex reviewer.'
+    ? `Ready: the dispatch can run here with the Codex reviewer${fromElsewhere ? `, with its go given from ${toolingRoot}` : ''}.`
     : `Not ready: missing ${missing.join('; ')}.`);
   return { exitCode: ready ? 0 : 1, ready, missing, text: `${lines.join('\n')}\n` };
 }

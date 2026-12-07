@@ -16,7 +16,6 @@ import {
   checkDispatchBuilderVersion,
   denialMatchesDenyList,
   checkReviewerEffort,
-  findOnPath,
   gateReviewerVersion,
   claudeAnswer,
   cliSpelling,
@@ -474,17 +473,18 @@ export async function runReviewRelay(options = {}, deps = {}) {
     stopMode = mode;
     stopMark.paths = mark.paths ?? [];
 
-    const reviewerVersion = await readToolVersion(reviewerTool, { env });
-    // A file that is there but can't start (its interpreter missing) also
-    // spawns as ENOENT: the gate below names it as an unreadable version
-    // (pass 1, R1.4).
-    if (reviewerVersion.missing && (await findOnPath(reviewerTool, { env })).length === 0) {
+    // One walk of PATH as the OS walks it: the install that runs, run once,
+    // gives the version checked and the refusal's path; a file that can't
+    // start, or a search that stops, is named, not "wasn't found on PATH"
+    // (pass 1, R1.4; pass 3, R2.2, R3.1).
+    const reviewerGate = await gateReviewerVersion({ tool: reviewerTool, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewerTool), env });
+    if (reviewerGate.missing) {
       throw new RelayStop('unsupported', `${reviewerTool} wasn't found on PATH. The relay installs nothing; install ${TOOL_NAMES[reviewerTool]}, choose the other reviewer, or review by hand.`);
     }
-    const reviewerGate = await gateReviewerVersion({ tool: reviewerTool, version: reviewerVersion.ok ? reviewerVersion.version : null, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewerTool), env, observed: reviewerVersion });
     if (!reviewerGate.ok) {
       throw new RelayStop('unsupported', reviewerGate.message);
     }
+    const reviewerVersion = { version: reviewerGate.version };
     let builderVersion = null;
     if (dispatch && conversationId !== dispatch.conversationId) {
       throw new RelayStop('conversation', `the ready-for-review mark (round ${shortRound(mark.round_id)}) names ${conversationId ? `conversation ${conversationId}` : 'no conversation'}, not the dispatched builder conversation ${dispatch.conversationId}. Nothing was sent to either.`); // D-425 item 8
@@ -1072,11 +1072,11 @@ async function reviewerTurn(ctx, { passNumber, mark, comparison, parsed, pastCap
   const { laneDir, laneId, rootDir, out, save, table, active, turnDir } = ctx;
   const state = ctx.getState();
   // Before each turn the installed version is checked again.
-  const version = await readToolVersion(ctx.reviewerTool, { env: ctx.env });
-  const gate = await gateReviewerVersion({ tool: ctx.reviewerTool, version: version.ok ? version.version : null, platform: ctx.platform, supported: ctx.supported, env: ctx.env, observed: version });
+  const gate = await gateReviewerVersion({ tool: ctx.reviewerTool, platform: ctx.platform, supported: ctx.supported, env: ctx.env });
   if (!gate.ok) throw new RelayStop('unsupported', gate.message);
   // The pass is labelled with the version checked for this turn.
-  ctx.reviewerVersion = version.version;
+  ctx.reviewerVersion = gate.version;
+  const version = { version: gate.version };
 
   const fresh = ctx.options.freshReviewer || !state.reviewer || state.reviewer.tool !== ctx.reviewerTool || !state.reviewer.thread_id;
   const threadId = fresh ? null : state.reviewer.thread_id;

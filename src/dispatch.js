@@ -24,7 +24,6 @@ import {
   denialMatchesDenyList,
   dispatchBuilderLaunch,
   dispatchTurnEnv,
-  findOnPath,
   gateReviewerVersion,
   readClaudeStream,
   readCodexModelCatalog,
@@ -408,13 +407,12 @@ export async function runDispatchGo(options, deps = {}) {
   if (!gate.ok) throw new Error(`dispatch ${action} is refused: ${gate.message} Nothing was recorded or started.`);
   let reviewerVersion = null;
   if (reviewer) {
-    reviewerVersion = await readToolVersion(reviewer, { env });
-    // A file that is there but can't start (its interpreter missing) also
-    // spawns as ENOENT: that is an unreadable version, named with its path
-    // (pass 1, R1.4).
-    const reviewerGate = reviewerVersion.missing && (await findOnPath(reviewer, { env })).length === 0
-      ? { ok: false, message: `${reviewer} wasn't found on PATH.` }
-      : await gateReviewerVersion({ tool: reviewer, version: reviewerVersion.ok ? reviewerVersion.version : null, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewer), env, observed: reviewerVersion });
+    // One walk of PATH as the OS walks it: the install that runs, run once,
+    // gives the version the gate checks and the refusal names, and a file
+    // that can't start, or a search that stops, is named with its path, not
+    // "wasn't found on PATH" (pass 1, R1.4; pass 3, R2.2, R3.1).
+    const reviewerGate = await gateReviewerVersion({ tool: reviewer, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewer), env });
+    reviewerVersion = { ok: Boolean(reviewerGate.version), version: reviewerGate.version };
     if (!reviewerGate.ok) throw new Error(`dispatch ${action} is refused: ${reviewerGate.message} Nothing was recorded or started.`);
   }
 

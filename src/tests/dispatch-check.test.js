@@ -194,18 +194,14 @@ test('another platform, or no memory root, is not ready, and the rest is still r
   const windows = await f.check({ platform: 'win32' });
   assert.match(windows.out, /^- Platform: Windows: not supported; the dispatch runs on macOS\.$/m);
   assert.equal(windows.code, 1);
-  // On Windows the tools are still reported, found by Windows' names
-  // (`.com`, `.exe`) on a `;`-separated PATH (pass 2, R1.3).
-  const winBin = path.join(f.tempDir, 'win-bin');
-  await mkdir(winBin, { recursive: true });
-  for (const [name, line] of [['claude.exe', "echo '2.1.330 (Claude Code)'"], ['codex.exe', "echo 'codex-cli 0.171.0'"]]) {
-    await writeFile(path.join(winBin, name), `#!/bin/sh\n${line}\n`, 'utf8');
-    await chmod(path.join(winBin, name), 0o755);
-  }
-  const onWindows = await f.check({ platform: 'win32', extraEnv: { PATH: undefined, Path: `${path.join(f.tempDir, 'nothing')};${winBin}` } });
-  assert.match(onWindows.out, new RegExp(`^- Claude Code: ${path.join(winBin, 'claude.exe')} \\(2\\.1\\.330\\) runs: it meets the dispatch's minimum`, 'm'));
-  assert.match(onWindows.out, new RegExp(`^- Codex: ${path.join(winBin, 'codex.exe')} \\(0\\.171\\.0\\) runs: not a listed reviewer version \\(no Codex version is listed on Windows\\)\\.$`, 'm'));
-  assert.match(onWindows.out, /^Not ready: missing macOS; a listed Codex version\.$/m);
+  // On Windows the tools are still reported: each is run once by its name,
+  // through the OS's own search, and no path is listed, so nothing guesses
+  // Windows' lookup (pass 3, R1.3) or prints a shell command for it (R2.1).
+  assert.match(windows.out, /^- Claude Code: claude \(2\.1\.330\) runs: it meets the dispatch's minimum/m);
+  assert.match(windows.out, /^- Codex: codex \(0\.171\.0\) runs: not a listed reviewer version \(no Codex version is listed on Windows\)\.$/m);
+  assert.match(windows.out, /^  On Windows each tool is run once by its name, through Windows' own search, and no path is listed: the dispatch doesn't run there\.$/m);
+  assert.doesNotMatch(windows.out, /--version/);
+  assert.match(windows.out, /^Not ready: missing macOS; a listed Codex version\.$/m);
   const bare = await fixture(t, { root: false });
   await bare.tool('claude-bin', 'claude', { version: '2.1.330' });
   await bare.tool('codex-bin', 'codex', { version: '0.171.0' });
@@ -366,6 +362,14 @@ test('a relative PATH entry is read from the tooling root, where the dispatch st
   assert.equal(result.code, 0, result.out);
   assert.match(result.out, new RegExp(`^- Codex: ${path.join(bin, 'codex')} \\(0\\.171\\.0\\) runs: a listed reviewer version`, 'm'));
   assert.match(result.out, new RegExp(`^- Claude Code: ${path.join(bin, 'claude')} \\(2\\.1\\.330\\) runs: `, 'm'));
+  // A go given from that other folder would look its tools up there first,
+  // so the check says so before it says Ready (pass 3, R2.3).
+  assert.ok(result.out.includes(`- PATH has relative entries (bin): they were read from the tooling root, ${f.tempDir}, where the dispatch starts its tools, but a go looks its tools up from the folder it is given in, so give the go from ${f.tempDir}.`), result.out);
+  assert.match(result.out, new RegExp(`^Ready: the dispatch can run here with the Codex reviewer, with its go given from ${f.tempDir}\\.$`, 'm'));
+  // From the tooling root itself, no note.
+  const fromRoot = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: f.tempDir, extraEnv: { PATH: 'bin' } });
+  assert.doesNotMatch(fromRoot.out, /relative entries/);
+  assert.match(fromRoot.out, /^Ready: the dispatch can run here with the Codex reviewer\.$/m);
 });
 
 test('the check quotes a path with a space in the --version command it suggests (pass 2, R2.1)', async (t) => {
