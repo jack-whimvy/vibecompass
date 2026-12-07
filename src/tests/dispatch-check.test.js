@@ -194,14 +194,31 @@ test('another platform, or no memory root, is not ready, and the rest is still r
   const windows = await f.check({ platform: 'win32' });
   assert.match(windows.out, /^- Platform: Windows: not supported; the dispatch runs on macOS\.$/m);
   assert.equal(windows.code, 1);
-  // On Windows the tools are still reported: each is run once by its name,
-  // through the OS's own search, and no path is listed, so nothing guesses
-  // Windows' lookup (pass 3, R1.3) or prints a shell command for it (R2.1).
-  assert.match(windows.out, /^- Claude Code: claude \(2\.1\.330\) runs: it meets the dispatch's minimum/m);
-  assert.match(windows.out, /^- Codex: codex \(0\.171\.0\) runs: not a listed reviewer version \(no Codex version is listed on Windows\)\.$/m);
-  assert.match(windows.out, /^  On Windows each tool is run once by its name, through Windows' own search, and no path is listed: the dispatch doesn't run there\.$/m);
-  assert.doesNotMatch(windows.out, /--version/);
-  assert.match(windows.out, /^Not ready: missing macOS; a listed Codex version\.$/m);
+  // On Windows the tools are found as libuv's Windows search finds them
+  // (pass 4, R1.3): the current folder first, then each `;` entry, a quoted
+  // one unquoted, with `.com` then `.exe`; paths are listed, and the command
+  // to check another is PowerShell's (R2.1).
+  const winA = path.join(f.tempDir, 'win a');
+  const winB = path.join(f.tempDir, "win b's");
+  for (const [dir, name, line] of [[winA, 'claude.exe', "echo '2.1.330 (Claude Code)'"], [winA, 'codex.exe', "echo 'codex-cli 0.171.0'"], [winB, 'codex.com', "echo 'codex-cli 0.147.0'"]]) {
+    await mkdir(dir, { recursive: true });
+    await writeFile(path.join(dir, name), `#!/bin/sh\n${line}\n`, 'utf8');
+    await chmod(path.join(dir, name), 0o755);
+  }
+  const onWindows = await f.check({ platform: 'win32', extraEnv: { PATH: undefined, Path: `"${winA}";${path.join(f.tempDir, 'missing')};;${winB}` } });
+  assert.match(onWindows.out, new RegExp(`^- Claude Code: ${path.join(winA, 'claude.exe')} \\(2\\.1\\.330\\) runs: it meets the dispatch's minimum`, 'm'));
+  assert.match(onWindows.out, new RegExp(`^- Codex: ${path.join(winA, 'codex.exe')} \\(0\\.171\\.0\\) runs: not a listed reviewer version \\(no Codex version is listed on Windows\\)\\.$`, 'm'));
+  assert.ok(onWindows.out.includes(`  Also on PATH: ${path.join(winB, 'codex.com')} (version not read). Only the codex the OS runs was run; check another with its own --version (\`& '${path.join(winB, 'codex.com').replaceAll("'", "''")}' --version\`).`), onWindows.out);
+  assert.match(onWindows.out, /^Not ready: missing macOS; a listed Codex version\.$/m);
+  // The current folder comes first, unless NoDefaultCurrentDirectoryInExePath is set.
+  const cwdCodex = path.join(f.tempDir, 'codex.exe');
+  await writeFile(cwdCodex, "#!/bin/sh\necho 'codex-cli 0.160.0'\n", 'utf8');
+  await chmod(cwdCodex, 0o755);
+  const fromCwd = await f.check({ platform: 'win32', extraEnv: { PATH: undefined, Path: `"${winA}"` } });
+  assert.match(fromCwd.out, new RegExp(`^- Codex: ${cwdCodex} \\(0\\.160\\.0\\) runs: `, 'm'));
+  const noCwd = await f.check({ platform: 'win32', extraEnv: { PATH: undefined, Path: `"${winA}"`, NoDefaultCurrentDirectoryInExePath: '1' } });
+  assert.match(noCwd.out, new RegExp(`^- Codex: ${path.join(winA, 'codex.exe')} \\(0\\.171\\.0\\) runs: `, 'm'));
+  await rm(cwdCodex);
   const bare = await fixture(t, { root: false });
   await bare.tool('claude-bin', 'claude', { version: '2.1.330' });
   await bare.tool('codex-bin', 'codex', { version: '0.171.0' });

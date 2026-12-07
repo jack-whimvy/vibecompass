@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { runCli } from '../cli.js';
-import { checkReviewerVersion, fileIdentity, findOnPath, gateReviewerVersion, readToolInstalls, versionCommand } from '../relay-adapters.js';
+import { checkReviewerVersion, fileIdentity, findOnPath, gateReviewerVersion, readToolInstalls, readToolVersion, versionCommand } from '../relay-adapters.js';
 import { captureIo, createWorkspace, openLane, standinPath } from './fixtures/relay-fixtures.js';
 
 // D-431 item 2: the reviewer's version refusal names the file that ran,
@@ -67,7 +67,8 @@ test('findOnPath lists each install in PATH order, once per folder and once per 
   const unset = await findOnPath('ls', { env: {} });
   assert.ok(unset.length > 0 && unset.every((file) => file === '/usr/bin/ls' || file === '/bin/ls'), JSON.stringify(unset));
   assert.deepEqual(await findOnPath('codex', { env: { PATH: `${path.join(dir, 'nonexistent')}/../a` } }), []);
-  assert.deepEqual(await findOnPath('codex', { env: { PATH: `${b}/` } }), [second]);
+  // The entry is kept as written, its trailing slash too, as libuv builds the name (pass 4, R1.1).
+  assert.deepEqual(await findOnPath('codex', { env: { PATH: `${b}/` } }), [`${b}//codex`]);
   // On macOS and Linux a backslash is a filename character: `<b>\` names
   // another folder, where the OS finds nothing (pass 3, R1.3).
   assert.deepEqual(await findOnPath('codex', { env: { PATH: `${b}\\` } }), []);
@@ -154,8 +155,10 @@ test('gateReviewerVersion runs the install the OS runs once, and never one the O
   const dir = await tempDir(t);
   const log = path.join(dir, 'ran.log');
   const listed = await tool(path.join(dir, 'a'), 'codex', { version: '0.171.0', log });
-  const passing = await gateReviewerVersion({ tool: 'codex', platform: 'darwin', supported: LISTED, env: { PATH: path.dirname(listed) } });
-  assert.deepEqual(passing, { ok: true, listed: ['0.171.0'], message: null, missing: false, version: '0.171.0' });
+  // A later codex on PATH: a gate that accepts stops before it (pass 4, R4.1).
+  const later = await tool(path.join(dir, 'later'), 'codex', { version: '0.147.0' });
+  const passing = await gateReviewerVersion({ tool: 'codex', platform: 'darwin', supported: LISTED, env: { PATH: `${path.dirname(listed)}:${path.dirname(later)}` } });
+  assert.deepEqual(passing, { ok: true, listed: ['0.171.0'], message: null, missing: false, version: '0.171.0', installs: [{ path: listed, status: 'runs', version: '0.171.0' }] });
   assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 1, 'the gate\'s one version read');
   await rm(log);
   const wrong = await tool(path.join(dir, 'w'), 'codex', { version: '0.147.0' });
@@ -312,6 +315,46 @@ test('an install whose #! interpreter path isn\'t ASCII still runs: the start it
     { path: second, status: 'not-read', version: null },
   ]);
   assert.equal(existsSync(log), false, 'the second install never ran');
+});
+
+test('an overlong PATH entry is skipped as libuv skips it, its trailing slashes kept, and the gate runs what spawn runs (pass 4, R1.1)', async (t) => {
+  const dir = await tempDir(t);
+  const log = path.join(dir, 'ran.log');
+  const first = await tool(path.join(dir, 'a'), 'codex', { version: '0.147.0', log });
+  const second = await tool(path.join(dir, 'b'), 'codex', { version: '0.171.0' });
+  // The first entry is longer than the OS's longest path once its slashes are counted.
+  const env = { PATH: `${path.dirname(first)}${'/'.repeat(1100)}:${path.dirname(second)}` };
+  const installs = await readToolInstalls('codex', { env });
+  assert.deepEqual(installs, [{ path: second, status: 'runs', version: '0.171.0' }]);
+  assert.equal(existsSync(log), false, 'the skipped entry\'s install never ran');
+  if (process.platform === 'darwin') {
+    // Node's own spawn by name, as the reviewer turn launches, runs the same install.
+    assert.equal((await readToolVersion('codex', { env })).version, '0.171.0');
+  }
+});
+
+test('a start refused at once ends the search with its code, and an unsearchable folder after the runner is listed (pass 4, R3.1)', async (t) => {
+  const dir = await tempDir(t);
+  const only = await tool(path.join(dir, 'a'), 'codex', { version: '0.171.0' });
+  // An environment over the OS's limit: the start fails with E2BIG, which no search goes on from.
+  const big = await readToolInstalls('codex', { env: { PATH: path.dirname(only), BIG: 'x'.repeat(2_000_000) } });
+  assert.equal(big.length, 1);
+  assert.equal(big[0].status, 'stops-search');
+  assert.equal(big[0].code, 'E2BIG');
+  const refused = checkReviewerVersion({ tool: 'codex', version: null, platform: 'darwin', supported: LISTED, installs: big });
+  assert.match(refused.message, /the OS's search stops at .+ \(E2BIG\)/);
+  // A folder after the install that runs that the user may not look in.
+  const locked = path.join(dir, 'locked');
+  await mkdir(locked, { recursive: true });
+  await chmod(locked, 0o000);
+  t.after(() => chmod(locked, 0o755).catch(() => {}));
+  if (process.getuid?.() !== 0) {
+    const listed = await readToolInstalls('codex', { env: { PATH: `${path.dirname(only)}:${locked}` } });
+    assert.deepEqual(listed, [{ path: only, status: 'runs', version: '0.171.0' }, { path: path.join(locked, 'codex'), status: 'unsearched', code: 'EACCES', version: null }]);
+    const note = checkReviewerVersion({ tool: 'codex', version: '0.172.0', platform: 'darwin', supported: LISTED, installs: listed }).message;
+    assert.doesNotMatch(note, /No other codex is on PATH/);
+    assert.match(note, /\(couldn't be searched: EACCES\)/);
+  }
 });
 
 test('file identity uses exact device and inode values, so two files never share one (pass 2, R1.9)', () => {

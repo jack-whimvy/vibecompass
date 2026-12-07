@@ -210,7 +210,9 @@ export function readToolVersion(command, { env = process.env, timeoutMs = 20_000
     try {
       child = spawn(command, ['--version'], { env, stdio: ['ignore', 'pipe', 'pipe'], ...(cwd ? { cwd } : {}) });
     } catch (error) {
-      resolve({ ok: false, version: null, raw: '', error: error instanceof Error ? error.message : String(error), missing: true });
+      // A start refused at once (an environment too large: E2BIG) keeps its
+      // code, so the PATH walk reads it as the OS does (pass 4, R3.1).
+      resolve({ ok: false, version: null, raw: '', error: error instanceof Error ? error.message : String(error), missing: error?.code === 'ENOENT', code: error?.code ?? 'ESPAWN' });
       return;
     }
     let out = '';
@@ -262,15 +264,94 @@ export function fileIdentity(info) {
 }
 
 /**
- * The file the OS's search tries for one PATH entry, built as the OS builds
- * it: an empty entry is the name in the current folder, any other is
- * `<entry>/<name>`, used as written, so a `..` after a missing folder finds
- * nothing and a backslash is a filename character (pass 1 and pass 3, R1.3).
- * Only a trailing `/` is dropped, which the OS reads the same.
+ * The file the OS's search tries for one PATH entry, built as libuv builds
+ * it on macOS: an empty entry is the name in the current folder, any other is
+ * `<entry>/<name>` with the entry exactly as written, its trailing slashes
+ * kept, so a `..` after a missing folder finds nothing and a backslash is a
+ * filename character (pass 1, 3, and 4; R1.1, R1.3).
  */
 function candidateFor(entry, command, cwd) {
-  const written = entry === '' ? command : `${entry.replace(/\/+$/, '')}/${command}`;
+  const written = entry === '' ? command : `${entry}/${command}`;
   return written.startsWith('/') ? written : `${cwd === '/' ? '' : cwd}/${written}`;
+}
+
+/** The OS's longest path, which libuv's search measures each PATH entry against. */
+const PATH_MAX_BYTES = process.platform === 'linux' ? 4096 : 1024;
+
+/** The command that reads one install's version, its path quoted for the shell of its platform (pass 2 and 4, R2.1). */
+function versionCommandFor(file, platform) {
+  return platform === 'win32' ? `& '${String(file).replaceAll("'", "''")}' --version` : versionCommand(file);
+}
+
+/**
+ * Windows' search for a bare name, as libuv's `search_path` runs it (pass 4,
+ * R1.3): the current folder first unless `NoDefaultCurrentDirectoryInExePath`
+ * is set, then each PATH entry split on `;`, where a quoted entry keeps a `;`
+ * inside its quotes and loses its outer quotes, and an empty entry is
+ * skipped; in each folder the name as given when it has an extension, then
+ * `.com`, then `.exe`. The first existing file that isn't a folder is the one
+ * Windows starts.
+ */
+async function windowsInstalls(command, { env, cwd, limit, launch, stopAfter }) {
+  const pathKey = Object.keys(env ?? {}).find((key) => key.toUpperCase() === 'PATH' && typeof env[key] === 'string');
+  const raw = pathKey ? env[pathKey] : '';
+  const folders = [];
+  const noCurrent = Object.keys(env ?? {}).some((key) => key.toUpperCase() === 'NODEFAULTCURRENTDIRECTORYINEXEPATH');
+  if (!noCurrent) folders.push(cwd);
+  let at = 0;
+  while (at < raw.length) {
+    let end = at;
+    const quote = raw[at] === '"' || raw[at] === '\'' ? raw[at] : null;
+    if (quote) {
+      const close = raw.indexOf(quote, at + 1);
+      end = close === -1 ? raw.length : close;
+    }
+    const semicolon = raw.indexOf(';', end);
+    end = semicolon === -1 ? raw.length : semicolon;
+    let folder = raw.slice(at, end);
+    at = end + 1;
+    if (folder === '') continue;
+    if (folder[0] === '"' || folder[0] === '\'') folder = folder.slice(1);
+    if (folder.endsWith('"') || folder.endsWith('\'')) folder = folder.slice(0, -1);
+    if (folder !== '') folders.push(path.resolve(cwd, folder));
+  }
+  const hasExtension = /\.[^.]+$/.test(command);
+  const names = [...(hasExtension ? [command] : []), `${command}.com`, `${command}.exe`];
+  const installs = [];
+  const seenFiles = new Set();
+  let runner = null;
+  for (const folder of folders) {
+    for (const name of names) {
+      const candidate = path.join(folder, name);
+      let info;
+      try {
+        info = await stat(candidate, { bigint: true });
+      } catch {
+        continue;
+      }
+      if (info.isDirectory()) continue;
+      const identity = fileIdentity(info);
+      if (seenFiles.has(identity)) continue;
+      seenFiles.add(identity);
+      const check = versionCommandFor(candidate, 'win32');
+      if (!launch) {
+        installs.push({ path: candidate, status: 'found', version: null, check });
+      } else if (runner) {
+        installs.push({ path: candidate, status: 'not-read', version: null, check });
+      } else {
+        // Windows doesn't go on to another file when this one fails to start.
+        const read = await readToolVersion(candidate, { env, cwd, ...limit });
+        if (read.code) {
+          installs.push({ path: candidate, status: 'stops-search', code: read.code, version: null, check });
+          return installs;
+        }
+        runner = { path: candidate, status: 'runs', version: read.ok ? read.version : null, check };
+        installs.push(runner);
+        if (stopAfter?.(runner)) return installs;
+      }
+    }
+  }
+  return installs;
 }
 
 /**
@@ -293,15 +374,13 @@ function candidateFor(entry, command, cwd) {
  * On Windows, which the dispatch doesn't run on, the tool is run once by its
  * name, through Windows' own search, and no path is listed (pass 3, R1.3).
  */
-export async function readToolInstalls(command, { env = process.env, cwd = process.cwd(), platform = process.platform, timeoutMs, launch = true } = {}) {
+export async function readToolInstalls(command, { env = process.env, cwd = process.cwd(), platform = process.platform, timeoutMs, launch = true, stopAfter = null } = {}) {
   const limit = timeoutMs ? { timeoutMs } : {};
-  if (platform === 'win32') {
-    if (!launch) return [];
-    const read = await readToolVersion(command, { env, cwd, ...limit });
-    if (read.code === 'ENOENT') return [];
-    return [{ path: command, status: 'runs', version: read.ok ? read.version : null, byName: true }];
-  }
+  if (platform === 'win32') return windowsInstalls(command, { env, cwd, limit, launch, stopAfter });
   const searchPath = typeof env?.PATH === 'string' ? env.PATH : DEFAULT_SEARCH_PATH;
+  // libuv skips an entry at least as long as the whole PATH would be, capped
+  // at PATH_MAX, before it builds the file name (pass 4, R1.1).
+  const longest = Math.min(Buffer.byteLength(searchPath), PATH_MAX_BYTES - 1) + 1;
   const installs = [];
   const seenEntries = new Set();
   const seenFiles = new Set();
@@ -309,17 +388,21 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
   for (const entry of searchPath.split(':')) {
     if (seenEntries.has(entry)) continue;
     seenEntries.add(entry);
+    if (Buffer.byteLength(entry) >= longest) continue;
     const candidate = candidateFor(entry, command, cwd);
     let info;
     try {
       info = await stat(candidate, { bigint: true });
     } catch (error) {
-      if (SEARCH_GOES_ON_CODES.has(error?.code)) continue;
       const code = error?.code ?? 'error';
-      if (runner) {
+      // After the install that runs, a folder that can't be looked in is
+      // listed as such, so nothing claims every folder was seen (pass 3 and
+      // 4, R3.1); before it, the OS goes on past ENOENT, ENOTDIR, and EACCES.
+      if (runner && code !== 'ENOENT' && code !== 'ENOTDIR') {
         installs.push({ path: candidate, status: 'unsearched', code, version: null });
         continue;
       }
+      if (SEARCH_GOES_ON_CODES.has(code)) continue;
       installs.push({ path: candidate, status: 'stops-search', code, version: null });
       break;
     }
@@ -357,6 +440,9 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
     }
     runner = { path: candidate, status: 'runs', version: read.ok ? read.version : null };
     installs.push(runner);
+    // A gate that accepts the version needs nothing more, so the walk stops
+    // before looking in any later folder (pass 4, R4.1).
+    if (stopAfter?.(runner)) break;
   }
   return installs;
 }
@@ -400,7 +486,7 @@ export function reviewerInstallsNote({ tool, name = TOOL_NAMES[tool] ?? tool, li
     // The OS's search ended there, so no later folder is searched (pass 2, R1.1).
     parts.push(`The OS's search for ${tool} stops at ${stop.path} (${stop.code}) and reaches no later folder: fix or remove that PATH entry, and install ${wanted} first on PATH if none is there. The package installs nothing.`);
   } else if (unread.length > 0) {
-    parts.push(`Only the ${tool} the OS runs was run; check another with its own --version (\`${versionCommand(unread[0].path)}\`). If one is ${wanted}, put its folder ahead of ${ran ? path.dirname(ran.path) : 'the others'} on PATH; otherwise install ${wanted} first on PATH. The package installs nothing.`);
+    parts.push(`Only the ${tool} the OS runs was run; check another with its own --version (\`${unread[0].check ?? versionCommand(unread[0].path)}\`). If one is ${wanted}, put its folder ahead of ${ran ? path.dirname(ran.path) : 'the others'} on PATH; otherwise install ${wanted} first on PATH. The package installs nothing.`);
   } else {
     parts.push(`Install ${wanted} first on PATH${ran ? `, ahead of ${path.dirname(ran.path)}` : ''}; the package installs nothing.`);
   }
@@ -449,11 +535,14 @@ export async function gateReviewerVersion({ tool, platform, supported = SUPPORTE
   // One walk of PATH as the OS walks it gives the install that runs, its
   // path and its version together from its one run, and the others, so the
   // gate and its refusal describe the same start (pass 3, R2.2, R3.1).
-  const installs = await readToolInstalls(tool, { env }).catch(() => []);
+  // A listed version ends the walk at once, so a passing gate looks in no
+  // later folder (pass 4, R4.1); a refusal walks on for its list.
+  const listed = [...(supported?.[tool]?.[platform] ?? [])];
+  const installs = await readToolInstalls(tool, { env, stopAfter: (runner) => Boolean(runner.version) && listed.includes(runner.version) }).catch(() => []);
   const runner = installs.find((install) => install.status === 'runs') ?? null;
   const version = runner?.version ?? null;
-  if (installs.length === 0) return { ok: false, missing: true, listed: [...(supported?.[tool]?.[platform] ?? [])], message: `${tool} wasn't found on PATH.`, version };
-  return { ...checkReviewerVersion({ tool, version, platform, supported, otherTool, installs }), missing: false, version };
+  if (installs.length === 0) return { ok: false, missing: true, listed, message: `${tool} wasn't found on PATH.`, version, installs };
+  return { ...checkReviewerVersion({ tool, version, platform, supported, otherTool, installs }), missing: false, version, installs };
 }
 
 /** The builder's gate (D-419 item 12): at least the minimum; newer runs. */

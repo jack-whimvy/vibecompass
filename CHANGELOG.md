@@ -25,7 +25,9 @@ package's installed text, command output, and help do.
   starts them, so a relative PATH entry means the same folder for both, and
   says so when it is run from another folder, since a go looks its tools up
   from the folder it is given in. On Windows, where the dispatch doesn't
-  run, it reports each tool's version by its name and lists no path.
+  run, it finds the tools as Windows' own search does (the current folder,
+  then each PATH entry, with `.com` then `.exe`) and prints the command to
+  check another install in PowerShell's form.
 - **The reviewer version refusal names the file it ran.** When the relay or
   the dispatch refuses a Codex version that isn't listed, or one whose
   version can't be read, the message now names the path of the `codex` that

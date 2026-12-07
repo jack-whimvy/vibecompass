@@ -67,7 +67,7 @@ function otherInstallLines(installs, tool) {
   const others = installs.filter((install) => install !== runner);
   if (others.length === 0) return [];
   const unread = others.find((install) => install.status === 'not-read');
-  return [`  Also on PATH: ${others.map(describeInstall).join('; ')}.${unread ? ` Only the ${tool} the OS runs was run; check another with its own --version (\`${versionCommand(unread.path)}\`).` : ''}`];
+  return [`  Also on PATH: ${others.map(describeInstall).join('; ')}.${unread ? ` Only the ${tool} the OS runs was run; check another with its own --version (\`${unread.check ?? versionCommand(unread.path)}\`).` : ''}`];
 }
 
 function claudeLines(installs) {
@@ -193,9 +193,6 @@ export async function runDispatchCheck(options = {}, deps = {}) {
   const codex = codexLines(codexInstalls, platform, supported);
   lines.push(...codex.lines);
   if (!codex.ready) missing.push(codex.missing);
-  if (platform === 'win32') {
-    lines.push('  On Windows each tool is run once by its name, through Windows\' own search, and no path is listed: the dispatch doesn\'t run there.');
-  }
   // A go looks its own tools up from the folder it is given in, before its
   // run starts them from the tooling root, so a relative PATH entry read from
   // another folder can name other files (pass 3, R2.3).
