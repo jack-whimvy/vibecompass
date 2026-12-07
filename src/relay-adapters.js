@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { constants as fsConstants } from 'node:fs';
-import { access, stat } from 'node:fs/promises';
+import { access, lstat, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -280,7 +280,9 @@ const PATH_MAX_BYTES = process.platform === 'linux' ? 4096 : 1024;
 
 /** The command that reads one install's version, its path quoted for the shell of its platform (pass 2 and 4, R2.1). */
 function versionCommandFor(file, platform) {
-  return platform === 'win32' ? `& '${String(file).replaceAll("'", "''")}' --version` : versionCommand(file);
+  // PowerShell reads the straight and the typographic single quotes alike, so
+  // each is doubled inside the quoted path (pass 5, R2.1).
+  return platform === 'win32' ? `& '${String(file).replace(/['‘’‚‛]/g, '$&$&')}' --version` : versionCommand(file);
 }
 
 /**
@@ -292,11 +294,15 @@ function versionCommandFor(file, platform) {
  * `.com`, then `.exe`. The first existing file that isn't a folder is the one
  * Windows starts.
  */
-async function windowsInstalls(command, { env, cwd, limit, launch, stopAfter }) {
+async function windowsInstalls(command, { env, cwd, limit, launch, stopAfter, uvVersion = process.versions.uv }) {
   const pathKey = Object.keys(env ?? {}).find((key) => key.toUpperCase() === 'PATH' && typeof env[key] === 'string');
   const raw = pathKey ? env[pathKey] : '';
   const folders = [];
-  const noCurrent = Object.keys(env ?? {}).some((key) => key.toUpperCase() === 'NODEFAULTCURRENTDIRECTORYINEXEPATH');
+  // libuv honors NoDefaultCurrentDirectoryInExePath from 1.48.0 on; the
+  // libuv of Node 20 (1.46.0) searches the current folder first always, so
+  // the rule follows the libuv that starts the tool (pass 5, R1.3).
+  const honorsSetting = compareVersions(String(uvVersion ?? '0.0.0'), '1.48.0') >= 0;
+  const noCurrent = honorsSetting && Object.keys(env ?? {}).some((key) => key.toUpperCase() === 'NODEFAULTCURRENTDIRECTORYINEXEPATH');
   if (!noCurrent) folders.push(cwd);
   let at = 0;
   while (at < raw.length) {
@@ -323,13 +329,21 @@ async function windowsInstalls(command, { env, cwd, limit, launch, stopAfter }) 
   for (const folder of folders) {
     for (const name of names) {
       const candidate = path.join(folder, name);
+      // Windows reads a link's own attributes, not its target's: a link to a
+      // file is chosen even when its target is gone, and the start then
+      // fails, ending the search; only a link to a folder is passed over
+      // (pass 5, R1.1).
       let info;
       try {
-        info = await stat(candidate, { bigint: true });
+        info = await lstat(candidate, { bigint: true });
       } catch {
         continue;
       }
       if (info.isDirectory()) continue;
+      if (info.isSymbolicLink()) {
+        const target = await stat(candidate).catch(() => null);
+        if (target?.isDirectory()) continue;
+      }
       const identity = fileIdentity(info);
       if (seenFiles.has(identity)) continue;
       seenFiles.add(identity);
@@ -342,7 +356,7 @@ async function windowsInstalls(command, { env, cwd, limit, launch, stopAfter }) 
         // Windows doesn't go on to another file when this one fails to start.
         const read = await readToolVersion(candidate, { env, cwd, ...limit });
         if (read.code) {
-          installs.push({ path: candidate, status: 'stops-search', code: read.code, version: null, check });
+          installs.push({ path: candidate, status: 'stops-search', code: read.code, phase: 'start', version: null, check });
           return installs;
         }
         runner = { path: candidate, status: 'runs', version: read.ok ? read.version : null, check };
@@ -374,9 +388,9 @@ async function windowsInstalls(command, { env, cwd, limit, launch, stopAfter }) 
  * On Windows, which the dispatch doesn't run on, the tool is run once by its
  * name, through Windows' own search, and no path is listed (pass 3, R1.3).
  */
-export async function readToolInstalls(command, { env = process.env, cwd = process.cwd(), platform = process.platform, timeoutMs, launch = true, stopAfter = null } = {}) {
+export async function readToolInstalls(command, { env = process.env, cwd = process.cwd(), platform = process.platform, timeoutMs, launch = true, stopAfter = null, uvVersion = process.versions.uv } = {}) {
   const limit = timeoutMs ? { timeoutMs } : {};
-  if (platform === 'win32') return windowsInstalls(command, { env, cwd, limit, launch, stopAfter });
+  if (platform === 'win32') return windowsInstalls(command, { env, cwd, limit, launch, stopAfter, uvVersion });
   const searchPath = typeof env?.PATH === 'string' ? env.PATH : DEFAULT_SEARCH_PATH;
   // libuv skips an entry at least as long as the whole PATH would be, capped
   // at PATH_MAX, before it builds the file name (pass 4, R1.1).
@@ -390,9 +404,17 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
     seenEntries.add(entry);
     if (Buffer.byteLength(entry) >= longest) continue;
     const candidate = candidateFor(entry, command, cwd);
+    // The OS looks a relative entry up as written, against the folder the
+    // tool starts in, never through a longer absolute path, which can pass
+    // the path limit where the written one doesn't (pass 5, R5.1). The
+    // absolute form is only for display, or for a folder other than this
+    // process's, which a relative lookup here couldn't reach.
+    // An empty entry is the current folder; `./` keeps spawn from searching PATH again.
+    const written = entry === '' ? `./${command}` : `${entry}/${command}`;
+    const probe = written.startsWith('/') || path.resolve(cwd) !== process.cwd() ? candidate : written;
     let info;
     try {
-      info = await stat(candidate, { bigint: true });
+      info = await stat(probe, { bigint: true });
     } catch (error) {
       const code = error?.code ?? 'error';
       // After the install that runs, a folder that can't be looked in is
@@ -403,14 +425,14 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
         continue;
       }
       if (SEARCH_GOES_ON_CODES.has(code)) continue;
-      installs.push({ path: candidate, status: 'stops-search', code, version: null });
+      installs.push({ path: candidate, status: 'stops-search', code, phase: 'lookup', version: null });
       break;
     }
     // A folder of that name, or a file the user may not run, fails to start
     // with EACCES, and the OS goes on.
     if (!info.isFile()) continue;
     try {
-      await access(candidate, fsConstants.X_OK);
+      await access(probe, fsConstants.X_OK);
     } catch {
       continue;
     }
@@ -429,13 +451,13 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
     }
     // The OS tries to start it, and so does this: the start's own result
     // decides whether the search goes on (pass 3, R1.1).
-    const read = await readToolVersion(candidate, { env, cwd, ...limit });
+    const read = await readToolVersion(probe, { env, cwd, ...limit });
     if (read.code && SEARCH_GOES_ON_CODES.has(read.code)) {
       installs.push({ path: candidate, status: 'cannot-start', version: null });
       continue;
     }
     if (read.code) {
-      installs.push({ path: candidate, status: 'stops-search', code: read.code, version: null });
+      installs.push({ path: candidate, status: 'stops-search', code: read.code, phase: 'start', version: null });
       break;
     }
     runner = { path: candidate, status: 'runs', version: read.ok ? read.version : null };
@@ -451,7 +473,7 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
 export function describeInstall(install) {
   if (install.status === 'not-read') return `${install.path} (version not read)`;
   if (install.status === 'cannot-start') return `${install.path} (can't start)`;
-  if (install.status === 'stops-search') return `${install.path} (the OS's search stops here: ${install.code})`;
+  if (install.status === 'stops-search') return install.phase === 'start' ? `${install.path} (starting it failed: ${install.code}; the OS's search stops here)` : `${install.path} (the OS's search stops here: ${install.code})`;
   if (install.status === 'unsearched') return `${install.path} (couldn't be searched: ${install.code})`;
   return `${install.path} (${install.version ?? 'version unreadable'})`;
 }
@@ -483,8 +505,12 @@ export function reviewerInstallsNote({ tool, name = TOOL_NAMES[tool] ?? tool, li
     parts.push(`No other ${tool} is on PATH.`);
   }
   if (stop) {
-    // The OS's search ended there, so no later folder is searched (pass 2, R1.1).
-    parts.push(`The OS's search for ${tool} stops at ${stop.path} (${stop.code}) and reaches no later folder: fix or remove that PATH entry, and install ${wanted} first on PATH if none is there. The package installs nothing.`);
+    // The OS's search ended there, so no later folder is searched (pass 2,
+    // R1.1). Only a lookup error is the PATH entry's; a failed start is the
+    // start's own (pass 5, R5.3).
+    parts.push(stop.phase === 'start'
+      ? `Starting ${stop.path} failed (${stop.code}), which ends the OS's search for ${tool} there: the cause is the start itself, not that PATH entry. The package installs nothing.`
+      : `The OS's search for ${tool} stops at ${stop.path} (${stop.code}) and reaches no later folder: fix or remove that PATH entry, and install ${wanted} first on PATH if none is there. The package installs nothing.`);
   } else if (unread.length > 0) {
     parts.push(`Only the ${tool} the OS runs was run; check another with its own --version (\`${unread[0].check ?? versionCommand(unread[0].path)}\`). If one is ${wanted}, put its folder ahead of ${ran ? path.dirname(ran.path) : 'the others'} on PATH; otherwise install ${wanted} first on PATH. The package installs nothing.`);
   } else {

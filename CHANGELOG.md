@@ -27,7 +27,9 @@ package's installed text, command output, and help do.
   from the folder it is given in. On Windows, where the dispatch doesn't
   run, it finds the tools as Windows' own search does (the current folder,
   then each PATH entry, with `.com` then `.exe`) and prints the command to
-  check another install in PowerShell's form.
+  check another install in PowerShell's form. A start that fails at once,
+  such as one with too large an environment, is reported as the start's
+  failure, not as a PATH entry to fix.
 - **The reviewer version refusal names the file it ran.** When the relay or
   the dispatch refuses a Codex version that isn't listed, or one whose
   version can't be read, the message now names the path of the `codex` that

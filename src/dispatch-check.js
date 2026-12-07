@@ -108,7 +108,11 @@ function codexLines(installs, platform, supported) {
   const missing = listed.length > 0 ? `Codex ${listed.join(' or ')} first on PATH` : 'a listed Codex version';
   const first = installs.find((install) => install.status === 'runs');
   if (!first) {
-    const stop = installs.some((install) => install.status === 'stops-search') ? ' The OS\'s search ends at that entry and reaches no later folder: fix or remove it.' : '';
+    // Only a lookup error is the PATH entry's to fix; a failed start is the start's own (pass 5, R5.3).
+    const stopped = installs.find((install) => install.status === 'stops-search');
+    const stop = !stopped ? '' : stopped.phase === 'start'
+      ? ' Its start failed, which ends the OS\'s search there: the cause is the start itself, not the PATH entry.'
+      : ' The OS\'s search ends at that entry and reaches no later folder: fix or remove it.';
     const fix = listed.length > 0 ? ` Install Codex ${listed.join(' or ')} first on PATH; the package installs nothing.` : '';
     return { ready: false, missing, lines: [`- Codex: no codex on PATH starts: ${installs.map(describeInstall).join('; ')} (${listedText}).${stop}${fix}`] };
   }

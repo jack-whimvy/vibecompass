@@ -210,14 +210,13 @@ test('another platform, or no memory root, is not ready, and the rest is still r
   assert.match(onWindows.out, new RegExp(`^- Codex: ${path.join(winA, 'codex.exe')} \\(0\\.171\\.0\\) runs: not a listed reviewer version \\(no Codex version is listed on Windows\\)\\.$`, 'm'));
   assert.ok(onWindows.out.includes(`  Also on PATH: ${path.join(winB, 'codex.com')} (version not read). Only the codex the OS runs was run; check another with its own --version (\`& '${path.join(winB, 'codex.com').replaceAll("'", "''")}' --version\`).`), onWindows.out);
   assert.match(onWindows.out, /^Not ready: missing macOS; a listed Codex version\.$/m);
-  // The current folder comes first, unless NoDefaultCurrentDirectoryInExePath is set.
+  // The current folder comes first (the variable that can turn that off
+  // depends on the running libuv, tested in reviewer-installs.test.js).
   const cwdCodex = path.join(f.tempDir, 'codex.exe');
   await writeFile(cwdCodex, "#!/bin/sh\necho 'codex-cli 0.160.0'\n", 'utf8');
   await chmod(cwdCodex, 0o755);
   const fromCwd = await f.check({ platform: 'win32', extraEnv: { PATH: undefined, Path: `"${winA}"` } });
   assert.match(fromCwd.out, new RegExp(`^- Codex: ${cwdCodex} \\(0\\.160\\.0\\) runs: `, 'm'));
-  const noCwd = await f.check({ platform: 'win32', extraEnv: { PATH: undefined, Path: `"${winA}"`, NoDefaultCurrentDirectoryInExePath: '1' } });
-  assert.match(noCwd.out, new RegExp(`^- Codex: ${path.join(winA, 'codex.exe')} \\(0\\.171\\.0\\) runs: `, 'm'));
   await rm(cwdCodex);
   const bare = await fixture(t, { root: false });
   await bare.tool('claude-bin', 'claude', { version: '2.1.330' });

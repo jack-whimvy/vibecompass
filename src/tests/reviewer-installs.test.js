@@ -275,7 +275,7 @@ test('a lookup error that ends the OS\'s search ends this one too, and no later 
   const env = { PATH: [loop, path.dirname(later)].join(':') };
   assert.deepEqual(await findOnPath('codex', { env }), []);
   const installs = await readToolInstalls('codex', { env });
-  assert.deepEqual(installs, [{ path: path.join(loop, 'codex'), status: 'stops-search', code: 'ELOOP', version: null }]);
+  assert.deepEqual(installs, [{ path: path.join(loop, 'codex'), status: 'stops-search', code: 'ELOOP', phase: 'lookup', version: null }]);
   assert.equal(existsSync(log), false, 'the install after the stop was never run');
   const refused = checkReviewerVersion({ tool: 'codex', version: null, platform: 'darwin', supported: LISTED, installs });
   assert.match(refused.message, new RegExp(`^The Codex reviewer's version couldn't be read: the OS's search stops at ${path.join(loop, 'codex')} \\(ELOOP\\)\\. The OS's search for codex stops at ${path.join(loop, 'codex')} \\(ELOOP\\) and reaches no later folder: fix or remove that PATH entry, and install Codex 0\\.171\\.0 first on PATH if none is there\\.`));
@@ -322,8 +322,10 @@ test('an overlong PATH entry is skipped as libuv skips it, its trailing slashes 
   const log = path.join(dir, 'ran.log');
   const first = await tool(path.join(dir, 'a'), 'codex', { version: '0.147.0', log });
   const second = await tool(path.join(dir, 'b'), 'codex', { version: '0.171.0' });
-  // The first entry is longer than the OS's longest path once its slashes are counted.
-  const env = { PATH: `${path.dirname(first)}${'/'.repeat(1100)}:${path.dirname(second)}` };
+  // The first entry is longer than the OS's longest path once its slashes are
+  // counted, on this host's limit (pass 5, R5.2: 4,096 bytes on Linux).
+  const slashes = (process.platform === 'linux' ? 4096 : 1024) + 100;
+  const env = { PATH: `${path.dirname(first)}${'/'.repeat(slashes)}:${path.dirname(second)}` };
   const installs = await readToolInstalls('codex', { env });
   assert.deepEqual(installs, [{ path: second, status: 'runs', version: '0.171.0' }]);
   assert.equal(existsSync(log), false, 'the skipped entry\'s install never ran');
@@ -343,6 +345,10 @@ test('a start refused at once ends the search with its code, and an unsearchable
   assert.equal(big[0].code, 'E2BIG');
   const refused = checkReviewerVersion({ tool: 'codex', version: null, platform: 'darwin', supported: LISTED, installs: big });
   assert.match(refused.message, /the OS's search stops at .+ \(E2BIG\)/);
+  // A failed start is the start's own, not the PATH entry's (pass 5, R5.3).
+  assert.equal(big[0].phase, 'start');
+  assert.match(refused.message, /Starting .+ failed \(E2BIG\), which ends the OS's search for codex there: the cause is the start itself, not that PATH entry\./);
+  assert.doesNotMatch(refused.message, /fix or remove that PATH entry/);
   // A folder after the install that runs that the user may not look in.
   const locked = path.join(dir, 'locked');
   await mkdir(locked, { recursive: true });
@@ -355,6 +361,63 @@ test('a start refused at once ends the search with its code, and an unsearchable
     assert.doesNotMatch(note, /No other codex is on PATH/);
     assert.match(note, /\(couldn't be searched: EACCES\)/);
   }
+});
+
+test('a long relative PATH entry is looked up as written, as the OS looks it up, not through a longer absolute path (pass 5, R5.1)', async (t) => {
+  const dir = await tempDir(t);
+  // A relative entry of about 980 bytes in folders of 200: within the path
+  // limit as written, past it with this folder's absolute path in front.
+  const parts = ['a', 'b', 'c', 'd'].map((letter) => letter.repeat(200));
+  const relative = [...parts, 'e'.repeat(170)].join('/');
+  const saved = process.cwd();
+  process.chdir(dir);
+  try {
+    // Made by relative paths too: the absolute one is past the limit. The
+    // tool is a link to Node itself, a real binary, as a `#!` script at this
+    // path length doesn't start on macOS.
+    await mkdir(relative, { recursive: true });
+    await symlink(process.execPath, `${relative}/codex`);
+    const node = process.versions.node;
+    const installs = await readToolInstalls('codex', { env: { PATH: relative } });
+    assert.equal(installs.length, 1);
+    assert.equal(installs[0].status, 'runs');
+    assert.equal(installs[0].version, node);
+    // The gate reads the same version, never ENAMETOOLONG.
+    const listedNode = { codex: { darwin: [node] }, claude: { darwin: [] } };
+    const gate = await gateReviewerVersion({ tool: 'codex', platform: 'darwin', supported: listedNode, env: { PATH: relative } });
+    assert.equal(gate.ok, true, gate.message);
+    if (process.platform === 'darwin') assert.equal((await readToolVersion('codex', { env: { PATH: relative } })).version, node);
+  } finally {
+    // Removed by its relative path too, before the folder's own removal.
+    await rm(parts[0], { recursive: true, force: true });
+    process.chdir(saved);
+  }
+});
+
+test('on Windows: a link to a missing file is still the one Windows picks, the current-folder rule follows libuv, and PowerShell quotes every single quote (pass 5, R1.1, R1.3, R2.1)', async (t) => {
+  const dir = await tempDir(t);
+  const empty = path.join(dir, 'empty');
+  await mkdir(empty, { recursive: true });
+  const a = path.join(dir, 'a');
+  await mkdir(a, { recursive: true });
+  await symlink(path.join(dir, 'gone.exe'), path.join(a, 'codex.exe'));
+  const b = await tool(path.join(dir, 'b'), 'codex.exe', { version: '0.171.0' });
+  const linked = await readToolInstalls('codex', { platform: 'win32', cwd: empty, env: { Path: `${a};${path.dirname(b)}` } });
+  assert.equal(linked.length, 1);
+  assert.equal(linked[0].path, path.join(a, 'codex.exe'));
+  assert.equal(linked[0].status, 'stops-search');
+  assert.equal(linked[0].phase, 'start');
+  // The current folder first: always with Node 20's libuv 1.46.0; from 1.48.0
+  // on, not when NoDefaultCurrentDirectoryInExePath is set.
+  const here = await tool(path.join(dir, 'here'), 'codex.exe', { version: '0.160.0' });
+  const withVariable = { Path: path.dirname(b), NoDefaultCurrentDirectoryInExePath: '1' };
+  assert.equal((await readToolInstalls('codex', { platform: 'win32', cwd: path.dirname(here), env: withVariable, uvVersion: '1.46.0' }))[0].path, here);
+  assert.equal((await readToolInstalls('codex', { platform: 'win32', cwd: path.dirname(here), env: withVariable, uvVersion: '1.48.0' }))[0].path, b);
+  assert.equal((await readToolInstalls('codex', { platform: 'win32', cwd: path.dirname(here), env: { Path: path.dirname(b) }, uvVersion: '1.52.1' }))[0].path, here);
+  // A typographic apostrophe in a folder name is doubled too.
+  const obrien = await tool(path.join(dir, 'Tools O’Brien'), 'codex.exe', { version: '0.147.0' });
+  const listed = await readToolInstalls('codex', { platform: 'win32', cwd: empty, env: { Path: `${path.dirname(b)};${path.dirname(obrien)}` } });
+  assert.equal(listed[1].check, `& '${obrien.replace('’', '’’')}' --version`);
 });
 
 test('file identity uses exact device and inode values, so two files never share one (pass 2, R1.9)', () => {
