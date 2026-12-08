@@ -783,7 +783,8 @@ test('the role text carries the mark, the relay, a relayed pass, and the project
   assert.match(context, /`- owner \| <time> \| the owner \| another round \| the owner ran the relay for one pass past the cap \(relay write <write id>\)`/);
   assert.match(context, /or the reviewer the owner's `vibecompass review-relay` run started for that lane\./);
   assert.match(context, /A pass `… via the relay` counts when the prompt or the owner's word says the owner ran the relay on that lane/);
-  assert.match(context, /`vibecompass review-settings --round-cap <n>` changes it/);
+  // PM17's pass 2, R2.1: the line names the root.
+  assert.match(context, /`vibecompass review-settings --root \S+ --round-cap <n>` changes it/);
   assert.match(context, /ready\.json`, `relay\.json`, `relay\.lock` — the lane's ready-for-review mark and the review relay's state and lock/);
   const guide = await readFile(path.join(ws.rootDir, 'workflows', 'project-manager.md'), 'utf8');
   assert.match(guide, /Count relayed passes when the build prompt or the owner's word says the owner ran the review relay on that lane; take them to the owner when nothing does or the record conflicts\./);

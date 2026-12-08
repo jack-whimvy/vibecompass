@@ -417,6 +417,8 @@ test('review-settings refuses to replace a parent that isn\'t a mapping, for eit
   const { tempDir, rootDir } = await initRoot(t);
   const projectPath = path.join(rootDir, 'project.yaml');
   const shapes = [
+    // Pass 2's reopen of R1.1: a top-level list would be replaced whole.
+    ['a top level', '- name: Shapes\n  metadata:\n    team: core\n'],
     ['metadata', 'name: Shapes\nmetadata:\n  - team: core\n'],
     ['metadata.workflow', 'name: Shapes\nmetadata:\n  team: core\n  workflow: none\n'],
     ['metadata.workflow.review', 'name: Shapes\nmetadata:\n  team: core\n  workflow:\n    review: block\n'],
@@ -497,7 +499,9 @@ test('refresh-workflow keeps a check review-settings wrote, and context.md names
   assert.equal(await runCli(['refresh-workflow', '--root', '.compass', '--apply', '--update-package-stamp'], captureIo().io, { cwd: tempDir }), 0);
   assert.deepEqual((await readProject(rootDir)).config.metadata.workflow.review, { check: 'block' });
   const context = await readFile(path.join(rootDir, 'context.md'), 'utf8');
-  assert.match(context, /- review check: `metadata\.workflow\.review\.check` is `block`; on a failed check, .*; `vibecompass review-settings --check <warn\|block\|off>` changes it\n/);
+  // Pass 2, R2.1: both lines name the root, as the guide's commands do.
+  assert.match(context, /- review check: `metadata\.workflow\.review\.check` is `block`; on a failed check, .*; `vibecompass review-settings --root \.compass --check <warn\|block\|off>` changes it\n/);
+  assert.match(context, /- review round cap: `metadata\.workflow\.review\.round_cap` is 3 \(the default\); .*; `vibecompass review-settings --root \.compass --round-cap <n>` changes it\n/);
 });
 
 test('refresh-workflow keeps a review block review-settings wrote, and writes none itself', async (t) => {

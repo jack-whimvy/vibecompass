@@ -305,7 +305,7 @@ Reviewer handback is explicit: the reviewer ends the pass by updating the select
 \`vibecompass end-session\` is also accepted as an alias for \`vibecompass close-session\`; the canonical command name remains \`close-session\`.
 
 ## Workflow defaults
-${renderWorkflowDefaults(workflow)}
+${renderWorkflowDefaults(workflow, rootRelativePath)}
 
 ## Documentation coverage
 - The architecture, decision, and session files created by init are an initial scaffold, not a comprehensive codebase review.
@@ -763,14 +763,17 @@ function buildScaffoldAgentContext(options) {
   };
 }
 
-function renderWorkflowDefaults(workflow) {
+function renderWorkflowDefaults(workflow, rootRelativePath = '.compass') {
+  // Pass 2, R2.1: the review-settings commands name the root, since from the
+  // tooling root an omitted --root means .compass.
+  const rootFlag = `--root ${shellRootWord(rootRelativePath)}`;
   const lines = [
     `- reviewer handback: ${describeReviewerHandback(workflow)}`,
     '- close-session: require document-maintenance checkpoint statuses for architecture docs, decision log, and session handoff/scratch',
     '- close-session: refresh any relevant architecture docs before finalizing the session, folding changes into their current-state contract prose', // D-292
     '- close-session: refresh any relevant decision files before finalizing the session',
-    `- review check: \`metadata.workflow.review.check\` is \`${workflow.review.check}\`${workflow.review.check === DEFAULT_REVIEW_CHECK ? ' (the default)' : ''}; on a failed check, \`warn\` closes and records the failures in the note, \`block\` refuses to close and writes nothing, and \`off\` skips the check; \`vibecompass review-settings --check <warn|block|off>\` changes it`, // D-394, D-433 item 2
-    `- review round cap: \`metadata.workflow.review.round_cap\` is ${workflow.review.roundCap}${workflow.review.roundCap === DEFAULT_ROUND_CAP ? ' (the default)' : ''}; at it, the builder stops and reports the open findings, and a pass past it is the owner's to start, with no owner line; \`vibecompass review-settings --round-cap <n>\` changes it`, // D-394, D-403, D-420
+    `- review check: \`metadata.workflow.review.check\` is \`${workflow.review.check}\`${workflow.review.check === DEFAULT_REVIEW_CHECK ? ' (the default)' : ''}; on a failed check, \`warn\` closes and records the failures in the note, \`block\` refuses to close and writes nothing, and \`off\` skips the check; \`vibecompass review-settings ${rootFlag} --check <warn|block|off>\` changes it`, // D-394, D-433 item 2
+    `- review round cap: \`metadata.workflow.review.round_cap\` is ${workflow.review.roundCap}${workflow.review.roundCap === DEFAULT_ROUND_CAP ? ' (the default)' : ''}; at it, the builder stops and reports the open findings, and a pass past it is the owner's to start, with no owner line; \`vibecompass review-settings ${rootFlag} --round-cap <n>\` changes it`, // D-394, D-403, D-420
     `- secret check: \`metadata.workflow.secret_check\` is \`${workflow.secretCheck.mode}\`${workflow.secretCheck.mode === DEFAULT_SECRET_CHECK ? ' (the default)' : ''}; before \`push\` uploads anything it checks every canonical document for common key formats, and on a match no allow record covers, \`block\` refuses to upload, \`warn\` reports and uploads, and \`off\` skips the check; close-session runs it after writing the note and only warns`, // D-406
   ];
 

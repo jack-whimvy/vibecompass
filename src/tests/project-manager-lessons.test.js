@@ -167,4 +167,7 @@ test('the rendered commands name a root with a space as one shell word', async (
   assert.ok(section(role, 'The dispatch').includes("run the read-only `vibecompass dispatch check --root 'Project Memory'`"));
   assert.doesNotMatch(role, /--root Project Memory/);
   assert.ok(builderLine(context, '- the owner may also start you headless').includes("`vibecompass lane-env --root 'Project Memory' --session <lane-id>`"));
+  // Pass 2, R2.1: the Workflow defaults lines name the root too.
+  assert.ok(context.includes("`vibecompass review-settings --root 'Project Memory' --check <warn|block|off>` changes it\n"));
+  assert.ok(context.includes("`vibecompass review-settings --root 'Project Memory' --round-cap <n>` changes it\n"));
 });

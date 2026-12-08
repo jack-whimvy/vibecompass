@@ -144,12 +144,13 @@ export async function runReviewSettings(options = {}) {
     const { config } = await read();
     const before = describeEffective(config);
     const requested = { check: requestedCheck, roundCap: requestedCap };
-    // Pass 1, R1.1: never replace an existing value that isn't a mapping
-    // (`metadata`, `metadata.workflow`, or `metadata.workflow.review`) to reach
-    // the key; that would drop whatever it held.
+    // Pass 1, R1.1, and pass 2's reopen: never replace an existing value that
+    // isn't a mapping (the top level, `metadata`, `metadata.workflow`, or
+    // `metadata.workflow.review`) to reach the key; that would drop whatever
+    // it held.
     const blocking = nonMappingParent(config);
     if (blocking) {
-      throw new Error(`project.yaml at ${projectFilePath} has ${blocking} that isn't a mapping, and setting metadata.workflow.review.${keyNames.join(' and ')} would replace it; nothing was written. Make ${blocking} a mapping by hand first, or set the key by hand.`);
+      throw new Error(`project.yaml at ${projectFilePath} has ${blocking} that isn't a mapping, and setting metadata.workflow.review.${keyNames.join(' and ')} would replace it; nothing was written. Make ${blocking === TOP_LEVEL ? 'it' : blocking} a mapping by hand first, or set the key by hand.`);
     }
     // Pass 1, R1.6: a value project.yaml already holds writes nothing, so
     // decide that before anything is serialized.
@@ -185,12 +186,16 @@ export async function runReviewSettings(options = {}) {
   });
 }
 
+const TOP_LEVEL = 'a top level';
+
 /**
- * The first of `metadata`, `metadata.workflow`, and `metadata.workflow.review`
- * that is present but not a mapping, or null when each is a mapping or absent
- * (an empty value, read as null, counts as absent).
+ * The first of the file's top level, `metadata`, `metadata.workflow`, and
+ * `metadata.workflow.review` that is present but not a mapping, or null when
+ * each is a mapping or absent (an empty value, read as null, counts as
+ * absent). Pass 2, R1.1: a top-level list would be replaced whole.
  */
 export function nonMappingParent(projectConfig) {
+  if (!isPlainObject(projectConfig)) return TOP_LEVEL;
   let node = projectConfig;
   const names = [];
   for (const key of ['metadata', 'workflow', 'review']) {
