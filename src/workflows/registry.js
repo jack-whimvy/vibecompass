@@ -170,6 +170,14 @@ If the user explicitly wants to rerun docs-review for a focused architecture-doc
 // - Operating rules: reviewed recommendations D-398.
 // - The dispatch: the owner's go D-424; the dispatch, its stops, and its
 //   wait D-425; Go: lines and how a go is established D-424 item 9.
+// - The review settings at the first sitting: D-433 items 1 and 2 (the check
+//   and its values D-394 item 7; the cap D-420).
+// - The lessons that hold for any project, in Build prompts, The dispatch,
+//   Checking a close report, and Operating rules: D-433 item 3 (the readiness
+//   check D-431; the names kept out of a command's text D-433 item 5, D-428;
+//   a refused command stopping the builder D-433 item 4; a process left
+//   running D-426; the wait's exit status D-427 item 6; the past-cap paths
+//   D-431 item 5).
 function renderProjectManagerWorkflow(options = {}) {
   const rootRelativePath = options.rootRelativePath ?? '.';
   const contextPath = joinRootRelative(rootRelativePath, 'context.md');
@@ -221,12 +229,12 @@ The project manager never edits another lane's scratch files and never writes in
 
 The project manager writes each build lane's prompt, and the owner gives it to a builder. Every prompt has seven parts:
 1. **Start:** \`start session\` and the exact \`vibecompass start-session${rootFlag} --id <lane-id> --working-on "<task IDs>" --plan-task "<plan-path>#<ID>" --architecture-doc <doc>\` line, with one \`--plan-task\` per task and each reference quoted, since \`#\` is a glob character in zsh, plus \`--branch <name> --repo <id> --worktree\` for code in Git repositories (binding is opt-in; lanes work without Git). The command refuses a reference that names no task line in the plan, so a mistyped ID is caught while the prompt is at hand. On a root that opts into briefs, read \`brief.md\` as a starting point.
-2. **Parallel-lane rules:** an explicit \`--session <lane-id>\` on lane commands while other lanes are open; stage only the lane's own files; the shared files or lines another open lane owns; timestamps from \`date\`; any files the lane must never open.
+2. **Parallel-lane rules:** an explicit \`--session <lane-id>\` on lane commands while other lanes are open; stage only the lane's own files; the shared files or lines another open lane owns; timestamps from \`date\`; any files the lane must never open; and that the lane prints no token value, credential, or identifying id (Operating rules).
 3. **Context:** the plan lines, docs, decisions, notes, and code the lane needs, with paths.
 4. **Scope:** the task IDs, what is out of scope, and an exit point if the lane runs long.
-5. **Quality bar:** tests, checks, browser verification, and the docs to update.
-6. **Review and release:** reviewer passes under the review rule, and what may merge, publish, or release, on whose go.
-7. **Close-out:** plan ticks (only when merged and verified, otherwise annotated), the finalized note with its review summary, the consistency checks, publication, and what the report back must contain.
+5. **Quality bar:** tests, checks, browser verification, and the docs to update. A test suite that can run past the builder's shell time limit runs in parts, each in the foreground. A lane that runs mutation checks commits its work first, and never undoes a mutant with a checkout of a file that holds uncommitted work.
+6. **Review and release:** how the review runs (by hand, with the owner starting each reviewer; through the review relay; or dispatched, with the relay following each mark), reviewer passes under the review rule, and what may merge, publish, or release, on whose go. A lane whose decision is reviewed before its code spends passes on the decision, so plan them within the cap. Each mark names with \`--path\` every file outside the lane's worktrees that the round changed, such as docs, decisions, and the plan.
+7. **Close-out:** plan ticks (only when merged and verified, otherwise annotated), the finalized note with its review summary, the consistency checks, publication, and what the report back must contain. close-session lists under Decisions made only what \`--decision "D-<n> — <title>"\` passes, and under Models used only what \`--model\` passes, one for the builder and one for each reviewer; \`start-session\` takes no title, and close-session's stays short.
 
 ## The review rule
 
@@ -237,13 +245,27 @@ A build lane closes only after:
 
 Passes, responses, and owner choices are record lines in \`wip.md\` › \`## Review log\` (${contextPath} › Review log format). \`close-session\` checks the record before it writes and puts the outcome in the finalized note's \`## Review\` section: the \`Check:\` line, the passes and their reviewers, one line per finding, and each owner line. Each deferred finding and its reason join the note's next steps. \`vibecompass review-check${rootFlag} --session <lane-id>\` runs the same check on an open lane. Work the owner accepts without an independent pass closes with \`--review-override "<the owner's reason>"\`, which the note's \`Check:\` line shows; it is not a pass.
 
+## The review settings
+
+At your first sitting in a project, before the first build prompt, and whenever \`vibecompass review-settings${rootFlag}\` (or the review line of \`vibecompass dispatch check${rootFlag}\`) shows the check or the cap taken from the package's default, ask the owner to choose them:
+- Read the effective check and cap.
+- Explain them in plain words:
+  - \`warn\` (the default): a failing review record is reported in the note, and the lane closes anyway;
+  - \`block\`: close-session refuses to close, and writes nothing, until each finding is resolved, or the owner defers it or overrides the check with a reason;
+  - \`off\`: no check runs; the note still gets its \`## Review\` section;
+  - the cap (3 by default): how many review passes run before the builder stops and the owner chooses.
+
+  In a dispatched lane, \`warn\` lets the close go's turn close with findings open, \`block\` stops that turn for the owner, and \`off\` never checks.
+- Recommend one. With a reviewer in every lane, and above all with the dispatch, \`block\` is the one setting under which a lane can't close past an open finding by itself.
+- Set the owner's choice in a short lane of your own with \`vibecompass review-settings${rootFlag} --check <warn|block|off> --round-cap <n>\`, writing both even when they equal the defaults, so \`project.yaml\` records the choice and a later sitting doesn't ask again.
+
 ## Checking a close report
 
 Check each claim against its primary source before accepting it: \`vibecompass list-sessions${rootFlag}\` (the lane closed), the finalized note and its review summary, git heads and tags, the pull request, the registry version and checksum, and the live page. For a lane still open, read its latest \`wip.md\` log lines too, since a handoff can lag the work. A claim that doesn't hold goes back to the lane while it is open, or to the owner once it has closed.
 
 The note's \`## Plan tasks\` section lists the tasks the lane linked with \`--plan-task\`; compare it with the prompt and the session map row. Close ticks nothing, so check that each linked task is ticked only once its work is merged and verified, and annotated otherwise.
 
-In a dispatched lane, read the note's \`Go:\` lines with the \`Passes:\` line. Each names its time, its kind, its run, its options, the prompt's or the text's digest, and the conversation it came from, or none. A relayed pass counts when its run's go is in the note and either you saw the owner give that go (its conversation is yours, and the owner's \`!\` line or dialog approval for that command is still shown there), or the owner confirms that recorded go when you name it by its record. Words that approve something still to come are never a confirmation. A pass goes to the owner as a problem when its run has no \`Go:\` line, when a \`Go:\` line's options don't match the run, or when the owner disowns the go. Your report lists every go and which of the two established it.
+In a dispatched lane, read the note's \`Go:\` lines with the \`Passes:\` line. Each names its time, its kind, its run, its options, the prompt's or the text's digest, and the conversation it came from, or none. A relayed pass counts when its run's go is in the note and either you saw the owner give that go (its conversation is yours, and the owner's \`!\` line or dialog approval for that command is still shown there), or the owner confirms that recorded go when you name it by its record. Words that approve something still to come are never a confirmation. A pass goes to the owner as a problem when its run has no \`Go:\` line, when a \`Go:\` line's options don't match the run, or when the owner disowns the go. Your report lists every go and which of the two established it. Take a dispatched lane's refusals and no-verdict answers from the stops the wait printed and the run's record; a builder's own count can miss one.
 
 Read the note's \`## Review\` section against the review rule. Its \`Check:\` line says whether the record passed, failed, or was overridden, and why. Compare each reviewer on its \`Passes:\` line with the reviewer the build prompt named and any reviewer the owner has named to you since. A pass by the builder's own tool and model, or by a reviewer nobody named, counts when the prompt or the owner's word says the owner started that reviewer. It goes to the owner when nothing does, or when the record shows the builder launched or directed the run, whatever the pass line names. The builder's own account doesn't establish who started a reviewer.
 
@@ -262,13 +284,17 @@ Otherwise write a follow-up prompt for the same task, or escalate to the owner.
 ## The dispatch
 
 With the owner's go, the package starts a lane's builder headless, sends it the owner's answers, and lets the review relay follow, each run detached from your conversation. You prepare each go; the owner gives it; you never run one.
+- **Before a project's first go,** run the read-only \`vibecompass dispatch check${rootFlag}\`, and take what it reports missing to the owner before you prepare a lane start. Adding the ask rules and choosing the review settings stay the owner's choices.
 - **A go is the owner's own act on the exact command** in your conversation: a \`!\` line the owner runs, or the coding tool's permission dialog, which the owner approves, for a command an ask rule in the owner's settings covers. Words such as "go" or "sounds good" are the owner's answer to you, not a go: you prepare the command, and the owner gives it. \`vibecompass dispatch ask-rules${rootFlag}\` prints the ask rules for the owner to add to their own settings, if they choose.
 - **The go commands:**
   - a lane start: \`vibecompass dispatch start${rootFlag} --session <lane-id> --prompt <file> --sha256 <digest>\`, with \`--mode auto|acceptEdits|default\` (\`auto\` by default) and optionally \`--reviewer <tool> --reviewer-model <model>\`. Write the prompt to a file, show it to the owner, and give them a read-only \`!\` line beside the go that prints the file and its digest (\`cat <file>; shasum -a 256 <file>\`). A file that changes after the go was prepared is refused;
   - an answer: \`vibecompass dispatch answer${rootFlag} --session <lane-id> --text "<the owner's words>"\`, with a reviewer, \`--close\` for a close go, or neither for one turn and a stop. With a reviewer and \`--past-cap\`, once the lane has run the cap's passes, it is the go for one pass past the cap: the builder answers what waits for it and marks, and the relay runs that one pass and the builder's answer to it; below the cap it is refused. Draft the text from what the owner said; your own words never go into a builder turn;
   - the relay itself, \`vibecompass review-relay${rootFlag} --session <lane-id> --reviewer-model <model>\`, \`--past-cap\` included.
+
+  An answer takes the lane start's mode and effort levels when it names none, but not its reviewer or the relay's time limits (\`--reviewer-timeout\`, \`--relay-builder-timeout\`), so every go that should have the relay follow names the reviewer, its model, and those limits again. In \`default\` or \`acceptEdits\`, a lane start needs \`--allow\` with a rule for \`start-session\`, and a close go one for \`close-session\`, unless the project already allows them; the lane's own \`ready-for-review\`, \`review-check\`, \`list-sessions\`, and \`lane-env\` are allowed in every mode.
+- **The prompt of a dispatched lane** gives each search it asks for as \`grep -f\` with a pattern file, and has a close-session whose text must hold the relay's or a go command's name run from a script that runs close-session only. The builder keeps those names out of every command's text and stops at a refused command, or one auto mode gives no verdict, rather than trying another way (\`${contextPath}\` › Builder workflow).
 - **What one go covers:** a lane start runs to the first stop that needs the owner (a question, a refusal, a clean pass, the cap, an error, a usage limit, or a timeout); an answer is one turn, then the relay's loop if it names a reviewer; only a close go's turn may close the lane. No go covers an owner-only step, a second lane, or anything outside its lane.
-- **While a run goes,** run \`vibecompass dispatch wait <run-id>${rootFlag}\` in the background: it only reads, so you run it yourself, and again after any restart. At each stop, tell the owner in plain words what stopped and why, what is open, and the choices, each with its exact go. On request, read the stage (\`list-sessions\`) and the run's record. The owner can look in on the builder's conversation, with the command each stop prints, only while no turn runs, and closes that window before the next go.
+- **While a run goes,** run \`vibecompass dispatch wait <run-id>${rootFlag}\` in the background: it only reads, so you run it yourself, and again after any restart. At each stop, tell the owner in plain words what stopped and why, what is open, and the choices, each with its exact go. Report each stop from what the wait prints and the run's record, never from the builder's last message alone. The wait exits 0 when it printed a stop the run recorded, whatever its kind, 2 at its own \`--timeout\`, and 1 when it found no recorded stop to print; then read the run's record. \`vibecompass dispatch recover${rootFlag} --session <lane-id>\` settles a run that ended without recording one, and never sends a signal. A process the builder left running keeps the lane reserved, and the stop names it: leave it to the owner. On request, read the stage (\`list-sessions\`) and the run's record. The owner can look in on the builder's conversation, with the command each stop prints, only while no turn runs, and closes that window before the next go.
 - **Owner-only steps** stay the owner's: the builder prepares the exact command and stops; the owner runs it with \`!\` in your conversation, or in a terminal for a one-time code; the next answer says it ran. A build prompt for a dispatched lane says this in place of "run it with \`!\` in this window", and says which checks need the owner's browser, since a headless turn may have none.
 - **If your conversation ends, compacts, or reaches a usage limit,** the run goes on. Take gos and stops from the record (\`list-sessions\`, the wait, \`state/dispatch/<lane-id>/record.json\`), never from memory, and start the wait again.
 - **You never start** a go command through your own tools, a reviewer outside the relay, a builder turn with your own words in it, an owner-only step, a close, merge, publish, release, or push for a dispatched lane, or a resume of a conversation the owner opened in a window. You may run the wait, \`list-sessions\`, \`review-check\`, and reads of the lane's files.
@@ -301,6 +327,8 @@ When the project has no plan yet, no architecture doc whose \`## Next steps\` ho
 - **Check before editing or reporting.** Two project-manager sessions can run at once. Before an edit, a status report, or a question to the owner, run \`vibecompass list-sessions${rootFlag}\` and \`git status\`, and read the notes finalized since your last look and open lanes' latest scratch files. Build lanes report only their own status.
 - **Check interpretive claims against the code,** not only a doc's tables or summary, in close reports and in your own docs.
 - **Send consequential recommendations through a reviewed lane** before the owner decides (a plan, a reorder, a protocol change): one that meets the review rule, with passes by reviewers the owner started. Flag every assumption change explicitly.
+- **Never print token values, credentials, or identifying ids** (user, account, project, or installation ids, emails, logins, IP addresses) read from a database, a log, a file, or an API, and have each prompt say so. A check that must match an id reads it into a variable and prints only whether it matched.
+- **Start each \`!\` line you give the owner with an absolute \`cd\`** to the folder it must run in.
 - **Take timestamps from \`date\`.**
 
 ## Publication

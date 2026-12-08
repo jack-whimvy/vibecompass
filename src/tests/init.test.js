@@ -315,7 +315,9 @@ test('the project manager guide names the memory root in every command, `--root 
       .filter((command) => command !== 'vibecompass refresh-workflow --apply');
     assert.deepEqual(
       commands.map((command) => command.split(' ')[1]),
-      ['list-sessions', 'start-session', 'start-session', 'review-relay', 'review-check', 'list-sessions', 'dispatch', 'dispatch', 'dispatch', 'review-relay', 'dispatch', 'list-sessions', 'connect-hosted', 'push'],
+      // D-433: the review settings' two reads and the write, the readiness
+      // check before the first go, and the run's recovery.
+      ['list-sessions', 'start-session', 'start-session', 'review-relay', 'review-check', 'review-settings', 'dispatch', 'review-settings', 'list-sessions', 'dispatch', 'dispatch', 'dispatch', 'dispatch', 'review-relay', 'dispatch', 'dispatch', 'list-sessions', 'connect-hosted', 'push'],
     );
     for (const command of commands) {
       assert.ok(command.includes(` --root ${rootRelativePath} `) || command.endsWith(` --root ${rootRelativePath}`), `${command} names --root ${rootRelativePath}`);

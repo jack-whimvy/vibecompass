@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { access, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -8,7 +8,7 @@ import { initializeProjectMemory } from '../init.js';
 import { parseSimpleYaml } from '../simple-yaml.js';
 import { serializeProjectConfig } from '../project-yaml.js';
 import { REVIEW_ROUND_CAP_PROMPT } from '../setup.js';
-import { parseRoundCapValue } from '../review-settings.js';
+import { parseCheckValue, parseRoundCapValue } from '../review-settings.js';
 import { resolveWorkflowSettings } from '../workflow.js';
 
 // D-420 item 5: init with the flag; guided setup with an answer and with the
@@ -191,11 +191,13 @@ test('review-settings with no flag prints the effective settings and writes noth
   const before = await readFile(path.join(rootDir, 'project.yaml'), 'utf8');
   const capture = captureIo();
   assert.equal(await runCli(['review-settings', '--root', '.compass'], capture.io, { cwd: tempDir }), 0);
-  assert.equal(capture.stdout(), 'Review check: warn\nReview round cap: 3 (default)\n');
+  // D-433 item 2: a check from the package's default says so, as the cap does.
+  assert.equal(capture.stdout(), 'Review check: warn (default)\nReview round cap: 3 (default)\n');
   const json = captureIo();
   assert.equal(await runCli(['review-settings', '--root', '.compass', '--json'], json.io, { cwd: tempDir }), 0);
   const parsed = JSON.parse(json.stdout());
   assert.equal(parsed.check, 'warn');
+  assert.equal(parsed.check_source, 'default');
   assert.equal(parsed.round_cap, 3);
   assert.equal(parsed.round_cap_source, 'default');
   assert.equal(parsed.changed, false);
@@ -278,6 +280,145 @@ test('parseRoundCapValue takes whole numbers 1 to 10 only', () => {
   assert.equal(parseRoundCapValue(' 4 '), 4);
   assert.equal(parseRoundCapValue(5), 5);
   assert.throws(() => parseRoundCapValue('010x'), /whole number/);
+});
+
+// D-433 item 2: `review-settings --check <warn|block|off>` writes the check as
+// --round-cap writes the cap: under the lock, every other key kept, a value
+// already held writing nothing, an invalid one refused before any write, and
+// both flags in one write.
+
+test('review-settings --check writes each value and keeps every other key', async (t) => {
+  const { tempDir, rootDir } = await initRoot(t, { review: ['round_cap: 5'] });
+  let previous = 'warn';
+  for (const value of ['block', 'off', 'warn']) {
+    const before = (await readProject(rootDir)).config;
+    const capture = captureIo();
+    assert.equal(await runCli(['review-settings', '--root', '.compass', '--check', value], capture.io, { cwd: tempDir }), 0, capture.stderr());
+    assert.match(capture.stdout(), new RegExp(`Set metadata\\.workflow\\.review\\.check to ${value} .* \\(was ${previous}\\)\\.`));
+    assert.match(capture.stdout(), new RegExp(`\\nReview check: ${value}\\nReview round cap: 5\\n`));
+    assert.match(capture.stdout(), /close-session and review-check use the new check at once\. context\.md's Workflow defaults line shows it after the next `vibecompass refresh-workflow --apply`\./);
+    // Only --round-cap prints the cap's line.
+    assert.doesNotMatch(capture.stdout(), /uses the new cap/);
+    const after = (await readProject(rootDir)).config;
+    const expected = structuredClone(before);
+    expected.metadata.workflow.review = { round_cap: 5, ...expected.metadata.workflow.review, check: value };
+    assert.deepEqual(after, expected);
+    assert.equal(resolveWorkflowSettings(after).review.check, value);
+    assert.equal(resolveWorkflowSettings(after).review.roundCap, 5);
+    previous = value;
+  }
+  assert.equal(await exists(path.join(rootDir, 'state', 'memory-root.lock')), false);
+
+  // A value project.yaml already holds writes nothing.
+  const held = await readFile(path.join(rootDir, 'project.yaml'), 'utf8');
+  const again = captureIo();
+  assert.equal(await runCli(['review-settings', '--root', '.compass', '--check', 'warn'], again.io, { cwd: tempDir }), 0);
+  assert.match(again.stdout(), /metadata\.workflow\.review\.check is already warn .*; nothing written for it\./);
+  assert.doesNotMatch(again.stdout(), /use the new check/);
+  assert.equal(await readFile(path.join(rootDir, 'project.yaml'), 'utf8'), held);
+  const json = captureIo();
+  assert.equal(await runCli(['review-settings', '--root', '.compass', '--check', 'warn', '--json'], json.io, { cwd: tempDir }), 0);
+  const parsed = JSON.parse(json.stdout());
+  assert.equal(parsed.changed, false);
+  assert.equal(parsed.check, 'warn');
+  assert.equal(parsed.check_source, 'project.yaml');
+});
+
+test('review-settings --check writes the default value when the check came from the default', async (t) => {
+  const { tempDir, rootDir } = await initRoot(t);
+  const capture = captureIo();
+  assert.equal(await runCli(['review-settings', '--root', '.compass', '--check', 'warn', '--round-cap', '3', '--json'], capture.io, { cwd: tempDir }), 0);
+  const parsed = JSON.parse(capture.stdout());
+  assert.equal(parsed.changed, true);
+  assert.equal(parsed.check_source, 'project.yaml');
+  assert.equal(parsed.round_cap_source, 'project.yaml');
+  assert.deepEqual((await readProject(rootDir)).config.metadata.workflow.review, { check: 'warn', round_cap: 3 });
+  const plain = captureIo();
+  assert.equal(await runCli(['review-settings', '--root', '.compass'], plain.io, { cwd: tempDir }), 0);
+  assert.equal(plain.stdout(), 'Review check: warn\nReview round cap: 3\n');
+});
+
+test('review-settings --check with --round-cap writes both keys in one write', async (t) => {
+  const { tempDir, rootDir } = await initRoot(t);
+  const projectPath = path.join(rootDir, 'project.yaml');
+  const before = (await readProject(rootDir)).config;
+  const capture = captureIo();
+  assert.equal(await runCli(['review-settings', '--root', '.compass', '--check', 'block', '--round-cap', '5'], capture.io, { cwd: tempDir }), 0, capture.stderr());
+  assert.match(capture.stdout(), /Set metadata\.workflow\.review\.check to block .* \(was warn\)\.\nSet metadata\.workflow\.review\.round_cap to 5 .* \(was 3\)\.\nReview check: block\nReview round cap: 5\n/);
+  assert.match(capture.stdout(), /use the new check at once/);
+  assert.match(capture.stdout(), /uses the new cap at once/);
+  const after = (await readProject(rootDir)).config;
+  const expected = structuredClone(before);
+  expected.metadata.workflow.review = { check: 'block', round_cap: 5 };
+  assert.deepEqual(after, expected);
+  // No temp file is left beside project.yaml.
+  assert.deepEqual((await readdir(rootDir)).filter((name) => name.startsWith('.project.yaml.')), []);
+
+  // Both already held: nothing written, and neither effect line.
+  const held = await readFile(projectPath, 'utf8');
+  const again = captureIo();
+  assert.equal(await runCli(['review-settings', '--root', '.compass', '--round-cap', '5', '--check', 'block'], again.io, { cwd: tempDir }), 0);
+  assert.match(again.stdout(), /check is already block .*nothing written for it\.\nmetadata\.workflow\.review\.round_cap is already 5 .*nothing written for it\./);
+  assert.doesNotMatch(again.stdout(), /at once/);
+  assert.equal(await readFile(projectPath, 'utf8'), held);
+
+  // One changed, one held: the file holds both, and only the changed key's line prints.
+  const mixed = captureIo();
+  assert.equal(await runCli(['review-settings', '--root', '.compass', '--check', 'off', '--round-cap', '5'], mixed.io, { cwd: tempDir }), 0);
+  assert.match(mixed.stdout(), /Set metadata\.workflow\.review\.check to off .* \(was block\)\./);
+  assert.match(mixed.stdout(), /round_cap is already 5/);
+  assert.match(mixed.stdout(), /use the new check at once/);
+  assert.doesNotMatch(mixed.stdout(), /uses the new cap at once/);
+  assert.deepEqual((await readProject(rootDir)).config.metadata.workflow.review, { check: 'off', round_cap: 5 });
+});
+
+test('review-settings refuses an invalid or missing --check and writes nothing', async (t) => {
+  const { tempDir, rootDir } = await initRoot(t, { review: ['check: block'] });
+  const before = await readFile(path.join(rootDir, 'project.yaml'), 'utf8');
+  for (const value of ['strict', 'Block', 'warn,block', 'on', '', ' ']) {
+    await assert.rejects(
+      runCli(['review-settings', '--root', '.compass', '--check', value], captureIo().io, { cwd: tempDir }),
+      /--check must be warn, block, or off; got /,
+      `refuses ${JSON.stringify(value)}`,
+    );
+  }
+  // Refused before anything is written, the cap with it.
+  await assert.rejects(
+    runCli(['review-settings', '--root', '.compass', '--round-cap', '4', '--check', 'loud'], captureIo().io, { cwd: tempDir }),
+    /--check must be warn, block, or off/,
+  );
+  await assert.rejects(runCli(['review-settings', '--root', '.compass', '--check'], captureIo().io, { cwd: tempDir }), /requires a value/);
+  assert.equal(await readFile(path.join(rootDir, 'project.yaml'), 'utf8'), before);
+});
+
+test('review-settings with no flag reports a hand-edited invalid check from the default', async (t) => {
+  const { tempDir } = await initRoot(t, { review: ['check: strict', 'round_cap: 4'] });
+  const capture = captureIo();
+  assert.equal(await runCli(['review-settings', '--root', '.compass'], capture.io, { cwd: tempDir }), 0);
+  assert.equal(capture.stdout(), 'Review check: warn (default (invalid value ignored))\nReview round cap: 4\n');
+  assert.match(capture.stderr(), /check is "strict", not warn, block, or off; using warn\./);
+  const json = captureIo();
+  assert.equal(await runCli(['review-settings', '--root', '.compass', '--json'], json.io, { cwd: tempDir }), 0);
+  assert.equal(JSON.parse(json.stdout()).check_source, 'default (invalid value ignored)');
+});
+
+test('parseCheckValue takes warn, block, and off only', () => {
+  assert.equal(parseCheckValue('warn'), 'warn');
+  assert.equal(parseCheckValue(' block '), 'block');
+  assert.equal(parseCheckValue('off'), 'off');
+  assert.throws(() => parseCheckValue('OFF'), /must be warn, block, or off; got "OFF"/);
+  assert.throws(() => parseCheckValue(undefined), /got ""/);
+});
+
+test('refresh-workflow keeps a check review-settings wrote, and context.md names the flag', async (t) => {
+  const { tempDir, rootDir } = await initRoot(t);
+  assert.equal(await runCli(['review-settings', '--root', '.compass', '--check', 'block'], captureIo().io, { cwd: tempDir }), 0);
+  const projectPath = path.join(rootDir, 'project.yaml');
+  await writeFile(projectPath, (await readFile(projectPath, 'utf8')).replace(/package_version: .*/, 'package_version: 0.1.0'), 'utf8');
+  assert.equal(await runCli(['refresh-workflow', '--root', '.compass', '--apply', '--update-package-stamp'], captureIo().io, { cwd: tempDir }), 0);
+  assert.deepEqual((await readProject(rootDir)).config.metadata.workflow.review, { check: 'block' });
+  const context = await readFile(path.join(rootDir, 'context.md'), 'utf8');
+  assert.match(context, /- review check: `metadata\.workflow\.review\.check` is `block`; on a failed check, .*; `vibecompass review-settings --check <warn\|block\|off>` changes it\n/);
 });
 
 test('refresh-workflow keeps a review block review-settings wrote, and writes none itself', async (t) => {

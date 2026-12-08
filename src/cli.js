@@ -29,7 +29,7 @@ import { renderAskRulesReport, reportAskRules } from './claude-settings.js';
 import { checkProjectSessionReview, closeProjectSession, continueProjectSession, inferToolingRootForMemoryRoot, listProjectSessions, readLaneEnvironment, rebuildActiveSessionIndex, renderLaneInventoryLines, resolveActiveLaneContext, startProjectSession, switchProjectSession, writeLaneMarkerForSession } from './session.js';
 import { appendDecisionEntry, formatDecisionId, readNextDecisionId } from './decisions.js';
 import { countPassesPastCap } from './review-log.js';
-import { parseRoundCapValue, runReviewSettings } from './review-settings.js';
+import { parseCheckValue, parseRoundCapValue, runReviewSettings } from './review-settings.js';
 import { checkGroupedDecisionIndex, refreshGroupedDecisionIndex, resolveDefaultIndexGroupLabel } from './decision-index.js';
 import { resolveLaneMarkerContext, resolveLaneSelection } from './lane-marker.js';
 import { syncAgentInstructionFiles } from './generators/agent-files/index.js';
@@ -372,13 +372,14 @@ export async function runCli(argv, io = createDefaultIo(), runtime = {}) {
         root_dir: result.rootDir,
         project_file: result.projectFilePath,
         check: result.check,
+        check_source: result.checkSource, // D-433 item 2
         round_cap: result.roundCap,
         round_cap_source: result.roundCapSource,
         changed: result.changed,
         warnings: result.warnings,
       }, null, 2)}\n`);
     } else {
-      io.stdout.write(renderReviewSettingsText(result, parsed.options.roundCap !== undefined));
+      io.stdout.write(renderReviewSettingsText(result));
     }
     writeWarnings(io, result.warnings);
     return 0;
@@ -2123,6 +2124,10 @@ function parseReviewSettingsArgs(argv) {
         // D-420 item 3: refused before anything is written.
         parsed.roundCap = parseRoundCapValue(value, '--round-cap');
         break;
+      case '--check':
+        // D-433 item 2: refused before anything is written.
+        parsed.check = parseCheckValue(value, '--check');
+        break;
       default:
         throw new Error(`Unknown flag "${token}".`);
     }
@@ -2135,17 +2140,27 @@ function parseReviewSettingsArgs(argv) {
 }
 
 // D-420 item 2: the effective settings, and on a write what changed and when
-// it takes effect.
-function renderReviewSettingsText(result, wrote) {
+// it takes effect. D-433 item 2: the check the same way, and its source.
+function renderReviewSettingsText(result) {
   const lines = [];
-  if (wrote) {
-    lines.push(result.changed
-      ? `Set metadata.workflow.review.round_cap to ${result.roundCap} in ${result.projectFilePath} (was ${result.previousRoundCap}).`
-      : `metadata.workflow.review.round_cap is already ${result.roundCap} in ${result.projectFilePath}; nothing written.`);
+  if (result.wroteCheck) {
+    lines.push(result.checkChanged
+      ? `Set metadata.workflow.review.check to ${result.check} in ${result.projectFilePath} (was ${result.previousCheck}).`
+      : `metadata.workflow.review.check is already ${result.check} in ${result.projectFilePath}; nothing written for it.`);
   }
-  lines.push(`Review check: ${result.check}`);
+  if (result.wroteRoundCap) {
+    lines.push(result.roundCapChanged
+      ? `Set metadata.workflow.review.round_cap to ${result.roundCap} in ${result.projectFilePath} (was ${result.previousRoundCap}).`
+      : `metadata.workflow.review.round_cap is already ${result.roundCap} in ${result.projectFilePath}; nothing written${result.wroteCheck ? ' for it' : ''}.`);
+  }
+  lines.push(`Review check: ${result.check}${result.checkSource === 'project.yaml' ? '' : ` (${result.checkSource})`}`);
   lines.push(`Review round cap: ${result.roundCap}${result.roundCapSource === 'project.yaml' ? '' : ` (${result.roundCapSource})`}`);
-  if (wrote) {
+  if (result.checkChanged) {
+    lines.push('close-session and review-check use the new check at once. context.md\'s Workflow defaults line shows it after the next `vibecompass refresh-workflow --apply`.'); // D-433 item 2, D-223
+  }
+  // With --round-cap alone this line prints as it always has; with --check
+  // too, only when the cap changed.
+  if (result.wroteRoundCap && (result.roundCapChanged || !result.wroteCheck)) {
     lines.push('The review check uses the new cap at once. context.md\'s Workflow defaults line shows it after the next `vibecompass refresh-workflow --apply`. A review relay already running keeps the cap it started with as its ceiling and stops at the lower of the two.'); // D-420 item 2, D-223
   }
   return `${lines.join('\n')}\n`;
@@ -4046,8 +4061,8 @@ function usageText() {
     '                                        Read-only: can the dispatch run here with the Codex reviewer? Exits 0 if so, 1 with what\'s missing', // D-431
     '  vibecompass ready-for-review [--session <lane-id>] [--path <repo-id>:<path>|<root-path>...] [--json] [options]',
     '                                        Builder: mark the round ready for review (fingerprints the handoff, the record, and the work)', // D-419
-    '  vibecompass review-settings [--round-cap <n>] [--json] [options]',
-    '                                        Show the review check and round cap; --round-cap sets the cap (1-10) in project.yaml', // D-420
+    '  vibecompass review-settings [--check <warn|block|off>] [--round-cap <n>] [--json] [options]',
+    '                                        Show the review check and round cap; --check sets the check and --round-cap the cap (1-10) in project.yaml', // D-420, D-433
     '  vibecompass append-decision --target <domain.md> --entry <staged-entry.md> [--group <label>] [options]',
     '  vibecompass refresh-decision-index [--check] [--session <lane-id>] [--group <label>] [options]',
     '  vibecompass next-decision-id [options]',
@@ -4324,9 +4339,12 @@ function usageText() {
     '',
     'Review-settings options:', // D-420
     '  --root <path>                        Project-memory root. Explicit --root wins; otherwise the nearest worktree lane marker supplies it, else .compass',
+    '  --check <warn|block|off>             Set metadata.workflow.review.check under the memory-root lock; every other key is kept. On a failed review check, warn', // D-433
+    '                                        closes and records the failures in the note, block refuses to close, and off skips the check',
     '  --round-cap <n>                      Set metadata.workflow.review.round_cap, a whole number from 1 to 10, under the memory-root lock; every other key is kept',
-    '                                        Without it the command writes nothing. The check uses a new cap at once; context.md shows it after the next refresh-workflow --apply',
-    '  --json                               Print check, round_cap, where the cap came from, and any warning as JSON',
+    '                                        Without --check or --round-cap the command writes nothing; with both, one write. The check uses a new value at once;',
+    '                                        context.md shows it after the next refresh-workflow --apply',
+    '  --json                               Print check, round_cap, where each came from, and any warning as JSON',
     '',
     'Secret-check options:', // D-406
     '  --root <path>                        Project-memory root. Explicit --root wins; otherwise the nearest worktree lane marker supplies it, else .compass',
