@@ -17,7 +17,11 @@ package's installed text, command output, and help do.
   a check that comes from the package's default, and `--json` adds
   `check_source` beside `round_cap_source`. `context.md`'s Workflow defaults
   line for the check names the flag. The defaults don't change, and
-  `refresh-workflow` still writes no `review:` block.
+  `refresh-workflow` still writes no `review:` block. Both flags now refuse,
+  writing nothing, when `metadata`, `metadata.workflow`, or
+  `metadata.workflow.review` holds something other than a mapping, instead of
+  replacing it, and a value already held returns at once without rewriting
+  the file.
 - **The project manager asks for the review settings at its first sitting.**
   `workflows/project-manager.md` gains The review settings: before its first
   build prompt in a project, and whenever either setting comes from the
@@ -28,30 +32,35 @@ package's installed text, command output, and help do.
 - **The project manager's role text carries lessons that hold for any
   project.** Build prompts: how the review runs; passes planned for a lane
   whose decision is reviewed before its code; a `--path` on each mark for
-  every changed file outside the lane's worktrees; a long test suite run in
-  parts, each in the foreground; mutation checks after a commit; and
-  close-session's `--decision` and `--model`. The dispatch: `dispatch check`
+  every file outside the lane's worktrees that the work under review changed,
+  earlier rounds' included; a long test suite run in parts, each in the
+  foreground; mutation checks after a commit; close-session's `--decision` and
+  `--model`; and each commit message of a dispatched builder written to a file
+  for `git commit -F`, since a relayed builder turn refuses any command whose
+  text holds `close-session` or another pattern from its deny list. The dispatch: `dispatch check`
   before a project's first go; an answer doesn't take the lane start's
   reviewer or the relay's time limits; `--allow` for `start-session` and
   `close-session` outside `auto`; prompts that give searches as `grep -f`;
   stops reported from the wait and the run's record; the wait's exit status
   and `dispatch recover`; and a process the builder left running. Checking a
-  close report: refusals counted from the run's record. Operating rules: no
-  token values, credentials, or identifying ids printed; and each `!` line
-  starting with an absolute `cd`.
+  close report: refusals counted from the run's record, and no-verdict
+  answers, which the record doesn't count, from the builder's transcript.
+  Operating rules: no token values, credentials, or identifying ids printed;
+  and each `!` line starting with an absolute `cd`. The guide's commands now
+  quote a memory root that needs it, such as one with a space.
 - **A dispatched builder stops at a refused or unjudged command.**
-  `context.md`'s builder workflow has a dispatched or relayed builder stop and
-  report when Claude Code refuses a command or auto mode gives it no verdict,
+  `context.md`'s builder workflow has a dispatched builder, its relayed turns
+  in the run included, stop and report when Claude Code refuses a command or auto mode gives it no verdict,
   and never send it again with another tool or spelling. It keeps the relay's
   and the go commands' names out of every command's text (edits with its
   file-editing tool, searches with `grep -f` and a pattern file, commits with
-  `git commit -F`, and a close-session that must hold a name run from a script
-  that runs only close-session); a command with no name in its text may touch
-  any file. It also says that the turn that opens a lane has no lane
-  variables, so the builder reads them with `lane-env --session <lane-id>`,
-  and that the builder ends every process it starts before its turn ends.
-  An install gets the role text at its next `refresh-workflow --apply`.
-
+  `git commit -F`, and, in the close go's turn, a close-session that must
+  hold a name run from a script that runs only close-session); a command with
+  no name in its text may touch any file. It also says that the turn that
+  opens a lane has no lane variables, so the builder reads them with
+  `lane-env --root <root> --session <lane-id>`, and that the builder ends
+  every process it starts before its turn ends. An install gets the role text
+  at its next `refresh-workflow --apply`.
 - **A readiness check for the dispatch.** `vibecompass dispatch check
   [--root <path>]` says, in one read-only command, whether the dispatch can
   run in a project with the Codex reviewer: the platform (macOS); the

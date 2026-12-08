@@ -546,15 +546,19 @@ vibecompass dispatch answer --session auth-flow --text "One more pass." --past-c
   also refuse inside any
   dispatched or relayed turn. `bypassPermissions` is never passed.
 - **What the builder does at a refusal.** `context.md`'s builder workflow has
-  a dispatched or relayed builder stop and report when Claude Code refuses a
-  command or auto mode gives it no verdict, and never send it again in another
-  form. It keeps the relay's and the go commands' names out of every command's
-  text: it edits text that holds them with its file-editing tool, searches for
-  them with `grep -f` and a pattern file, commits with `git commit -F`, and runs
-  a close-session whose text must hold one from a script that runs only
-  close-session. The turn that opens a lane has no lane variables yet, so the
-  builder reads them with `lane-env --session <lane-id>`, and it ends every
-  process it starts before its turn ends.
+  a dispatched builder, its relayed turns in the run included, stop and report
+  when Claude Code refuses a command or auto mode gives it no verdict, and
+  never send it again in another form. It keeps the relay's and the go
+  commands' names out of every command's text: it edits text that holds them
+  with its file-editing tool, searches for them with `grep -f` and a pattern
+  file, commits with `git commit -F`, and, in the close go's turn, runs a
+  close-session whose text must hold one from a script that runs only
+  close-session. A relayed builder turn also refuses any command whose text
+  holds `close-session` or another pattern from its deny list, so a
+  dispatched builder writes each commit message to a file for
+  `git commit -F`. The turn that opens a lane has no lane variables yet, so
+  the builder reads them with `lane-env --root <root> --session <lane-id>`,
+  and it ends every process it starts before its turn ends.
 - **Effort levels.** A go may name `--reviewer-effort <level>` with its
   reviewer (as the relay takes it) and `--builder-effort <level>` (`low`,
   `medium`, `high`, `xhigh`, or `max`, Claude Code's `--effort`) for every

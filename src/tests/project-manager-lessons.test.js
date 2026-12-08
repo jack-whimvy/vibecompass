@@ -91,6 +91,9 @@ test('the role text\'s build prompts carry the lessons that hold for any project
   assert.match(prompts, /A lane whose decision is reviewed before its code spends passes on the decision, so plan them within the cap\./);
   // Pass 1, R1.4: what the work under review changed, earlier rounds' included.
   assert.match(prompts, /Each mark names with `--path` every file outside the lane's worktrees that the work under review changed, such as docs, decisions, and the plan, earlier rounds' files included, since a mark covers only the paths it names\./);
+  // The founder's addition after pass 1's relayed turn refused a commit whose
+  // message held close-session's name (2026-12-08).
+  assert.match(prompts, /\nA dispatched builder writes each commit message to a file for `git commit -F`, since a relayed builder turn refuses any command whose text holds `close-session` or another pattern from its deny list\.\n/);
   assert.match(prompts, /close-session lists under Decisions made only what `--decision "D-<n> — <title>"` passes, and under Models used only what `--model` passes, one for the builder and one for each reviewer; `start-session` takes no title, and close-session's stays short\./);
 });
 

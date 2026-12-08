@@ -177,7 +177,8 @@ If the user explicitly wants to rerun docs-review for a focused architecture-doc
 //   check D-431; the names kept out of a command's text D-433 item 5, D-428;
 //   a refused command stopping the builder D-433 item 4; a process left
 //   running D-426; the wait's exit status D-427 item 6; the past-cap paths
-//   D-431 item 5).
+//   D-431 item 5); the commit message file, the founder's addition under
+//   D-433 item 3 (2026-12-08, after pass 1's relayed turn refused a commit).
 function renderProjectManagerWorkflow(options = {}) {
   const rootRelativePath = options.rootRelativePath ?? '.';
   const contextPath = joinRootRelative(rootRelativePath, 'context.md');
@@ -236,6 +237,8 @@ The project manager writes each build lane's prompt, and the owner gives it to a
 5. **Quality bar:** tests, checks, browser verification, and the docs to update. A test suite that can run past the builder's shell time limit runs in parts, each in the foreground. A lane that runs mutation checks commits its work first, and never undoes a mutant with a checkout of a file that holds uncommitted work.
 6. **Review and release:** how the review runs (by hand, with the owner starting each reviewer; through the review relay; or dispatched, with the relay following each mark), reviewer passes under the review rule, and what may merge, publish, or release, on whose go. A lane whose decision is reviewed before its code spends passes on the decision, so plan them within the cap. Each mark names with \`--path\` every file outside the lane's worktrees that the work under review changed, such as docs, decisions, and the plan, earlier rounds' files included, since a mark covers only the paths it names.
 7. **Close-out:** plan ticks (only when merged and verified, otherwise annotated), the finalized note with its review summary, the consistency checks, publication, and what the report back must contain. close-session lists under Decisions made only what \`--decision "D-<n> — <title>"\` passes, and under Models used only what \`--model\` passes, one for the builder and one for each reviewer; \`start-session\` takes no title, and close-session's stays short.
+
+A dispatched builder writes each commit message to a file for \`git commit -F\`, since a relayed builder turn refuses any command whose text holds \`close-session\` or another pattern from its deny list.
 
 ## The review rule
 
