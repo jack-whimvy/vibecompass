@@ -184,8 +184,9 @@ function renderProjectManagerWorkflow(options = {}) {
   const projectYamlPath = joinRootRelative(rootRelativePath, 'project.yaml');
   const architecturePath = joinRootRelative(rootRelativePath, 'architecture/');
   // Every command names the root, `--root .` included: outside a lane
-  // worktree an omitted --root means .compass, not this root.
-  const rootFlag = ` --root ${rootRelativePath || '.'}`;
+  // worktree an omitted --root means .compass, not this root. The root is one
+  // shell word, quoted when it needs it (pass 1, R1.7).
+  const rootFlag = ` --root ${shellRootWord(rootRelativePath)}`;
 
   return `# VibeCompass Workflow — project manager
 
@@ -233,7 +234,7 @@ The project manager writes each build lane's prompt, and the owner gives it to a
 3. **Context:** the plan lines, docs, decisions, notes, and code the lane needs, with paths.
 4. **Scope:** the task IDs, what is out of scope, and an exit point if the lane runs long.
 5. **Quality bar:** tests, checks, browser verification, and the docs to update. A test suite that can run past the builder's shell time limit runs in parts, each in the foreground. A lane that runs mutation checks commits its work first, and never undoes a mutant with a checkout of a file that holds uncommitted work.
-6. **Review and release:** how the review runs (by hand, with the owner starting each reviewer; through the review relay; or dispatched, with the relay following each mark), reviewer passes under the review rule, and what may merge, publish, or release, on whose go. A lane whose decision is reviewed before its code spends passes on the decision, so plan them within the cap. Each mark names with \`--path\` every file outside the lane's worktrees that the round changed, such as docs, decisions, and the plan.
+6. **Review and release:** how the review runs (by hand, with the owner starting each reviewer; through the review relay; or dispatched, with the relay following each mark), reviewer passes under the review rule, and what may merge, publish, or release, on whose go. A lane whose decision is reviewed before its code spends passes on the decision, so plan them within the cap. Each mark names with \`--path\` every file outside the lane's worktrees that the work under review changed, such as docs, decisions, and the plan, earlier rounds' files included, since a mark covers only the paths it names.
 7. **Close-out:** plan ticks (only when merged and verified, otherwise annotated), the finalized note with its review summary, the consistency checks, publication, and what the report back must contain. close-session lists under Decisions made only what \`--decision "D-<n> — <title>"\` passes, and under Models used only what \`--model\` passes, one for the builder and one for each reviewer; \`start-session\` takes no title, and close-session's stays short.
 
 ## The review rule
@@ -265,7 +266,7 @@ Check each claim against its primary source before accepting it: \`vibecompass l
 
 The note's \`## Plan tasks\` section lists the tasks the lane linked with \`--plan-task\`; compare it with the prompt and the session map row. Close ticks nothing, so check that each linked task is ticked only once its work is merged and verified, and annotated otherwise.
 
-In a dispatched lane, read the note's \`Go:\` lines with the \`Passes:\` line. Each names its time, its kind, its run, its options, the prompt's or the text's digest, and the conversation it came from, or none. A relayed pass counts when its run's go is in the note and either you saw the owner give that go (its conversation is yours, and the owner's \`!\` line or dialog approval for that command is still shown there), or the owner confirms that recorded go when you name it by its record. Words that approve something still to come are never a confirmation. A pass goes to the owner as a problem when its run has no \`Go:\` line, when a \`Go:\` line's options don't match the run, or when the owner disowns the go. Your report lists every go and which of the two established it. Take a dispatched lane's refusals and no-verdict answers from the stops the wait printed and the run's record; a builder's own count can miss one.
+In a dispatched lane, read the note's \`Go:\` lines with the \`Passes:\` line. Each names its time, its kind, its run, its options, the prompt's or the text's digest, and the conversation it came from, or none. A relayed pass counts when its run's go is in the note and either you saw the owner give that go (its conversation is yours, and the owner's \`!\` line or dialog approval for that command is still shown there), or the owner confirms that recorded go when you name it by its record. Words that approve something still to come are never a confirmation. A pass goes to the owner as a problem when its run has no \`Go:\` line, when a \`Go:\` line's options don't match the run, or when the owner disowns the go. Your report lists every go and which of the two established it. Take a dispatched lane's refusals from the stops the wait printed and the run's record; a builder's own count can miss one. The record doesn't count auto mode's no-verdict answers, so take those from the builder's transcript, read only, when the count matters, or say you couldn't check them.
 
 Read the note's \`## Review\` section against the review rule. Its \`Check:\` line says whether the record passed, failed, or was overridden, and why. Compare each reviewer on its \`Passes:\` line with the reviewer the build prompt named and any reviewer the owner has named to you since. A pass by the builder's own tool and model, or by a reviewer nobody named, counts when the prompt or the owner's word says the owner started that reviewer. It goes to the owner when nothing does, or when the record shows the builder launched or directed the run, whatever the pass line names. The builder's own account doesn't establish who started a reviewer.
 
@@ -345,6 +346,16 @@ Which lanes may publish without asking is the owner's call, recorded in the proj
 - This file is the generic role. A project may keep its own role doc under \`architecture/\` with its specifics, such as who the owner is, which tools build and review, and the steps only the owner takes; read it as well.
 - Do not edit generated files directly. Update project memory or rerun package commands instead.
 `;
+}
+
+/**
+ * A memory-root path as one shell word in a rendered command: as it is when
+ * it holds only safe characters, single-quoted otherwise (pass 1, R1.7: a
+ * root such as `Project Memory` would split into two arguments).
+ */
+export function shellRootWord(rootRelativePath) {
+  const text = String(rootRelativePath || '.');
+  return /^[A-Za-z0-9_./:@%+=,-]+$/.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`;
 }
 
 function slugifyPromptTrigger(trigger) {

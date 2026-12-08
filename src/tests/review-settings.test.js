@@ -8,7 +8,7 @@ import { initializeProjectMemory } from '../init.js';
 import { parseSimpleYaml } from '../simple-yaml.js';
 import { serializeProjectConfig } from '../project-yaml.js';
 import { REVIEW_ROUND_CAP_PROMPT } from '../setup.js';
-import { parseCheckValue, parseRoundCapValue } from '../review-settings.js';
+import { nonMappingParent, parseCheckValue, parseRoundCapValue, runReviewSettings } from '../review-settings.js';
 import { resolveWorkflowSettings } from '../workflow.js';
 
 // D-420 item 5: init with the flag; guided setup with an answer and with the
@@ -408,6 +408,77 @@ test('review-settings with no flag reports a hand-edited invalid check from the 
   const json = captureIo();
   assert.equal(await runCli(['review-settings', '--root', '.compass', '--json'], json.io, { cwd: tempDir }), 0);
   assert.equal(JSON.parse(json.stdout()).check_source, 'default (invalid value ignored)');
+});
+
+// Pass 1, R1.1: a present `metadata`, `metadata.workflow`, or
+// `metadata.workflow.review` that isn't a mapping is never replaced to reach
+// the key; the write is refused and project.yaml is left as it was.
+test('review-settings refuses to replace a parent that isn\'t a mapping, for either flag', async (t) => {
+  const { tempDir, rootDir } = await initRoot(t);
+  const projectPath = path.join(rootDir, 'project.yaml');
+  const shapes = [
+    ['metadata', 'name: Shapes\nmetadata:\n  - team: core\n'],
+    ['metadata.workflow', 'name: Shapes\nmetadata:\n  team: core\n  workflow: none\n'],
+    ['metadata.workflow.review', 'name: Shapes\nmetadata:\n  team: core\n  workflow:\n    review: block\n'],
+  ];
+  for (const [blocking, source] of shapes) {
+    await writeFile(projectPath, source, 'utf8');
+    assert.equal(nonMappingParent(parseSimpleYaml(source)), blocking);
+    for (const flags of [['--check', 'block'], ['--round-cap', '4'], ['--check', 'off', '--round-cap', '2']]) {
+      await assert.rejects(
+        runCli(['review-settings', '--root', '.compass', ...flags], captureIo().io, { cwd: tempDir }),
+        new RegExp(`has ${blocking.replaceAll('.', '\\.')} that isn't a mapping, and setting metadata\\.workflow\\.review\\.(check|round_cap|check and round_cap) would replace it; nothing was written\\.`),
+        `${blocking} with ${flags.join(' ')}`,
+      );
+      assert.equal(await readFile(projectPath, 'utf8'), source, `${blocking} with ${flags.join(' ')} wrote nothing`);
+    }
+  }
+  // Absent or empty parents are created as before.
+  assert.equal(nonMappingParent(parseSimpleYaml('name: Shapes\nmetadata:\n')), null);
+  assert.equal(nonMappingParent(parseSimpleYaml('name: Shapes\n')), null);
+  assert.equal(await exists(path.join(rootDir, 'state', 'memory-root.lock')), false);
+});
+
+// Pass 1, R1.6: a value project.yaml already holds returns unchanged before
+// anything is serialized, so metadata the writer can't serialize doesn't fail it.
+test('review-settings keeps an already-held value without serializing other metadata', async (t) => {
+  const { tempDir, rootDir } = await initRoot(t);
+  const projectPath = path.join(rootDir, 'project.yaml');
+  const source = 'name: Held\nmetadata:\n  tags:\n    - []\n  workflow:\n    review:\n      check: block\n      round_cap: 5\n';
+  await writeFile(projectPath, source, 'utf8');
+  assert.throws(() => serializeProjectConfig(parseSimpleYaml(source)), /Nested arrays/);
+  const capture = captureIo();
+  assert.equal(await runCli(['review-settings', '--root', '.compass', '--check', 'block', '--round-cap', '5', '--json'], capture.io, { cwd: tempDir }), 0, capture.stderr());
+  const parsed = JSON.parse(capture.stdout());
+  assert.equal(parsed.changed, false);
+  assert.equal(parsed.check, 'block');
+  assert.equal(parsed.round_cap, 5);
+  assert.equal(await readFile(projectPath, 'utf8'), source);
+});
+
+// Pass 1, R1.8: one replacement of project.yaml for any write, both flags
+// included, and none for a request whose values are already held.
+test('review-settings replaces project.yaml once per write and never for held values', async (t) => {
+  const { tempDir, rootDir } = await initRoot(t);
+  const replacements = [];
+  const replaceProjectFile = async (filePath, text) => {
+    replacements.push(filePath);
+    await writeFile(filePath, text, 'utf8');
+  };
+  const run = (options) => runReviewSettings({ cwd: tempDir, rootDir: '.compass', replaceProjectFile, ...options });
+  const count = async (options) => {
+    const before = replacements.length;
+    await run(options);
+    return replacements.length - before;
+  };
+  assert.equal(await count({ check: 'block', roundCap: '5' }), 1, 'both changed: one replacement');
+  assert.equal(await count({ check: 'block', roundCap: '5' }), 0, 'both held: none');
+  assert.equal(await count({ check: 'off', roundCap: '5' }), 1, 'one changed: one replacement');
+  assert.equal(await count({ roundCap: '6' }), 1, 'the cap alone: one replacement');
+  assert.equal(await count({ check: 'off' }), 0, 'the check held: none');
+  assert.equal(await count({}), 0, 'no flag: none');
+  assert.deepEqual(replacements, Array(3).fill(path.join(rootDir, 'project.yaml')));
+  assert.deepEqual((await readProject(rootDir)).config.metadata.workflow.review, { check: 'off', round_cap: 6 });
 });
 
 test('parseCheckValue takes warn, block, and off only', () => {

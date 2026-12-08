@@ -131,26 +131,41 @@ export async function runReviewSettings(options = {}) {
     };
   }
 
+  // The one replacement of project.yaml a write makes; tests pass their own
+  // to count replacements.
+  const replaceProjectFile = options.replaceProjectFile ?? (async (filePath, text) => {
+    const tempPath = path.join(path.dirname(filePath), `.project.yaml.${randomUUID()}.tmp`);
+    await writeFile(tempPath, text, 'utf8');
+    await rename(tempPath, filePath);
+  });
+  const keyNames = [requestedCheck === null ? null : 'check', requestedCap === null ? null : 'round_cap'].filter(Boolean);
+
   return withMemoryRootLock(rootDir, 'review-settings', async () => {
     const { config } = await read();
     const before = describeEffective(config);
     const requested = { check: requestedCheck, roundCap: requestedCap };
-    const next = withReviewSettings(config, requested);
-    const serialized = serializeProjectConfig(next);
-    // Keep every other key: refuse rather than write a file whose re-read
-    // differs anywhere but the keys being set.
-    const reparsed = parseSimpleYaml(serialized, { sourceName: projectFilePath });
-    if (JSON.stringify(withReviewSettings(reparsed, requested)) !== JSON.stringify(next)) {
-      const keys = [requestedCheck === null ? null : 'check', requestedCap === null ? null : 'round_cap'].filter(Boolean);
-      throw new Error(`project.yaml at ${projectFilePath} has values this command can't rewrite without changing them; set metadata.workflow.review.${keys.join(' and ')} by hand.`);
+    // Pass 1, R1.1: never replace an existing value that isn't a mapping
+    // (`metadata`, `metadata.workflow`, or `metadata.workflow.review`) to reach
+    // the key; that would drop whatever it held.
+    const blocking = nonMappingParent(config);
+    if (blocking) {
+      throw new Error(`project.yaml at ${projectFilePath} has ${blocking} that isn't a mapping, and setting metadata.workflow.review.${keyNames.join(' and ')} would replace it; nothing was written. Make ${blocking} a mapping by hand first, or set the key by hand.`);
     }
+    // Pass 1, R1.6: a value project.yaml already holds writes nothing, so
+    // decide that before anything is serialized.
     const checkChanged = requestedCheck !== null && (before.checkSource !== 'project.yaml' || before.check !== requestedCheck);
     const capChanged = requestedCap !== null && (before.roundCapSource !== 'project.yaml' || before.roundCap !== requestedCap);
     const changed = checkChanged || capChanged;
+    const next = withReviewSettings(config, requested);
     if (changed) {
-      const tempPath = path.join(path.dirname(projectFilePath), `.project.yaml.${randomUUID()}.tmp`);
-      await writeFile(tempPath, serialized, 'utf8');
-      await rename(tempPath, projectFilePath);
+      const serialized = serializeProjectConfig(next);
+      // Keep every other key: refuse rather than write a file whose re-read
+      // differs anywhere but the keys being set.
+      const reparsed = parseSimpleYaml(serialized, { sourceName: projectFilePath });
+      if (JSON.stringify(withReviewSettings(reparsed, requested)) !== JSON.stringify(next)) {
+        throw new Error(`project.yaml at ${projectFilePath} has values this command can't rewrite without changing them; set metadata.workflow.review.${keyNames.join(' and ')} by hand.`);
+      }
+      await replaceProjectFile(projectFilePath, serialized);
     }
     const after = describeEffective(next);
     return {
@@ -168,6 +183,24 @@ export async function runReviewSettings(options = {}) {
       warnings: [...markerContext.warnings, ...after.warnings],
     };
   });
+}
+
+/**
+ * The first of `metadata`, `metadata.workflow`, and `metadata.workflow.review`
+ * that is present but not a mapping, or null when each is a mapping or absent
+ * (an empty value, read as null, counts as absent).
+ */
+export function nonMappingParent(projectConfig) {
+  let node = projectConfig;
+  const names = [];
+  for (const key of ['metadata', 'workflow', 'review']) {
+    names.push(key);
+    const value = isPlainObject(node) ? node[key] : undefined;
+    if (value === undefined || value === null) return null;
+    if (!isPlainObject(value)) return names.join('.');
+    node = value;
+  }
+  return null;
 }
 
 export { DEFAULT_ROUND_CAP, MIN_ROUND_CAP, MAX_ROUND_CAP };

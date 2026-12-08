@@ -89,7 +89,8 @@ test('the role text\'s build prompts carry the lessons that hold for any project
   assert.match(prompts, /A lane that runs mutation checks commits its work first, and never undoes a mutant with a checkout of a file that holds uncommitted work\./);
   assert.match(prompts, /how the review runs \(by hand, with the owner starting each reviewer; through the review relay; or dispatched, with the relay following each mark\)/);
   assert.match(prompts, /A lane whose decision is reviewed before its code spends passes on the decision, so plan them within the cap\./);
-  assert.match(prompts, /Each mark names with `--path` every file outside the lane's worktrees that the round changed, such as docs, decisions, and the plan\./);
+  // Pass 1, R1.4: what the work under review changed, earlier rounds' included.
+  assert.match(prompts, /Each mark names with `--path` every file outside the lane's worktrees that the work under review changed, such as docs, decisions, and the plan, earlier rounds' files included, since a mark covers only the paths it names\./);
   assert.match(prompts, /close-session lists under Decisions made only what `--decision "D-<n> — <title>"` passes, and under Models used only what `--model` passes, one for the builder and one for each reviewer; `start-session` takes no title, and close-session's stays short\./);
 });
 
@@ -108,7 +109,9 @@ test('the role text\'s dispatch section carries the lessons that hold for any pr
 
 test('the role text has refusals counted from the run\'s record when it checks a close report', async (t) => {
   const { role } = await renderedText(t);
-  assert.match(section(role, 'Checking a close report'), /Your report lists every go and which of the two established it\. Take a dispatched lane's refusals and no-verdict answers from the stops the wait printed and the run's record; a builder's own count can miss one\./);
+  assert.match(section(role, 'Checking a close report'), /Your report lists every go and which of the two established it\. Take a dispatched lane's refusals from the stops the wait printed and the run's record; a builder's own count can miss one\./);
+  // Pass 1, R1.5: the record doesn't count no-verdict answers.
+  assert.match(section(role, 'Checking a close report'), /The record doesn't count auto mode's no-verdict answers, so take those from the builder's transcript, read only, when the count matters, or say you couldn't check them\./);
 });
 
 test('the role text\'s operating rules keep secrets and ids unprinted and start each owner line with an absolute cd', async (t) => {
@@ -118,24 +121,47 @@ test('the role text\'s operating rules keep secrets and ids unprinted and start 
   assert.match(rules, /- \*\*Start each `!` line you give the owner with an absolute `cd`\*\* to the folder it must run in\./);
 });
 
-test('context.md\'s builder workflow stops a dispatched or relayed turn at a command refused or given no verdict', async (t) => {
+test('context.md\'s builder workflow stops a dispatched turn, relayed ones in its run included, at a command refused or given no verdict', async (t) => {
   const { context } = await renderedText(t);
-  const line = builderLine(context, '- in a dispatched turn, and in a relayed one');
-  assert.match(line, /^- in a dispatched turn, and in a relayed one, which also runs with nobody to answer: when Claude Code refuses a command, or auto mode gives it no verdict, stop and report it in your last message \(the command, the refusal's reason or that no verdict came, and why you needed it\)\. Don't send it again, with another tool, or in another spelling, even where your prompt names another form for it; the owner's next go says how to go on\./);
+  const line = builderLine(context, '- in a dispatched turn, a relayed turn inside a dispatched run included');
+  // Pass 1, R1.3: dispatched runs only, as the decision says; a relay run
+  // from a terminal has its own stops.
+  assert.match(line, /^- in a dispatched turn, a relayed turn inside a dispatched run included: when Claude Code refuses a command, or auto mode gives it no verdict, stop and report it in your last message \(the command, the refusal's reason or that no verdict came, and why you needed it\)\. Don't send it again, with another tool, or in another spelling, even where your prompt names another form for it; the owner's next go says how to go on\./);
 });
 
 test('context.md\'s builder workflow keeps the relay\'s and the go commands\' names out of every command\'s text', async (t) => {
   const { context } = await renderedText(t);
-  const line = builderLine(context, '- in a dispatched turn, and in a relayed one');
+  const line = builderLine(context, '- in a dispatched turn, a relayed turn inside a dispatched run included');
   const names = ['review', 'relay'].join('-');
   const goNames = ['start', 'answer'].map((action) => `dispatch ${action}`);
   assert.ok(line.includes(`Never put the relay's or the go commands' names (\`${names}\`, \`${goNames[0]}\`, \`${goNames[1]}\`) in a command's text: Claude Code's rules match them as words of any shell command, with quotes removed, and the refusal stops your turn.`));
-  assert.ok(line.includes('Edit text that holds them with your file-editing tool, search for them with `grep -f` and a pattern file you write with your file-writing tool, commit a message that holds them with `git commit -F`, and run a close-session whose text must hold one from a script under the lane temp dir that runs close-session and nothing else. A command whose text holds no name may touch any file'));
+  assert.ok(line.includes('Edit text that holds them with your file-editing tool, search for them with `grep -f` and a pattern file you write with your file-writing tool, commit a message that holds them with `git commit -F`, and, in the turn of the owner\'s close go, run a close-session whose text must hold one from a script under the lane temp dir that runs close-session and nothing else. A command whose text holds no name may touch any file'));
 });
 
 test('context.md\'s builder dispatch bullet gives the lane start turn its lane variables and ends every process', async (t) => {
   const { context } = await renderedText(t);
   const line = builderLine(context, '- the owner may also start you headless');
-  assert.ok(line.includes('Keep scratch you need in a later turn in the lane temp dir (`lane-env`); the turn that opens the lane starts before the lane exists, so it has no lane variables: after `start-session`, take the port and temp dir from `vibecompass lane-env --session <lane-id>`.'));
+  assert.ok(line.includes('Keep scratch you need in a later turn in the lane temp dir (`lane-env`); the turn that opens the lane starts before the lane exists, so it has no lane variables: after `start-session`, take the port and temp dir from `vibecompass lane-env --root .compass --session <lane-id>`.'));
   assert.ok(line.includes('End every process you start before your turn ends: one still running keeps the lane reserved and stops the run.'));
+});
+
+// Pass 1, R1.2 and R1.7: the root is named, and quoted when it holds a
+// space, so each rendered command is one the owner's agent can run as given.
+test('the rendered commands name a root with a space as one shell word', async (t) => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'vibecompass-pm-lessons-space-'));
+  t.after(() => rm(tempDir, { recursive: true, force: true }));
+  const capture = captureIo();
+  assert.equal(await runCli([
+    'init', '--name', 'Spaced Project', '--mode', 'local-only',
+    '--repo', 'app=https://github.com/example/app.git', '--root', 'Project Memory', '--with-workflow',
+  ], capture.io, { cwd: tempDir }), 0, capture.stderr());
+  const root = path.join(tempDir, 'Project Memory');
+  const role = await readFile(path.join(root, 'workflows', 'project-manager.md'), 'utf8');
+  const context = await readFile(path.join(root, 'context.md'), 'utf8');
+  const settings = section(role, 'The review settings');
+  assert.ok(settings.includes("`vibecompass review-settings --root 'Project Memory'` (or the review line of `vibecompass dispatch check --root 'Project Memory'`)"));
+  assert.ok(settings.includes("`vibecompass review-settings --root 'Project Memory' --check <warn|block|off> --round-cap <n>`"));
+  assert.ok(section(role, 'The dispatch').includes("run the read-only `vibecompass dispatch check --root 'Project Memory'`"));
+  assert.doesNotMatch(role, /--root Project Memory/);
+  assert.ok(builderLine(context, '- the owner may also start you headless').includes("`vibecompass lane-env --root 'Project Memory' --session <lane-id>`"));
 });
