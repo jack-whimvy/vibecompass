@@ -7,6 +7,51 @@ package's installed text, command output, and help do.
 
 ## Unreleased
 
+- **`review-settings --check <warn|block|off>`.** The command sets
+  `metadata.workflow.review.check` as `--round-cap` sets the cap: under the
+  memory-root lock, every other key kept, a value already in `project.yaml`
+  writing nothing, and a value other than `warn`, `block`, or `off` refused
+  before anything is written. Give both flags to set both in one write. After
+  a write it says that `close-session` and `review-check` use the new check at
+  once. With no flag it prints what it printed before, with `(default)` after
+  a check that comes from the package's default, and `--json` adds
+  `check_source` beside `round_cap_source`. `context.md`'s Workflow defaults
+  line for the check names the flag. The defaults don't change, and
+  `refresh-workflow` still writes no `review:` block.
+- **The project manager asks for the review settings at its first sitting.**
+  `workflows/project-manager.md` gains The review settings: before its first
+  build prompt in a project, and whenever either setting comes from the
+  package's default, the project manager explains `warn`, `block`, `off`, and
+  the cap in plain words, with what each means for a dispatched lane,
+  recommends one, and sets your choice in a short lane of its own, writing
+  both keys so a later sitting doesn't ask again.
+- **The project manager's role text carries lessons that hold for any
+  project.** Build prompts: how the review runs; passes planned for a lane
+  whose decision is reviewed before its code; a `--path` on each mark for
+  every changed file outside the lane's worktrees; a long test suite run in
+  parts, each in the foreground; mutation checks after a commit; and
+  close-session's `--decision` and `--model`. The dispatch: `dispatch check`
+  before a project's first go; an answer doesn't take the lane start's
+  reviewer or the relay's time limits; `--allow` for `start-session` and
+  `close-session` outside `auto`; prompts that give searches as `grep -f`;
+  stops reported from the wait and the run's record; the wait's exit status
+  and `dispatch recover`; and a process the builder left running. Checking a
+  close report: refusals counted from the run's record. Operating rules: no
+  token values, credentials, or identifying ids printed; and each `!` line
+  starting with an absolute `cd`.
+- **A dispatched builder stops at a refused or unjudged command.**
+  `context.md`'s builder workflow has a dispatched or relayed builder stop and
+  report when Claude Code refuses a command or auto mode gives it no verdict,
+  and never send it again with another tool or spelling. It keeps the relay's
+  and the go commands' names out of every command's text (edits with its
+  file-editing tool, searches with `grep -f` and a pattern file, commits with
+  `git commit -F`, and a close-session that must hold a name run from a script
+  that runs only close-session); a command with no name in its text may touch
+  any file. It also says that the turn that opens a lane has no lane
+  variables, so the builder reads them with `lane-env --session <lane-id>`,
+  and that the builder ends every process it starts before its turn ends.
+  An install gets the role text at its next `refresh-workflow --apply`.
+
 - **A readiness check for the dispatch.** `vibecompass dispatch check
   [--root <path>]` says, in one read-only command, whether the dispatch can
   run in a project with the Codex reviewer: the platform (macOS); the

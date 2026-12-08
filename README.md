@@ -144,7 +144,7 @@ npx -y @vibecompass/vibecompass@latest start-session --root .compass --id auth-f
 npx -y @vibecompass/vibecompass@latest switch-session auth-flow --root .compass
 npx -y @vibecompass/vibecompass@latest docs-update --root .compass --session auth-flow
 npx -y @vibecompass/vibecompass@latest review-check --root .compass --session auth-flow   # parse and check the lane's review log without closing; --json; exits 1 on a failed check
-npx -y @vibecompass/vibecompass@latest review-settings --root .compass --round-cap 5   # the review cap, 1 to 10; without --round-cap it prints the settings
+npx -y @vibecompass/vibecompass@latest review-settings --root .compass --check block --round-cap 5   # the review check (warn, block, off) and cap (1 to 10); with neither flag it prints the settings
 npx -y @vibecompass/vibecompass@latest ready-for-review --root .compass --session auth-flow   # the builder marks a round ready for review
 npx -y @vibecompass/vibecompass@latest review-relay --root .compass --session auth-flow --reviewer-model <model>   # the owner relays review rounds (macOS)
 npx -y @vibecompass/vibecompass@latest dispatch start --root .compass --session auth-flow --prompt prompt.md --sha256 <digest>   # the owner's go: start the lane's builder headless (macOS)
@@ -362,9 +362,20 @@ metadata:
 Choose the cap at setup with `init --review-round-cap <n>` (guided setup asks;
 pressing Enter keeps the default and writes nothing), or later with
 `vibecompass review-settings --round-cap <n>`, which writes the key and keeps
-every other one. `vibecompass review-settings` on its own prints the check and
-the cap in effect. The check uses a new cap at once; `context.md` shows it after
-the next `refresh-workflow --apply`.
+every other one. `vibecompass review-settings --check <warn|block|off>` sets
+the check the same way; give both flags to set both in one write. A value the
+command doesn't take is refused before anything is written.
+`vibecompass review-settings` on its own prints the check and the cap in
+effect, with `(default)` after one that comes from the package's default. The
+check uses a new value at once; `context.md` shows it after the next
+`refresh-workflow --apply`.
+
+A project manager asks you to choose both at its first sitting in a project,
+before its first build prompt, and sets your choice in a short lane of its
+own, writing both keys even when they equal the defaults so a later sitting
+doesn't ask again. With the default `warn`, a lane closes with review findings
+still open and the note records them, so a dispatched lane's close can go
+through with them; `block` stops that close for you.
 
 The finalized note gets a `## Review` section with the check line, the passes
 and reviewers, one line per finding, and the owner's choices, and each deferred
@@ -534,6 +545,16 @@ vibecompass dispatch answer --session auth-flow --text "One more pass." --past-c
   as a step out of bounds that stops the run); go commands
   also refuse inside any
   dispatched or relayed turn. `bypassPermissions` is never passed.
+- **What the builder does at a refusal.** `context.md`'s builder workflow has
+  a dispatched or relayed builder stop and report when Claude Code refuses a
+  command or auto mode gives it no verdict, and never send it again in another
+  form. It keeps the relay's and the go commands' names out of every command's
+  text: it edits text that holds them with its file-editing tool, searches for
+  them with `grep -f` and a pattern file, commits with `git commit -F`, and runs
+  a close-session whose text must hold one from a script that runs only
+  close-session. The turn that opens a lane has no lane variables yet, so the
+  builder reads them with `lane-env --session <lane-id>`, and it ends every
+  process it starts before its turn ends.
 - **Effort levels.** A go may name `--reviewer-effort <level>` with its
   reviewer (as the relay takes it) and `--builder-effort <level>` (`low`,
   `medium`, `high`, `xhigh`, or `max`, Claude Code's `--effort`) for every
