@@ -2145,7 +2145,7 @@ function renderReviewSettingsText(result) {
   const lines = [];
   if (result.wroteCheck) {
     lines.push(result.checkChanged
-      ? `Set metadata.workflow.review.check to ${result.check} in ${result.projectFilePath} (was ${result.previousCheck}).`
+      ? `Set metadata.workflow.review.check to ${result.check} in ${result.projectFilePath} (was ${result.previousCheck}${result.previousCheckSource === 'project.yaml' ? '' : `, ${result.previousCheckSource}`}).`
       : `metadata.workflow.review.check is already ${result.check} in ${result.projectFilePath}; nothing written for it.`);
   }
   if (result.wroteRoundCap) {

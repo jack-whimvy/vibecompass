@@ -289,7 +289,8 @@ test('parseRoundCapValue takes whole numbers 1 to 10 only', () => {
 
 test('review-settings --check writes each value and keeps every other key', async (t) => {
   const { tempDir, rootDir } = await initRoot(t, { review: ['round_cap: 5'] });
-  let previous = 'warn';
+  // The first write says the old value came from the package's default.
+  let previous = 'warn, default';
   for (const value of ['block', 'off', 'warn']) {
     const before = (await readProject(rootDir)).config;
     const capture = captureIo();
@@ -336,6 +337,13 @@ test('review-settings --check writes the default value when the check came from 
   const plain = captureIo();
   assert.equal(await runCli(['review-settings', '--root', '.compass'], plain.io, { cwd: tempDir }), 0);
   assert.equal(plain.stdout(), 'Review check: warn\nReview round cap: 3\n');
+
+  // --check alone, with the value the default already gives, still writes it.
+  const alone = await initRoot(t);
+  const capture2 = captureIo();
+  assert.equal(await runCli(['review-settings', '--root', '.compass', '--check', 'warn'], capture2.io, { cwd: alone.tempDir }), 0);
+  assert.match(capture2.stdout(), /^Set metadata\.workflow\.review\.check to warn .* \(was warn, default\)\.\nReview check: warn\nReview round cap: 3 \(default\)\n/);
+  assert.deepEqual((await readProject(alone.rootDir)).config.metadata.workflow.review, { check: 'warn' });
 });
 
 test('review-settings --check with --round-cap writes both keys in one write', async (t) => {
@@ -344,7 +352,7 @@ test('review-settings --check with --round-cap writes both keys in one write', a
   const before = (await readProject(rootDir)).config;
   const capture = captureIo();
   assert.equal(await runCli(['review-settings', '--root', '.compass', '--check', 'block', '--round-cap', '5'], capture.io, { cwd: tempDir }), 0, capture.stderr());
-  assert.match(capture.stdout(), /Set metadata\.workflow\.review\.check to block .* \(was warn\)\.\nSet metadata\.workflow\.review\.round_cap to 5 .* \(was 3\)\.\nReview check: block\nReview round cap: 5\n/);
+  assert.match(capture.stdout(), /Set metadata\.workflow\.review\.check to block .* \(was warn, default\)\.\nSet metadata\.workflow\.review\.round_cap to 5 .* \(was 3\)\.\nReview check: block\nReview round cap: 5\n/);
   assert.match(capture.stdout(), /use the new check at once/);
   assert.match(capture.stdout(), /uses the new cap at once/);
   const after = (await readProject(rootDir)).config;

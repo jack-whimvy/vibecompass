@@ -162,6 +162,7 @@ export async function runReviewSettings(options = {}) {
       checkChanged,
       roundCapChanged: capChanged,
       previousCheck: before.check,
+      previousCheckSource: before.checkSource,
       previousRoundCap: before.roundCap,
       ...after,
       warnings: [...markerContext.warnings, ...after.warnings],
