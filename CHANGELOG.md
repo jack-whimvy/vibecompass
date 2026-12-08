@@ -16,11 +16,12 @@ package's installed text, command output, and help do.
   once. With no flag it prints what it printed before, with `(default)` after
   a check that comes from the package's default, and `--json` adds
   `check_source` beside `round_cap_source`. `context.md`'s Workflow defaults
-  line for the check names the flag. The defaults don't change, and
+  line for the check names the flag, and it and the cap's line name the
+  memory root. The defaults don't change, and
   `refresh-workflow` still writes no `review:` block. Both flags now refuse,
-  writing nothing, when `metadata`, `metadata.workflow`, or
-  `metadata.workflow.review` holds something other than a mapping, instead of
-  replacing it, and a value already held returns at once without rewriting
+  writing nothing, when the file's top level, `metadata`, `metadata.workflow`,
+  or `metadata.workflow.review` holds something other than a mapping, instead
+  of replacing it, and a value already held returns at once without rewriting
   the file.
 - **The project manager asks for the review settings at its first sitting.**
   `workflows/project-manager.md` gains The review settings: before its first
