@@ -363,30 +363,125 @@ test('the report: every state of a settings file, and CLAUDE_CONFIG_DIR moving t
   assertNothingPrintedFromSettings(printed.out);
 });
 
-test('a relative PATH entry is read from the tooling root, where the dispatch starts its tools (pass 2, R2.3)', async (t) => {
-  const f = await fixture(t);
-  // The tools sit in <tooling root>/bin, named on PATH only as "bin".
-  const bin = path.join(f.tempDir, 'bin');
-  await mkdir(bin, { recursive: true });
+/** Stand-in `claude` and `codex` in `dir`, listed versions, each writing its name to `log` whenever it runs. */
+async function loggingTools(dir, log) {
+  await mkdir(dir, { recursive: true });
   for (const [name, line] of [['claude', "echo '2.1.330 (Claude Code)'"], ['codex', "echo 'codex-cli 0.171.0'"]]) {
-    await writeFile(path.join(bin, name), `#!/bin/sh\n${line}\n`, 'utf8');
-    await chmod(path.join(bin, name), 0o755);
+    await writeFile(path.join(dir, name), `#!/bin/sh\necho ${name} >> '${log}'\n${line}\n`, 'utf8');
+    await chmod(path.join(dir, name), 0o755);
   }
+}
+
+/** The ready report with these two tools running, the user settings holding all six, and the fixture's review settings. */
+function readyReport(f, claude, codex) {
+  return [
+    `Dispatch readiness, read only (nothing is recorded or changed): ${f.rootDir}`,
+    '- Platform: macOS: the dispatch runs here.',
+    `- Memory root: ${f.rootDir}`,
+    `- Claude Code: ${claude} (2.1.330) runs: it meets the dispatch's minimum, 2.1.330; the newest version checked with the dispatch is 2.1.330.`,
+    `- Codex: ${codex} (0.171.0) runs: a listed reviewer version (listed on macOS: 0.171.0).`,
+    '- Ask rules (reported, not required), read only from each file\'s permissions.ask list:',
+    `  - user settings, ${f.userSettings}: all six`,
+    `  - project settings, ${f.projectSettings}: not there`,
+    `  - local project settings, ${f.localSettings}: not there`,
+    '  - Managed settings and a --settings file aren\'t read, so a rule there isn\'t shown; a rule is matched by its exact text.',
+    '- Review settings (reported, not required): check block (project.yaml), cap 5 (project.yaml).',
+    'Ready: the dispatch can run here with the Codex reviewer.',
+    '',
+  ].join('\n');
+}
+
+async function ranLines(log) {
+  return existsSync(log) ? (await readFile(log, 'utf8')).trim().split('\n').sort() : [];
+}
+
+test('from another folder with a relative PATH entry, the check starts no helper and runs no tool, names the tooling root, and isn\'t ready (REL8)', async (t) => {
+  const f = await fixture(t);
+  const log = path.join(f.tempDir, 'ran.log');
+  // The tools sit in <tooling root>/bin, named on PATH only as "bin", and in
+  // an absolute folder after it.
+  await loggingTools(path.join(f.tempDir, 'bin'), log);
+  const absolute = path.join(f.tempDir, 'bins', 'abs');
+  await loggingTools(absolute, log);
+  await f.settings(f.userSettings, withSix());
   // Run from another folder, as from a lane worktree, naming the root.
   const elsewhere = path.join(f.tempDir, 'worktrees', 'lane', 'app');
   await mkdir(elsewhere, { recursive: true });
-  const result = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: elsewhere, extraEnv: { PATH: 'bin' } });
-  assert.equal(result.code, 0, result.out);
-  assert.match(result.out, new RegExp(`^- Codex: ${path.join(bin, 'codex')} \\(0\\.171\\.0\\) runs: a listed reviewer version`, 'm'));
-  assert.match(result.out, new RegExp(`^- Claude Code: ${path.join(bin, 'claude')} \\(2\\.1\\.330\\) runs: `, 'm'));
-  // A go given from that other folder would look its tools up there first,
-  // so the check says so before it says Ready (pass 3, R2.3).
-  assert.ok(result.out.includes(`- PATH has relative entries (bin): they were read from the tooling root, ${f.tempDir}, where the dispatch starts its tools, but a go looks its tools up from the folder it is given in, so give the go from ${f.tempDir}.`), result.out);
-  assert.match(result.out, new RegExp(`^Ready: the dispatch can run here with the Codex reviewer, with its go given from ${f.tempDir}\\.$`, 'm'));
-  // From the tooling root itself, no note.
-  const fromRoot = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: f.tempDir, extraEnv: { PATH: 'bin' } });
-  assert.doesNotMatch(fromRoot.out, /relative entries/);
-  assert.match(fromRoot.out, /^Ready: the dispatch can run here with the Codex reviewer\.$/m);
+  const result = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: elsewhere, extraEnv: { PATH: `bin:${absolute}` } });
+  assert.equal(result.code, 1, result.out);
+  assert.equal(result.out, [
+    `Dispatch readiness, read only (nothing is recorded or changed): ${f.rootDir}`,
+    '- Platform: macOS: the dispatch runs here.',
+    `- Memory root: ${f.rootDir}`,
+    `- Claude Code and Codex: not looked up, and nothing was run. PATH has relative entries (bin), and a relative entry, an empty one included, resolves from the folder a command runs in: this check runs in ${elsewhere}, but a go's run starts its tools from the tooling root, ${f.tempDir}. Run the check from ${f.tempDir}, and give the go from there too.`,
+    '- Ask rules (reported, not required), read only from each file\'s permissions.ask list:',
+    `  - user settings, ${f.userSettings}: all six`,
+    `  - project settings, ${f.projectSettings}: not there`,
+    `  - local project settings, ${f.localSettings}: not there`,
+    '  - Managed settings and a --settings file aren\'t read, so a rule there isn\'t shown; a rule is matched by its exact text.',
+    '- Review settings (reported, not required): check block (project.yaml), cap 5 (project.yaml).',
+    `Not ready: missing a check run from the tooling root, ${f.tempDir}, since PATH has relative entries.`,
+    '',
+  ].join('\n'));
+  assert.deepEqual(await ranLines(log), [], 'a tool ran');
+  // No helper starts. `helperNodePath` was the test seam for the Node that
+  // the lookup helper at package 8851027 started with, kept here so this test
+  // fails on that code, where the stand-in starts; nothing reads it now.
+  const helperLog = path.join(f.tempDir, 'helper.log');
+  const helper = path.join(f.tempDir, 'helper-node');
+  await writeFile(helper, `#!/bin/sh\necho started >> '${helperLog}'\nexec '${process.execPath}' "$@"\n`, 'utf8');
+  await chmod(helper, 0o755);
+  const direct = await runDispatchCheck({ rootDir: f.rootDir, cwd: elsewhere }, { env: { ...f.env, PATH: `bin:${absolute}` }, platform: 'darwin', supportedReviewerVersions: LISTED, helperNodePath: helper });
+  assert.equal(direct.exitCode, 1, direct.text);
+  assert.equal(existsSync(helperLog), false, 'a helper started');
+  assert.deepEqual(await ranLines(log), [], 'a tool ran');
+  // An empty entry is a relative one, the current folder.
+  const empty = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: elsewhere, extraEnv: { PATH: `${absolute}:` } });
+  assert.equal(empty.code, 1, empty.out);
+  assert.ok(empty.out.includes(`- Claude Code and Codex: not looked up, and nothing was run. PATH has relative entries (an empty one, the current folder), and a relative entry`), empty.out);
+  assert.match(empty.out, /^Not ready: missing a check run from the tooling root, .+, since PATH has relative entries\.$/m);
+  assert.deepEqual(await ranLines(log), [], 'a tool ran');
+});
+
+test('from the tooling root with a relative PATH entry, or from any folder with none, the tools are looked up and run as before (REL8)', async (t) => {
+  const f = await fixture(t);
+  const log = path.join(f.tempDir, 'ran.log');
+  const bin = path.join(f.tempDir, 'bin');
+  await loggingTools(bin, log);
+  await f.settings(f.userSettings, withSix());
+  const expected = readyReport(f, path.join(bin, 'claude'), path.join(bin, 'codex'));
+  for (const PATH of ['bin', `bin:${path.join(f.tempDir, 'missing')}:`]) {
+    const fromRoot = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: f.tempDir, extraEnv: { PATH } });
+    assert.equal(fromRoot.code, 0, fromRoot.out);
+    assert.equal(fromRoot.out, expected);
+  }
+  assert.deepEqual(await ranLines(log), ['claude', 'claude', 'codex', 'codex'], 'each run ran the two tools once');
+  // No relative entry: from another folder too, the same report.
+  const elsewhere = path.join(f.tempDir, 'worktrees', 'lane', 'app');
+  await mkdir(elsewhere, { recursive: true });
+  const fromElsewhere = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: elsewhere, extraEnv: { PATH: bin } });
+  assert.equal(fromElsewhere.code, 0, fromElsewhere.out);
+  assert.equal(fromElsewhere.out, expected);
+});
+
+test('one folder named through two paths counts as the tooling root, compared by real path (REL8, as pass 7\'s R5.1)', async (t) => {
+  const f = await fixture(t);
+  const log = path.join(f.tempDir, 'ran.log');
+  const bin = path.join(f.tempDir, 'bin');
+  await loggingTools(bin, log);
+  await f.settings(f.userSettings, withSix());
+  const link = path.join(f.tempDir, 'self');
+  await symlink(f.tempDir, link);
+  // Run in the tooling root through the link.
+  const throughLink = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: link, extraEnv: { PATH: 'bin' } });
+  assert.equal(throughLink.code, 0, throughLink.out);
+  assert.equal(throughLink.out, readyReport(f, path.join(bin, 'claude'), path.join(bin, 'codex')));
+  // The root named through the link, run in the folder itself.
+  const rootThroughLink = await f.run(['dispatch', 'check', '--root', path.join(link, '.compass')], { cwd: f.tempDir, extraEnv: { PATH: 'bin' } });
+  assert.equal(rootThroughLink.code, 0, rootThroughLink.out);
+  assert.doesNotMatch(rootThroughLink.out, /not looked up/);
+  assert.match(rootThroughLink.out, new RegExp(`^- Codex: ${path.join(link, 'bin', 'codex')} \\(0\\.171\\.0\\) runs: a listed reviewer version`, 'm'));
+  assert.deepEqual(await ranLines(log), ['claude', 'claude', 'codex', 'codex']);
 });
 
 test('the check quotes a path with a space in the --version command it suggests (pass 2, R2.1)', async (t) => {
@@ -400,70 +495,27 @@ test('the check quotes a path with a space in the --version command it suggests 
   assert.match(result.out, new RegExp(`^- Codex: ${listed} `, 'm'));
 });
 
-test('from another folder, a long relative entry is looked up as written from the tooling root, never through a too-long absolute path (pass 6, R5.1)', async (t) => {
+test('in the tooling root, its root named through another path, a long relative entry is looked up as written, never through a too-long absolute path (pass 6 and 7, R5.1)', async (t) => {
   const f = await fixture(t);
   await f.tool('claude-bin', 'claude', { version: '2.1.330' });
   const relative = [...['a', 'b', 'c', 'd'].map((letter) => letter.repeat(200)), 'e'.repeat(170)].join('/');
+  const link = path.join(f.tempDir, 'self');
+  await symlink(f.tempDir, link);
   const saved = process.cwd();
+  // The check runs in the tooling root as this process's own folder, with the
+  // root named through the link, so the tooling root is spelled differently.
   process.chdir(f.tempDir);
   try {
     await mkdir(relative, { recursive: true });
     await symlink(process.execPath, `${relative}/codex`);
+    const result = await f.run(['dispatch', 'check', '--root', path.join(link, '.compass')], { cwd: f.tempDir, extraEnv: { PATH: `${f.env.PATH}:${relative}` } });
+    assert.match(result.out, new RegExp(`^- Codex: ${link}/.+/codex \\(${process.versions.node.replaceAll('.', '\\.')}\\) runs: not a listed reviewer version`, 'm'));
+    assert.doesNotMatch(result.out, /ENAMETOOLONG|not looked up/);
   } finally {
-    process.chdir(saved);
-  }
-  const elsewhere = path.join(f.tempDir, 'worktrees', 'lane', 'app');
-  await mkdir(elsewhere, { recursive: true });
-  const result = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: elsewhere, extraEnv: { PATH: `${f.env.PATH}:${relative}` } });
-  assert.match(result.out, new RegExp(`^- Codex: .+/codex \\(${process.versions.node.replaceAll('.', '\\.')}\\) runs: not a listed reviewer version`, 'm'));
-  assert.doesNotMatch(result.out, /ENAMETOOLONG/);
-  process.chdir(f.tempDir);
-  try {
+    // Removed by its relative path, before the folder's own removal.
     await rm('a'.repeat(200), { recursive: true, force: true });
-  } finally {
     process.chdir(saved);
   }
-});
-
-test('the lookup helper starts with no NODE_* setting, the probes still get the whole environment, and a failed helper is reported, never followed by a second run (pass 7, R7.1, R7.2)', async (t) => {
-  const f = await fixture(t);
-  await f.tool('claude-bin', 'claude', { version: '2.1.330' });
-  // A codex stand-in that records each run and the NODE_OPTIONS it was given.
-  const log = path.join(f.tempDir, 'ran.log');
-  const codexDir = path.join(f.tempDir, 'bins', 'codex-bin');
-  await mkdir(codexDir, { recursive: true });
-  await writeFile(path.join(codexDir, 'codex'), `#!/bin/sh\necho "ran $NODE_OPTIONS" >> '${log}'\necho 'codex-cli 0.171.0'\n`, 'utf8');
-  await chmod(path.join(codexDir, 'codex'), 0o755);
-  // A relative preload in the tooling root, which the helper would load if
-  // it started with the project's NODE_OPTIONS.
-  const marker = path.join(f.tempDir, 'preloaded');
-  await writeFile(path.join(f.tempDir, 'preload.cjs'), `require('node:fs').writeFileSync(${JSON.stringify(marker)}, 'ran');\n`, 'utf8');
-  // A relative entry, so the check walks PATH from the tooling root in a helper.
-  const env = { ...f.env, PATH: `${f.env.PATH}:${codexDir}:relative-bin`, NODE_OPTIONS: '--require ./preload.cjs' };
-  assert.notEqual(await realpath(process.cwd()), f.tempDir);
-  const deps = { env, platform: 'darwin', supportedReviewerVersions: LISTED };
-
-  const ready = await runDispatchCheck({ rootDir: f.rootDir, cwd: f.tempDir }, deps);
-  assert.equal(ready.exitCode, 0, ready.text);
-  assert.equal(existsSync(marker), false, 'the helper loaded the project\'s preload');
-  assert.deepEqual((await readFile(log, 'utf8')).trim().split('\n'), ['ran --require ./preload.cjs']);
-
-  // A helper that prints to its stdout leaves the result alone (R7.2).
-  const noisy = path.join(f.tempDir, 'noisy-node');
-  await writeFile(noisy, `#!/bin/sh\necho noise\nexec '${process.execPath}' "$@"\n`, 'utf8');
-  await chmod(noisy, 0o755);
-  assert.equal((await runDispatchCheck({ rootDir: f.rootDir, cwd: f.tempDir }, { ...deps, helperNodePath: noisy })).exitCode, 0);
-
-  // A helper that fails after its walk ran the tool: reported, not run again.
-  await rm(log);
-  const failing = path.join(f.tempDir, 'failing-node');
-  await writeFile(failing, `#!/bin/sh\n'${process.execPath}' "$@"\nexit 3\n`, 'utf8');
-  await chmod(failing, 0o755);
-  const failed = await runDispatchCheck({ rootDir: f.rootDir, cwd: f.tempDir }, { ...deps, helperNodePath: failing });
-  assert.equal(failed.exitCode, 1);
-  assert.ok(failed.text.includes(`- Codex: couldn't be looked up from the tooling root, ${f.tempDir} (the helper ended with 3); nothing was run again here.`), failed.text);
-  assert.equal((await readFile(log, 'utf8')).trim().split('\n').length, 1, 'the tool ran again after the helper failed');
-  assert.match(failed.text, /^Not ready: missing Claude Code's lookup; Codex's lookup\.$/m);
 });
 
 test('after a failed start the check advises no install and names the start as missing (pass 6, R5.3)', async (t) => {
