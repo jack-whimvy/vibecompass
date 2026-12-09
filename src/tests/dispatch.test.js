@@ -1899,10 +1899,15 @@ test('the help and the role text name the past-cap go, with no decision number',
   const help = (await s.cli(['--help'])).out;
   assert.match(help, /vibecompass dispatch answer --session <lane-id> --text <owner's words> \[--reviewer codex --reviewer-model <model> \[--reviewer-effort <level>\] \[--past-cap\] \| --close\]/);
   assert.match(help, /^ {2}--past-cap {27}answer, with a reviewer: once the lane has reached the cap, a go for one pass past it\./m);
+  // The builder answers a pass past the cap only when it leaves findings: a
+  // clean pass ends the run (REL8, PM12's wording follow-up from REL7).
+  assert.match(help, /^ {40}for it and marks, and the relay runs that one pass, recorded with an owner line, and, when the pass leaves findings, the builder's answer to it\.$/m);
+  assert.match(help, /^ {2}--past-cap {27}Once the lane has reached the cap: one pass past it, recorded with an owner line \(and in the loop, when it leaves findings, the builder's answer\)$/m);
+  assert.doesNotMatch(help, /\(and the builder's answer to it\)|\(and in the loop the builder's answer\)/);
   const context = await readFile(path.join(s.ws.rootDir, 'context.md'), 'utf8');
   const manager = await readFile(path.join(s.ws.rootDir, 'workflows', 'project-manager.md'), 'utf8');
   assert.match(context, /At the round cap you still stop and report; the owner's go for one pass past the cap says so in its turn, and in that turn you answer any finding that waits for you and run `ready-for-review`, again even if your last mark still stands, so the relay runs that one pass\./);
-  assert.match(manager, /With a reviewer and `--past-cap`, once the lane has run the cap's passes, it is the go for one pass past the cap: /);
+  assert.match(manager, /With a reviewer and `--past-cap`, once the lane has run the cap's passes, it is the go for one pass past the cap: the builder answers what waits for it and marks, and the relay runs that one pass and, when the pass leaves findings, the builder's answer to it; below the cap it is refused\./);
   assert.match(manager, /In a dispatched lane, another round is one go, `dispatch answer --past-cap` with a reviewer, which a stop at the cap prints/);
   assert.doesNotMatch(PAST_CAP_FRAME_LINE + context + manager, /\bD-\d{3}\b/);
 });
