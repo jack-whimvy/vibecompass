@@ -5,7 +5,47 @@ VibeCompass project's own decision log, which is private, not in your
 project's log. From 0.18.0 on, entries state each rule without a number, as the
 package's installed text, command output, and help do.
 
-## Unreleased
+## 0.20.3 - 2026-12-08
+
+A dispatch patch: a read-only readiness check before a project's first go,
+a reviewer refusal that names the install it ran, `review-settings --check`,
+and the project manager's first-sitting review settings and role lessons.
+
+Upgrading: everything here works as soon as you upgrade, and a lane runs as
+it did. `vibecompass dispatch check` is new and only reads: it exits 0 when
+the dispatch can run in the project and 1 with what's missing, and you run
+it from the project's tooling root, since from another folder, with a
+relative entry on PATH, it looks nothing up and isn't ready. When the relay
+or the dispatch refuses a Codex version, the refusal now names the install
+that ran and lists every other one by path, never run. `dispatch ask-rules`
+also says which of your Claude Code settings files hold its six rules,
+reading only their ask lists. `status` gains warnings, and still exits 0,
+when a listed repository's folder is missing or isn't a git repository's top
+level, or when the memory root is in no git repository; a single-repository
+project whose memory root sits inside its repository gets the first until
+its entry in `project.yaml` gains `path: .`. `review-settings --check
+<warn|block|off>` sets the review check; it and `--round-cap` now refuse,
+writing nothing, a `project.yaml` whose top level, `metadata`,
+`metadata.workflow`, or `metadata.workflow.review` isn't a mapping, which
+`--round-cap` used to replace. The package's defaults don't change. The
+project manager guide asks you for the review check and cap at its first
+sitting and carries the lessons that hold for any project, and `context.md`
+has a dispatched builder stop at a refused or unjudged command, keep the
+relay's and the go commands' names out of every command's text, read its
+lane variables with `lane-env --root`, and end its processes before its turn
+ends. An agent file with text after its managed block stops gaining a blank
+line at each write. A past-cap go's turn asks for a `--path` for every file
+outside the lane's worktrees that the work changed. A root's next
+`refresh-workflow --dry-run`, then `--apply`, changes `context.md` (the
+Workflow defaults lines for the check and the cap, which now name
+`review-settings --check` and `--round-cap` with the root; the builder's
+dispatch bullet; and a new bullet on refused commands and the names),
+`workflows/project-manager.md` (The review settings, the moved lessons, the
+commit-message line, and the answer go's past-cap line), the `npx` fallback
+in `workflows/docs-review.md`, which moves to 0.20.3, the package stamp in
+`project.yaml` with `--update-package-stamp`, and `state/`. The other
+workflow guides, the READMEs, and the managed agent blocks don't change, and
+lifecycle commands write their project facts as 0.20.2 does.
 
 - **`review-settings --check <warn|block|off>`.** The command sets
   `metadata.workflow.review.check` as `--round-cap` sets the cap: under the
