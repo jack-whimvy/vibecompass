@@ -77,20 +77,20 @@ package's installed text, command output, and help do.
   anywhere, inside a dispatched turn too; it isn't a go. Run without
   `--root` next to a lane marker it can't read, it says so and isn't ready.
   It looks the tools up from the project's tooling root, where the dispatch
-  starts them, so a relative PATH entry means the same folder for both, and
-  says so when it is run from another folder, since a go looks its tools up
-  from the folder it is given in. On Windows, where the dispatch doesn't
+  starts them. Run it from there: when PATH has a relative entry (an empty
+  one included) and you run it from another folder, it looks nothing up and
+  runs nothing, since such an entry resolves from the folder a command runs
+  in; it says so, names the tooling root to run it from (and to give the go
+  from), and isn't ready. The same folder reached by another path, such as a
+  link, counts as the tooling root. On Windows, where the dispatch doesn't
   run, it finds the tools as Windows' own search does (the current folder,
   then each PATH entry, with `.com` then `.exe`) and prints the command to
   check another install in PowerShell's form. A start that fails at once,
   such as one with too large an environment, is reported as the start's
-  failure, not as a PATH entry to fix, and no install is advised then. A
-  relative PATH entry is read as written from the tooling root even when
-  the check runs elsewhere, and its install's check command runs from that
-  folder, by the same folder's other paths too. That lookup starts without
-  your `NODE_*` variables, so a `NODE_OPTIONS` preload in the project isn't
-  loaded by it (the tools still get your whole environment), and when it
-  fails the check says so and runs nothing again.
+  failure, not as a PATH entry to fix, and no install is advised then. From
+  the tooling root, a relative PATH entry is read as written, as the OS
+  reads it, and the command it suggests for checking an install there runs
+  it as written from that folder.
 - **The reviewer version refusal names the file it ran.** When the relay or
   the dispatch refuses a Codex version that isn't listed, or one whose
   version can't be read, the message now names the path of the `codex` that
@@ -143,6 +143,11 @@ package's installed text, command output, and help do.
   file outside the lane's worktrees that the work under review changed, such
   as docs, decisions, and the plan. It used to ask for the last mark's paths,
   which could leave out files the round changed after that mark.
+- **The past-cap lines say when the builder answers.** The help's
+  `--past-cap` lines, for `dispatch answer` and for the relay, and the
+  project manager guide's line on the answer go now say that the builder
+  answers a pass past the cap only when it leaves findings; a clean pass
+  ends the run, as 0.20.2's notes said.
 
 ## 0.20.2 - 2026-12-05
 

@@ -506,7 +506,12 @@ vibecompass dispatch answer --session auth-flow --text "One more pass." --past-c
   settings files hold the ask rules; and the review check and cap with where
   each comes from. It exits 0
   when the dispatch can run, and 1 with what's missing. The ask rules and the
-  review settings are reported, never required: they're your choice.
+  review settings are reported, never required: they're your choice. Run it,
+  and give each go, from the project's tooling root, where the dispatch
+  starts the tools: when PATH has a relative entry (an empty one included),
+  which resolves from the folder a command runs in, the check run from
+  another folder looks nothing up and runs nothing, names the tooling root,
+  and isn't ready.
 - **A go** is your own act on the exact command. The command line carries
   everything it approves: the lane, the mode (`auto` by default, or
   `acceptEdits` or `default`), the reviewer and model, and every word sent to
