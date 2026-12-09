@@ -463,9 +463,9 @@ test('a relative install after the runner is checked from its folder, as written
   await tool(path.join(dir, 'rel', 'bin'), 'codex', { version: '0.171.0' });
   const installs = await readToolInstalls('codex', { cwd: path.join(dir, 'rel'), env: { PATH: `${path.dirname(first)}:bin` } });
   assert.equal(installs[1].status, 'not-read');
-  assert.equal(installs[1].check, `cd ${path.join(dir, 'rel')} && bin/codex --version`);
+  assert.equal(installs[1].check, `cd ${path.join(dir, 'rel')} && 'bin/codex' --version`);
   const note = checkReviewerVersion({ tool: 'codex', version: '0.147.0', platform: 'darwin', supported: LISTED, installs }).message;
-  assert.ok(note.includes(`check another with its own --version (\`cd ${path.join(dir, 'rel')} && bin/codex --version\`)`), note);
+  assert.ok(note.includes(`check another with its own --version (\`cd ${path.join(dir, 'rel')} && 'bin/codex' --version\`)`), note);
   // A folder the shell would read as an assignment still runs the file
   // (pass 7, R5.1): the word is quoted, and the command, run as given,
   // prints its version (REL8 pass 1, R1.2).
@@ -474,6 +474,15 @@ test('a relative install after the runner is checked from its folder, as written
   assert.equal(assigned[1].check, `cd ${path.join(dir, 'rel')} && 'TOOLS=v2/codex' --version`);
   const ran = spawnSync('/bin/sh', ['-c', assigned[1].check], { encoding: 'utf8' });
   assert.equal(ran.stdout.trim(), 'codex-cli 0.170.0', ran.stderr);
+  // Every spelling of an assignment, `NAME+=` included, since the whole word
+  // is quoted (REL8 pass 2, R1.2); /bin/zsh reads `NAME+=` as one too.
+  await tool(path.join(dir, 'rel', 'TOOLS+=v2'), 'codex', { version: '0.169.0' });
+  const appended = await readToolInstalls('codex', { cwd: path.join(dir, 'rel'), env: { PATH: `${path.dirname(first)}:TOOLS+=v2` } });
+  assert.equal(appended[1].check, `cd ${path.join(dir, 'rel')} && 'TOOLS+=v2/codex' --version`);
+  for (const shell of ['/bin/sh', '/bin/zsh'].filter((file) => existsSync(file))) {
+    const result = spawnSync(shell, ['-c', appended[1].check], { encoding: 'utf8' });
+    assert.equal(result.stdout.trim(), 'codex-cli 0.169.0', `${shell}: ${result.stderr}`);
+  }
 });
 
 test('the check command for a relative install keeps the path as long as it was written, so one just within the path limit still runs (REL8 pass 1, R1.2)', async (t) => {
@@ -493,7 +502,7 @@ test('the check command for a relative install keeps the path as long as it was 
     assert.equal(Buffer.byteLength(`${entry}/codex`), limit - 2);
     const installs = await readToolInstalls('codex', { cwd: dir, env: { PATH: `${path.dirname(first)}:${entry}` } });
     assert.equal(installs[1].status, 'not-read', JSON.stringify(installs[1]));
-    assert.equal(installs[1].check, `cd ${dir} && ${entry}/codex --version`);
+    assert.equal(installs[1].check, `cd ${dir} && '${entry}/codex' --version`);
     const ran = spawnSync('/bin/sh', ['-c', installs[1].check], { encoding: 'utf8' });
     assert.equal(ran.stdout.trim(), `v${process.versions.node}`, ran.stderr);
   } finally {

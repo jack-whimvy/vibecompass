@@ -300,13 +300,15 @@ export async function isSameFolder(a, b) {
 }
 
 /**
- * The first word of a command that runs a relative install as written. A
- * word the shell would read as an assignment (`TOOLS=v2/codex`) is quoted,
- * which keeps its bytes as written, where a `./` in front would add two and
- * could pass the path limit (REL8 pass 1, R1.2; pass 7, R5.1).
+ * The first word of a command that runs a relative install as written,
+ * always single-quoted: the shell removes the quotes before it looks the
+ * path up, so its bytes and length stay as written, and no spelling of an
+ * assignment (`TOOLS=v2/codex`, `TOOLS+=v2/codex`) is read as one, where a
+ * `./` in front would add two bytes and could pass the path limit (REL8
+ * pass 1 and 2, R1.2; pass 7, R5.1).
  */
 function relativeCommandWord(written) {
-  return /^[A-Za-z_][A-Za-z0-9_]*=/.test(written) ? `'${written.replaceAll("'", "'\\''")}'` : shellWord(written);
+  return `'${written.replaceAll("'", "'\\''")}'`;
 }
 
 /** The OS's longest path, which libuv's search measures each PATH entry against. */

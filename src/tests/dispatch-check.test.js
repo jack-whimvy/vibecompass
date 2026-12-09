@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import diagnosticsChannel from 'node:diagnostics_channel';
+import childProcess from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -425,25 +426,32 @@ test('from another folder with a relative PATH entry, the check starts no helper
     '',
   ].join('\n'));
   assert.deepEqual(await ranLines(log), [], 'a tool ran');
-  // No child process starts, a helper or anything else: Node's child_process
-  // diagnostics channel sees each process this process creates (REL8 pass 1,
-  // R1.3). The control from the tooling root shows the channel counting the
-  // two tool runs there.
-  let spawned = 0;
-  const onSpawn = () => {
-    spawned += 1;
-  };
-  diagnosticsChannel.subscribe('child_process', onSpawn);
+  // No child process starts, a helper or anything else, started with any of
+  // Node's launch functions, asynchronous or synchronous: each is wrapped to
+  // count its calls, and the ES module bindings are synced to the wrappers
+  // (REL8 pass 1 and 2, R1.3). The control from the tooling root shows the
+  // count seeing the two tool runs there.
+  const launches = ['spawn', 'spawnSync', 'exec', 'execSync', 'execFile', 'execFileSync', 'fork'];
+  const originals = Object.fromEntries(launches.map((name) => [name, childProcess[name]]));
+  let started = 0;
+  for (const name of launches) {
+    childProcess[name] = function counted(...args) {
+      started += 1;
+      return originals[name].apply(this, args);
+    };
+  }
+  syncBuiltinESMExports();
   try {
     const deps = { env: { ...f.env, PATH: `bin:${absolute}` }, platform: 'darwin', supportedReviewerVersions: LISTED };
     const direct = await runDispatchCheck({ rootDir: f.rootDir, cwd: elsewhere }, deps);
     assert.equal(direct.exitCode, 1, direct.text);
-    assert.equal(spawned, 0, 'a child process started');
+    assert.equal(started, 0, 'a child process started');
     const control = await runDispatchCheck({ rootDir: f.rootDir, cwd: f.tempDir }, deps);
     assert.equal(control.exitCode, 0, control.text);
-    assert.ok(spawned >= 2, `the channel counted ${spawned} starts from the tooling root`);
+    assert.ok(started >= 2, `the count saw ${started} starts from the tooling root`);
   } finally {
-    diagnosticsChannel.unsubscribe('child_process', onSpawn);
+    Object.assign(childProcess, originals);
+    syncBuiltinESMExports();
   }
   await rm(log, { force: true });
   // An empty entry is a relative one, the current folder.
