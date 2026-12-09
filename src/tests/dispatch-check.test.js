@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import diagnosticsChannel from 'node:diagnostics_channel';
 import { existsSync } from 'node:fs';
 import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import os from 'node:os';
@@ -424,17 +425,27 @@ test('from another folder with a relative PATH entry, the check starts no helper
     '',
   ].join('\n'));
   assert.deepEqual(await ranLines(log), [], 'a tool ran');
-  // No helper starts. `helperNodePath` was the test seam for the Node that
-  // the lookup helper at package 8851027 started with, kept here so this test
-  // fails on that code, where the stand-in starts; nothing reads it now.
-  const helperLog = path.join(f.tempDir, 'helper.log');
-  const helper = path.join(f.tempDir, 'helper-node');
-  await writeFile(helper, `#!/bin/sh\necho started >> '${helperLog}'\nexec '${process.execPath}' "$@"\n`, 'utf8');
-  await chmod(helper, 0o755);
-  const direct = await runDispatchCheck({ rootDir: f.rootDir, cwd: elsewhere }, { env: { ...f.env, PATH: `bin:${absolute}` }, platform: 'darwin', supportedReviewerVersions: LISTED, helperNodePath: helper });
-  assert.equal(direct.exitCode, 1, direct.text);
-  assert.equal(existsSync(helperLog), false, 'a helper started');
-  assert.deepEqual(await ranLines(log), [], 'a tool ran');
+  // No child process starts, a helper or anything else: Node's child_process
+  // diagnostics channel sees each process this process creates (REL8 pass 1,
+  // R1.3). The control from the tooling root shows the channel counting the
+  // two tool runs there.
+  let spawned = 0;
+  const onSpawn = () => {
+    spawned += 1;
+  };
+  diagnosticsChannel.subscribe('child_process', onSpawn);
+  try {
+    const deps = { env: { ...f.env, PATH: `bin:${absolute}` }, platform: 'darwin', supportedReviewerVersions: LISTED };
+    const direct = await runDispatchCheck({ rootDir: f.rootDir, cwd: elsewhere }, deps);
+    assert.equal(direct.exitCode, 1, direct.text);
+    assert.equal(spawned, 0, 'a child process started');
+    const control = await runDispatchCheck({ rootDir: f.rootDir, cwd: f.tempDir }, deps);
+    assert.equal(control.exitCode, 0, control.text);
+    assert.ok(spawned >= 2, `the channel counted ${spawned} starts from the tooling root`);
+  } finally {
+    diagnosticsChannel.unsubscribe('child_process', onSpawn);
+  }
+  await rm(log, { force: true });
   // An empty entry is a relative one, the current folder.
   const empty = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: elsewhere, extraEnv: { PATH: `${absolute}:` } });
   assert.equal(empty.code, 1, empty.out);
@@ -482,6 +493,18 @@ test('one folder named through two paths counts as the tooling root, compared by
   assert.doesNotMatch(rootThroughLink.out, /not looked up/);
   assert.match(rootThroughLink.out, new RegExp(`^- Codex: ${path.join(link, 'bin', 'codex')} \\(0\\.171\\.0\\) runs: a listed reviewer version`, 'm'));
   assert.deepEqual(await ranLines(log), ['claude', 'claude', 'codex', 'codex']);
+  // A macOS firmlink gives one folder two real paths (/private and
+  // /System/Volumes/Data/private): one device and inode counts as the tooling
+  // root too, so the check never sends you to the folder you are in (REL8
+  // pass 1, R1.1).
+  const firm = path.join('/System/Volumes/Data', f.tempDir);
+  if (process.platform === 'darwin' && existsSync(firm) && (await realpath(firm)) !== f.tempDir) {
+    const viaFirmlink = await f.run(['dispatch', 'check', '--root', path.join(firm, '.compass')], { cwd: f.tempDir, extraEnv: { PATH: 'bin' } });
+    assert.equal(viaFirmlink.code, 0, viaFirmlink.out);
+    assert.doesNotMatch(viaFirmlink.out, /not looked up/);
+    const fromFirmlink = await f.run(['dispatch', 'check', '--root', f.rootDir], { cwd: firm, extraEnv: { PATH: 'bin' } });
+    assert.equal(fromFirmlink.code, 0, fromFirmlink.out);
+  }
 });
 
 test('the check quotes a path with a space in the --version command it suggests (pass 2, R2.1)', async (t) => {

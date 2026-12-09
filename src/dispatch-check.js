@@ -1,4 +1,4 @@
-import { readFile, realpath } from 'node:fs/promises';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { reportAskRules, renderAskRulesReport } from './claude-settings.js';
 import { dispatchAskRules } from './dispatch.js';
@@ -9,6 +9,7 @@ import {
   SUPPORTED_REVIEWER_VERSIONS,
   checkDispatchBuilderVersion,
   describeInstall,
+  isSameFolder,
   readToolInstalls,
   reviewerInstallsNote,
   versionCommand,
@@ -38,15 +39,6 @@ export async function resolveCheckRoot(cwd, explicitRootDir) {
     return { rootDir: (await resolveLaneMarkerContext({ cwd })).rootDir, markerError: null };
   } catch (error) {
     return { rootDir: null, markerError: error instanceof Error ? error.message : String(error) };
-  }
-}
-
-/** A folder's real path, so one folder named through two paths (/tmp and /private/tmp, or a link) compares as one (pass 7, R5.1). */
-async function realOrSame(dir) {
-  try {
-    return await realpath(dir);
-  } catch {
-    return path.resolve(dir);
   }
 }
 
@@ -187,8 +179,9 @@ export async function runDispatchCheck(options = {}, deps = {}) {
 
   // A relative PATH entry, an empty one included, resolves from the folder a
   // command runs in, and a go's run starts its tools from the tooling root.
-  // So from another folder (compared by real path, so one folder named
-  // through two paths is the same, as pass 7's R5.1 compares it) the check
+  // So from another folder (one folder named through two paths counts as
+  // the same: one real path, as pass 7's R5.1 compares it, or one device
+  // and inode, REL8 pass 1's R1.1) the check
   // looks nothing up and runs nothing: it says to run it from the tooling
   // root and isn't ready. From the tooling root, or with no relative entry,
   // the tools are looked up as before. (REL8, the founder's choice: this
@@ -196,7 +189,7 @@ export async function runDispatchCheck(options = {}, deps = {}) {
   // tooling root, and with it pass 7's R7.1 and R7.2.) Windows, where the
   // dispatch doesn't run, is looked up as before (pass 2, R1.3).
   const relative = platform === 'win32' ? [] : [...new Set((typeof env?.PATH === 'string' ? env.PATH.split(':') : []).filter((entry) => !entry.startsWith('/')))];
-  const fromElsewhere = relative.length > 0 && (await realOrSame(cwd)) !== (await realOrSame(toolingRoot));
+  const fromElsewhere = relative.length > 0 && !(await isSameFolder(cwd, toolingRoot));
   if (fromElsewhere) {
     const shown = relative.map((entry) => (entry === '' ? 'an empty one, the current folder' : entry)).join(', ');
     lines.push(`- Claude Code and Codex: not looked up, and nothing was run. PATH has relative entries (${shown}), and a relative entry, an empty one included, resolves from the folder a command runs in: this check runs in ${cwd}, but a go's run starts its tools from the tooling root, ${toolingRoot}. Run the check from ${toolingRoot}, and give the go from there too.`);

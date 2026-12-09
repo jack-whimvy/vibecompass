@@ -396,6 +396,16 @@ test('a long relative PATH entry is looked up as written, as the OS looks it up,
     assert.equal(aliased.length, 1);
     assert.equal(aliased[0].status, 'runs', JSON.stringify(aliased[0]));
     assert.equal(aliased[0].version, node);
+    // On macOS a firmlink gives one folder two real paths (/private and
+    // /System/Volumes/Data/private): the same device and inode is the same
+    // folder too (REL8 pass 1, R1.1).
+    const firm = path.join('/System/Volumes/Data', dir);
+    if (process.platform === 'darwin' && existsSync(firm) && (await realpath(firm)) !== (await realpath(dir))) {
+      const viaFirmlink = await readToolInstalls('codex', { cwd: firm, env: { PATH: relative } });
+      assert.equal(viaFirmlink.length, 1);
+      assert.equal(viaFirmlink[0].status, 'runs', JSON.stringify(viaFirmlink[0]));
+      assert.equal(viaFirmlink[0].version, node);
+    }
   } finally {
     // Removed by its relative path too, before the folder's own removal.
     await rm(parts[0], { recursive: true, force: true });
@@ -453,16 +463,43 @@ test('a relative install after the runner is checked from its folder, as written
   await tool(path.join(dir, 'rel', 'bin'), 'codex', { version: '0.171.0' });
   const installs = await readToolInstalls('codex', { cwd: path.join(dir, 'rel'), env: { PATH: `${path.dirname(first)}:bin` } });
   assert.equal(installs[1].status, 'not-read');
-  assert.equal(installs[1].check, `cd ${path.join(dir, 'rel')} && ./bin/codex --version`);
+  assert.equal(installs[1].check, `cd ${path.join(dir, 'rel')} && bin/codex --version`);
   const note = checkReviewerVersion({ tool: 'codex', version: '0.147.0', platform: 'darwin', supported: LISTED, installs }).message;
-  assert.ok(note.includes(`check another with its own --version (\`cd ${path.join(dir, 'rel')} && ./bin/codex --version\`)`), note);
+  assert.ok(note.includes(`check another with its own --version (\`cd ${path.join(dir, 'rel')} && bin/codex --version\`)`), note);
   // A folder the shell would read as an assignment still runs the file
-  // (pass 7, R5.1): the command, run as given, prints its version.
+  // (pass 7, R5.1): the word is quoted, and the command, run as given,
+  // prints its version (REL8 pass 1, R1.2).
   await tool(path.join(dir, 'rel', 'TOOLS=v2'), 'codex', { version: '0.170.0' });
   const assigned = await readToolInstalls('codex', { cwd: path.join(dir, 'rel'), env: { PATH: `${path.dirname(first)}:TOOLS=v2` } });
-  assert.equal(assigned[1].check, `cd ${path.join(dir, 'rel')} && ./TOOLS=v2/codex --version`);
+  assert.equal(assigned[1].check, `cd ${path.join(dir, 'rel')} && 'TOOLS=v2/codex' --version`);
   const ran = spawnSync('/bin/sh', ['-c', assigned[1].check], { encoding: 'utf8' });
   assert.equal(ran.stdout.trim(), 'codex-cli 0.170.0', ran.stderr);
+});
+
+test('the check command for a relative install keeps the path as long as it was written, so one just within the path limit still runs (REL8 pass 1, R1.2)', async (t) => {
+  const dir = await tempDir(t);
+  const first = await tool(path.join(dir, 'abs'), 'codex', { version: '0.147.0' });
+  // `<entry>/codex` two bytes short of the host's path limit: it runs as
+  // written, and a `./` in front would reach the limit.
+  const limit = process.platform === 'linux' ? 4096 : 1024;
+  const length = limit - 2 - '/codex'.length;
+  let entry = 's'.repeat(200);
+  while (entry.length < length) entry += `/${'s'.repeat(Math.min(200, length - entry.length - 1))}`;
+  const saved = process.cwd();
+  process.chdir(dir);
+  try {
+    await mkdir(entry, { recursive: true });
+    await symlink(process.execPath, `${entry}/codex`);
+    assert.equal(Buffer.byteLength(`${entry}/codex`), limit - 2);
+    const installs = await readToolInstalls('codex', { cwd: dir, env: { PATH: `${path.dirname(first)}:${entry}` } });
+    assert.equal(installs[1].status, 'not-read', JSON.stringify(installs[1]));
+    assert.equal(installs[1].check, `cd ${dir} && ${entry}/codex --version`);
+    const ran = spawnSync('/bin/sh', ['-c', installs[1].check], { encoding: 'utf8' });
+    assert.equal(ran.stdout.trim(), `v${process.versions.node}`, ran.stderr);
+  } finally {
+    await rm('s'.repeat(200), { recursive: true, force: true });
+    process.chdir(saved);
+  }
 });
 
 test('file identity uses exact device and inode values, so two files never share one (pass 2, R1.9)', () => {

@@ -11,8 +11,10 @@ A dispatch patch: a read-only readiness check before a project's first go,
 a reviewer refusal that names the install it ran, `review-settings --check`,
 and the project manager's first-sitting review settings and role lessons.
 
-Upgrading: everything here works as soon as you upgrade, and a lane runs as
-it did. `vibecompass dispatch check` is new and only reads: it exits 0 when
+Upgrading: the commands' changes work as soon as you upgrade, and a lane
+runs as it did; the project manager guide's and `context.md`'s new text
+reaches a project at its next `refresh-workflow --apply`, below, and until
+then agents read the text they had. `vibecompass dispatch check` is new and only reads: it exits 0 when
 the dispatch can run in the project and 1 with what's missing, and you run
 it from the project's tooling root, since from another folder, with a
 relative entry on PATH, it looks nothing up and isn't ready. When the relay
@@ -122,7 +124,8 @@ lifecycle commands write their project facts as 0.20.2 does.
   runs nothing, since such an entry resolves from the folder a command runs
   in; it says so, names the tooling root to run it from (and to give the go
   from), and isn't ready. The same folder reached by another path, such as a
-  link, counts as the tooling root. On Windows, where the dispatch doesn't
+  link or macOS's `/System/Volumes/Data` spelling, counts as the tooling
+  root. On Windows, where the dispatch doesn't
   run, it finds the tools as Windows' own search does (the current folder,
   then each PATH entry, with `.com` then `.exe`) and prints the command to
   check another install in PowerShell's form. A start that fails at once,

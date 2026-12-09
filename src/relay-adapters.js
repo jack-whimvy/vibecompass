@@ -283,6 +283,32 @@ async function realOrResolved(dir) {
   }
 }
 
+/**
+ * Whether two paths name one folder: one real path (a link, or /tmp and
+ * /private/tmp; pass 7, R5.1), or, where a macOS firmlink gives one folder
+ * two real paths (/Users and /System/Volumes/Data/Users), one device and
+ * inode (REL8 pass 1, R1.1). A path that can't be read names no folder here.
+ */
+export async function isSameFolder(a, b) {
+  if ((await realOrResolved(a)) === (await realOrResolved(b))) return true;
+  try {
+    const [first, second] = await Promise.all([stat(a, { bigint: true }), stat(b, { bigint: true })]);
+    return first.isDirectory() && fileIdentity(first) === fileIdentity(second);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The first word of a command that runs a relative install as written. A
+ * word the shell would read as an assignment (`TOOLS=v2/codex`) is quoted,
+ * which keeps its bytes as written, where a `./` in front would add two and
+ * could pass the path limit (REL8 pass 1, R1.2; pass 7, R5.1).
+ */
+function relativeCommandWord(written) {
+  return /^[A-Za-z_][A-Za-z0-9_]*=/.test(written) ? `'${written.replaceAll("'", "'\\''")}'` : shellWord(written);
+}
+
 /** The OS's longest path, which libuv's search measures each PATH entry against. */
 const PATH_MAX_BYTES = process.platform === 'linux' ? 4096 : 1024;
 
@@ -409,7 +435,7 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
   // libuv skips an entry at least as long as the whole PATH would be, capped
   // at PATH_MAX, before it builds the file name (pass 4, R1.1).
   const longest = Math.min(Buffer.byteLength(searchPath), PATH_MAX_BYTES - 1) + 1;
-  const sameFolder = (await realOrResolved(cwd)) === (await realOrResolved(process.cwd()));
+  const sameFolder = await isSameFolder(cwd, process.cwd());
   const installs = [];
   const seenEntries = new Set();
   const seenFiles = new Set();
@@ -465,9 +491,10 @@ export async function readToolInstalls(command, { env = process.env, cwd = proce
     if (runner) {
       // A relative entry's command runs it as written from its folder, which
       // the absolute path might not reach within the path limit (pass 6, R5.1).
-      // `./` in front keeps a first segment such as `TOOLS=v2` from being
-      // read as an assignment by the shell (pass 7, R5.1).
-      installs.push({ path: candidate, status: 'not-read', version: null, ...(written.startsWith('/') ? {} : { check: `cd ${shellWord(cwd)} && ${shellWord(written.startsWith('./') || written.startsWith('../') ? written : `./${written}`)} --version` }) });
+      // A first segment such as `TOOLS=v2` is quoted, not given a `./`, so
+      // the shell doesn't read it as an assignment and the path keeps its
+      // length (pass 7, R5.1; REL8 pass 1, R1.2).
+      installs.push({ path: candidate, status: 'not-read', version: null, ...(written.startsWith('/') ? {} : { check: `cd ${shellWord(cwd)} && ${relativeCommandWord(written)} --version` }) });
       continue;
     }
     // The OS tries to start it, and so does this: the start's own result
