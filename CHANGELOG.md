@@ -8,15 +8,15 @@ package's installed text, command output, and help do.
 ## 0.20.4 - 2026-12-11
 
 A reviewer and safety patch: the relay accepts Codex 0.177.3 beside 0.171.0,
-and the keychain and browser helpers start from fixed system folders.
+and on macOS the keychain and browser helpers start from `/usr/bin`.
 
 Upgrading: the relay accepts Codex 0.177.3 as well as 0.171.0 as soon as you
 upgrade, so you can update Codex to 0.177.3 and name `gpt-6.3-astra`, which
 its model catalog lists with `xhigh` among its levels, as the reviewer's
 model; update Codex when no relay run is in progress, since a run checks the
 installed version before each reviewer turn. Versions stay exact: any other
-version, one between the two included, is still refused before launch. The
-keychain and the sign-in link's opener start from fixed system folders as
+version, one between the two included, is still refused before launch. On
+macOS, the keychain and the sign-in link's opener start from `/usr/bin` as
 soon as you upgrade, and nothing you stored changes. A root's next
 `refresh-workflow --dry-run`, then `--apply`, changes only the `npx`
 fallback in `workflows/docs-review.md`, which moves to 0.20.4, the package
@@ -30,14 +30,11 @@ blocks don't change.
   configuration ran; every write was refused under a read-only sandbox; and
   the effort a run names reached each turn. A refusal now lists both
   versions. The Claude Code reviewer is still unlisted.
-- **Helpers at fixed paths.** The macOS Keychain helper is
-  `/usr/bin/security` and the sign-in link opens with `/usr/bin/open`; on
-  Linux and other Unix systems, `secret-tool` and `xdg-open` come from
-  `/usr/bin`, then `/bin`. None is looked up through PATH any more, so a
-  program placed earlier on PATH can't run in their place or receive the
-  token. When neither folder holds `secret-tool`, the token goes to the
-  credential file, as it did when the helper was missing; when no opener
-  is found, `login` prints the link to paste. Windows starts no keychain
+- **macOS helpers at fixed paths.** The macOS Keychain helper is
+  `/usr/bin/security` and the sign-in link opens with `/usr/bin/open`,
+  neither looked up through PATH any more, so a program placed earlier on
+  PATH can't run in their place or receive the token. Linux still finds
+  `secret-tool` and `xdg-open` through PATH, and Windows starts no keychain
   helper and opens the link as before.
 - **The readiness check's relative-entry rule names its platform.** As in
   0.20.3: on macOS and Linux, with a relative entry on PATH, `dispatch check`

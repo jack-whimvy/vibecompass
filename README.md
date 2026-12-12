@@ -802,18 +802,16 @@ Hosted commands look for the token in this order:
 1. the environment variable named in `project.yaml` (`VIBECOMPASS_SYNC_TOKEN`
    by default) — a per-shell override for CI and scripts;
 2. the local credential store, keyed by hosted URL + project id: the OS
-   keychain when available (macOS Keychain through `/usr/bin/security`; Linux
-   `secret-tool` from `/usr/bin`, then `/bin`), otherwise
+   keychain when available (macOS Keychain, Linux `secret-tool`), otherwise
    `~/.config/vibecompass/credentials.json` (`0600`; `%APPDATA%\vibecompass`
    on Windows; `VIBECOMPASS_CONFIG_DIR` overrides the location).
 
-The keychain helpers and the program that opens the sign-in link (`open` on
-macOS from `/usr/bin`, `xdg-open` on Linux from `/usr/bin`, then `/bin`) start
-from those fixed system folders and are never looked up through PATH, so a
-program placed earlier on PATH can't run in their place or receive the token.
-When neither folder holds `secret-tool`, the token goes to the file above; when
-no opener is found, `login` prints the link for you to paste. Windows starts
-no keychain helper and opens the link as before.
+On macOS, the keychain helper and the program that opens the sign-in link are
+`/usr/bin/security` and `/usr/bin/open`, never looked up through PATH, so a
+program placed earlier on PATH can't run in their place or receive the token;
+if `/usr/bin/open` can't start, `login` prints the link for you to paste. On
+Linux, `secret-tool` and `xdg-open` are still found through PATH, and Windows
+starts no keychain helper and opens the link as before.
 
 The token value is never written to `project.yaml`, `state/`, or any file in
 your repo. Manage stored tokens with:

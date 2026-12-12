@@ -230,13 +230,14 @@ async function openBrowser(url, environment) {
   const platform = environment.runtime?.platform ?? process.platform;
   const execFileImpl = environment.runtime?.execFile ?? nodeExecFile;
   const folders = environment.runtime?.helperFolders ?? null;
-  // The opener starts from a fixed system folder, never through PATH (REL9);
-  // Windows keeps `cmd /c start`.
+  // On macOS the opener is /usr/bin/open, never found through PATH (REL9);
+  // Linux and other Unix systems keep `xdg-open` by name, and Windows keeps
+  // `cmd /c start`, as in 0.20.3.
   const [file, args] = platform === 'darwin'
     ? [systemHelperPath('open', { platform, folders }), [url]]
     : platform === 'win32'
       ? ['cmd', ['/c', 'start', '', url]]
-      : [systemHelperPath('xdg-open', { platform, folders }), [url]];
+      : ['xdg-open', [url]];
   return new Promise((resolve) => {
     try {
       execFileImpl(file, args, { windowsHide: true }, (error) => resolve(!error));

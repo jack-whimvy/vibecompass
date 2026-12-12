@@ -1067,9 +1067,10 @@ test('S1: a stalled hosted response is aborted by the login deadline', async () 
   }
 });
 
-// REL9 (the finding under SYNC2): the keychain and browser helpers start from
-// fixed system folders, never through PATH, so a program planted earlier on
-// PATH never runs in their place or receives the token.
+// REL9 (the finding under SYNC2): on macOS the keychain and browser helpers
+// start from /usr/bin, never through PATH, so a program planted earlier on
+// PATH never runs in their place or receives the token. Linux keeps 0.20.3's
+// lookup by name (the founder's choice, 2026-12-11: macOS only).
 
 async function writeHelperStandIns(dir, log, { secret = null } = {}) {
   await mkdir(dir, { recursive: true });
@@ -1089,12 +1090,10 @@ async function runLoginWithOpener(tempDir, env, runtime) {
   return { exitCode, output: stdout.join('') };
 }
 
-test('each keychain and browser helper call names an absolute path in a fixed system folder; Windows starts no keychain helper and keeps cmd (REL9)', async () => {
+test('on macOS each keychain and browser helper call names /usr/bin; Linux names secret-tool and xdg-open as 0.20.3 did; Windows starts no keychain helper and keeps cmd (REL9)', async () => {
   assert.equal(systemHelperPath('security', { platform: 'darwin' }), '/usr/bin/security');
   assert.equal(systemHelperPath('open', { platform: 'darwin' }), '/usr/bin/open');
-  for (const name of ['secret-tool', 'xdg-open']) {
-    assert.match(systemHelperPath(name, { platform: 'linux' }), new RegExp(`^/(usr/)?bin/${name}$`));
-  }
+  for (const name of ['secret-tool', 'xdg-open']) assert.equal(systemHelperPath(name, { platform: 'linux' }), null);
   assert.equal(systemHelperPath('open', { platform: 'win32' }), null);
   assert.equal(await detectKeychainBackend({ platform: 'win32', execFile: () => { throw new Error('must not start'); } }), null);
 
@@ -1116,17 +1115,17 @@ test('each keychain and browser helper call names an absolute path in a fixed sy
     await mac.set('acct', 'secret', 'label');
     await mac.remove('acct');
     assert.deepEqual(files.splice(0), ['/usr/bin/security', '/usr/bin/security', '/usr/bin/security']);
-    // Linux: the first fixed folder that holds the helper.
+    // Linux: by name, as in 0.20.3, even when a test gives folders.
     const linux = await detectKeychainBackend({ platform: 'linux', execFile: recorder, helperFolders: [empty, sys] });
     await linux.get('acct');
     await linux.set('acct', 'secret', 'label');
     await linux.remove('acct');
-    assert.deepEqual(files.splice(0), Array(4).fill(path.join(sys, 'secret-tool')));
+    assert.deepEqual(files.splice(0), Array(4).fill('secret-tool'));
     // The openers.
     const env = { VIBECOMPASS_CONFIG_DIR: path.join(tempDir, 'config'), VIBECOMPASS_CREDENTIAL_STORE: 'file' };
     const opened = [];
     const record = (file, args, _options, callback) => { opened.push([file, ...args]); callback(null); };
-    for (const [platform, folders, expected] of [['linux', [empty, sys], path.join(sys, 'xdg-open')], ['win32', null, 'cmd']]) {
+    for (const [platform, folders, expected] of [['darwin', [empty, sys], path.join(sys, 'open')], ['linux', [empty, sys], 'xdg-open'], ['win32', null, 'cmd']]) {
       const dir = path.join(tempDir, `login-${platform}`);
       await mkdir(dir, { recursive: true });
       const { exitCode, output } = await runLoginWithOpener(dir, env, { platform, execFile: record, ...(folders ? { helperFolders: folders } : {}) });
@@ -1140,8 +1139,8 @@ test('each keychain and browser helper call names an absolute path in a fixed sy
 });
 
 // The stand-ins are /bin/sh scripts started for real, so this runs on macOS
-// and Linux only (pass 1, R1.7); Windows starts none of these helpers.
-test('a security, secret-tool, open, or xdg-open placed first on PATH is never started; the fixed folder\'s runs, and a missing helper behaves as missing (REL9)', { skip: process.platform === 'win32' ? 'POSIX shell stand-ins' : false }, async (t) => {
+// and Linux hosts only (pass 1, R1.7); it checks the macOS helpers.
+test('on macOS, a security or open placed first on PATH is never started; the fixed folder\'s runs, and a missing opener prints the link (REL9)', { skip: process.platform === 'win32' ? 'POSIX shell stand-ins' : false }, async (t) => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'vibecompass-helpers-path-'));
   const savedPath = process.env.PATH;
   t.after(async () => {
@@ -1160,35 +1159,28 @@ test('a security, secret-tool, open, or xdg-open placed first on PATH is never s
   // it starts with the default environment.
   process.env.PATH = `${planted}${path.delimiter}${savedPath}`;
 
-  for (const platform of ['darwin', 'linux']) {
-    const backend = await detectKeychainBackend({ platform, helperFolders: [empty, sys] });
-    assert.ok(backend, platform);
-    assert.equal(await backend.get('acct'), 'stored-secret');
-    await backend.set('acct', 'the-token', 'label');
-    await backend.remove('acct');
-  }
+  const backend = await detectKeychainBackend({ platform: 'darwin', helperFolders: [empty, sys] });
+  assert.equal(await backend.get('acct'), 'stored-secret');
+  await backend.set('acct', 'the-token', 'label');
+  await backend.remove('acct');
   const env = { VIBECOMPASS_CONFIG_DIR: path.join(tempDir, 'config'), VIBECOMPASS_CREDENTIAL_STORE: 'file' };
-  for (const platform of ['darwin', 'linux']) {
-    const dir = path.join(tempDir, `login-${platform}`);
-    await mkdir(dir, { recursive: true });
-    const { exitCode, output } = await runLoginWithOpener(dir, env, { platform, helperFolders: [empty, sys] });
-    assert.equal(exitCode, 0, output);
-    assert.match(output, /Opening your browser/);
-  }
+  const loginDir = path.join(tempDir, 'login-darwin');
+  await mkdir(loginDir, { recursive: true });
+  const login = await runLoginWithOpener(loginDir, env, { platform: 'darwin', helperFolders: [empty, sys] });
+  assert.equal(login.exitCode, 0, login.output);
+  assert.match(login.output, /Opening your browser/);
 
   const plantedRuns = await readFile(plantedLog, 'utf8').catch((error) => (error.code === 'ENOENT' ? '' : Promise.reject(error)));
   assert.equal(plantedRuns, '', 'no planted helper ran');
   const sysRuns = (await readFile(sysLog, 'utf8')).trim().split('\n');
-  assert.equal(sysRuns.filter((line) => line.startsWith('security ')).length, 3);
-  assert.equal(sysRuns.filter((line) => line.startsWith('secret-tool ')).length, 4, 'the probe, then get, set, and remove');
-  assert.deepEqual(sysRuns.filter((line) => /^(xdg-)?open /.test(line)), ['open https://hosted.example/device?code=BCDF-2345', 'xdg-open https://hosted.example/device?code=BCDF-2345']);
+  assert.equal(sysRuns.filter((line) => line.startsWith('security ')).length, 3, 'get, set, and remove');
+  assert.deepEqual(sysRuns.filter((line) => /^open /.test(line)), ['open https://hosted.example/device?code=BCDF-2345']);
 
-  // No fixed folder holds the helper: the keyring is unavailable (so the file
-  // store is used) and the link is printed for pasting, as with a missing helper.
-  assert.equal(await detectKeychainBackend({ platform: 'linux', helperFolders: [empty] }), null);
+  // No fixed folder holds the opener: the link is printed for pasting, as
+  // with a missing opener, and the planted one still never runs.
   const dir = path.join(tempDir, 'login-missing');
   await mkdir(dir, { recursive: true });
-  const missing = await runLoginWithOpener(dir, env, { platform: 'linux', helperFolders: [empty] });
+  const missing = await runLoginWithOpener(dir, env, { platform: 'darwin', helperFolders: [empty] });
   assert.equal(missing.exitCode, 0, missing.output);
   assert.match(missing.output, /Could not open a browser automatically; paste the link into any browser\./);
   assert.equal(await readFile(plantedLog, 'utf8').catch(() => ''), '', 'still no planted helper ran');

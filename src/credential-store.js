@@ -34,27 +34,28 @@ export const STORE_BACKENDS = new Set(['auto', 'keychain', 'file']);
 export const TOKEN_PREFIX_LENGTH = 14;
 
 /**
- * The system folders the keychain and browser helpers start from (REL9, the
- * finding under SYNC2): `security` and `open` on macOS, `secret-tool` and
- * `xdg-open` on Linux and other Unix systems, never looked up through PATH.
- * A program planted earlier on PATH would otherwise run in their place and,
- * for the keychain write, receive the token on its stdin. Windows starts no
- * keychain helper, and its browser opener (`cmd /c start`) is unchanged.
+ * The system folder the macOS keychain and browser helpers start from (REL9,
+ * the finding under SYNC2): `security` and `open` are `/usr/bin/security` and
+ * `/usr/bin/open`, never looked up through PATH, since a program planted
+ * earlier on PATH would otherwise run in their place and, for the keychain
+ * write, receive the token on its stdin. Linux still finds `secret-tool` and
+ * `xdg-open` through PATH as before (the founder's choice, 2026-12-11: macOS
+ * only; the Linux fix waits for a Linux run). Windows starts no keychain
+ * helper, and its browser opener (`cmd /c start`) is unchanged.
  */
 export const SYSTEM_HELPER_FOLDERS = Object.freeze({
   darwin: Object.freeze(['/usr/bin']),
-  unix: Object.freeze(['/usr/bin', '/bin']),
 });
 
 /**
- * The absolute path a helper starts from: the first fixed system folder that
+ * The absolute path a macOS helper starts from: the first fixed folder that
  * holds it as an executable file, else the first folder's path, which fails
- * to start as a missing helper does (ENOENT), so a missing keyring falls back
- * to the file store and a missing opener prints the link. `folders` replaces
- * the fixed list in tests only. Null on Windows.
+ * to start as a missing helper does (ENOENT), so a missing opener prints the
+ * link. `folders` replaces the fixed list in tests only. Null on any other
+ * platform, whose callers start the helper by name as before.
  */
 export function systemHelperPath(name, { platform = process.platform, folders = null } = {}) {
-  const list = folders ?? (platform === 'win32' ? null : platform === 'darwin' ? SYSTEM_HELPER_FOLDERS.darwin : SYSTEM_HELPER_FOLDERS.unix);
+  const list = folders ?? SYSTEM_HELPER_FOLDERS[platform] ?? null;
   if (!list || list.length === 0) {
     return null;
   }
@@ -395,7 +396,8 @@ export async function detectKeychainBackend(options = {}) {
     return createMacOsSecurityBackend(execFileImpl, systemHelperPath('security', { platform, folders }));
   }
   if (platform === 'linux') {
-    const backend = createSecretToolBackend(execFileImpl, systemHelperPath('secret-tool', { platform, folders }));
+    // Linux: found through PATH, as in 0.20.3 (macOS only in REL9).
+    const backend = createSecretToolBackend(execFileImpl, 'secret-tool');
     return (await backend.available()) ? backend : null;
   }
   return null;
