@@ -410,8 +410,12 @@ vibecompass review-relay --session auth-flow --reviewer codex --reviewer-model <
   relay checks the answer (exactly one verdict for each finding waiting for the
   reviewer) and writes it as the pass, in the reviewer's two sections only. A
   reviewer runs only on an exact version listed as supported for your platform,
-  each listed once its read-only checks held (on macOS: Codex 0.171.0); an
-  unlisted version stops before launch, and you review by hand as before. The
+  each listed once its read-only checks held (on macOS: Codex 0.171.0 and
+  0.177.3); an unlisted version, even one between two listed ones, stops
+  before launch, and you review by hand as before. A newer Codex is listed
+  only by a package release that ran the checks on it, so update Codex to a
+  listed version, not past it, and name a model its catalog lists (0.177.3
+  lists `gpt-6.3-astra`). The
   refusal names the path of the `codex` that ran, every other `codex` on PATH
   by path (never run, so its version isn't read; check one with its own
   `--version`), and the fix: put the folder of a listed version first on PATH,
@@ -508,10 +512,11 @@ vibecompass dispatch answer --session auth-flow --text "One more pass." --past-c
   when the dispatch can run, and 1 with what's missing. The ask rules and the
   review settings are reported, never required: they're your choice. Run it,
   and give each go, from the project's tooling root, where the dispatch
-  starts the tools: when PATH has a relative entry (an empty one included),
-  which resolves from the folder a command runs in, the check run from
-  another folder looks nothing up and runs nothing, names the tooling root,
-  and isn't ready.
+  starts the tools: on macOS and Linux, when PATH has a relative entry (an
+  empty one included), which resolves from the folder a command runs in, the
+  check run from another folder looks nothing up and runs nothing, names the
+  tooling root, and isn't ready. On Windows, where the dispatch doesn't run,
+  the check looks the tools up as before from any folder.
 - **A go** is your own act on the exact command. The command line carries
   everything it approves: the lane, the mode (`auto` by default, or
   `acceptEdits` or `default`), the reviewer and model, and every word sent to
@@ -797,9 +802,18 @@ Hosted commands look for the token in this order:
 1. the environment variable named in `project.yaml` (`VIBECOMPASS_SYNC_TOKEN`
    by default) — a per-shell override for CI and scripts;
 2. the local credential store, keyed by hosted URL + project id: the OS
-   keychain when available (macOS Keychain, Linux `secret-tool`), otherwise
+   keychain when available (macOS Keychain through `/usr/bin/security`; Linux
+   `secret-tool` from `/usr/bin`, then `/bin`), otherwise
    `~/.config/vibecompass/credentials.json` (`0600`; `%APPDATA%\vibecompass`
    on Windows; `VIBECOMPASS_CONFIG_DIR` overrides the location).
+
+The keychain helpers and the program that opens the sign-in link (`open` on
+macOS from `/usr/bin`, `xdg-open` on Linux from `/usr/bin`, then `/bin`) start
+from those fixed system folders and are never looked up through PATH, so a
+program placed earlier on PATH can't run in their place or receive the token.
+When neither folder holds `secret-tool`, the token goes to the file above; when
+no opener is found, `login` prints the link for you to paste. Windows starts
+no keychain helper and opens the link as before.
 
 The token value is never written to `project.yaml`, `state/`, or any file in
 your repo. Manage stored tokens with:
