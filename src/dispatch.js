@@ -13,12 +13,14 @@ import {
   GO_COMMAND_RULES,
   RELAY_COMMAND_RULES,
   REVIEWER_TOOLS,
+  SUPPORTED_REVIEWER_MODELS,
   SUPPORTED_REVIEWER_VERSIONS,
   TOOL_NAMES,
   answerFrame,
   checkBuilderInit,
   checkDispatchBuilderVersion,
   checkReviewerEffort,
+  checkReviewerModel,
   claudeUsageLimit,
   cliSpelling,
   denialMatchesDenyList,
@@ -414,6 +416,9 @@ export async function runDispatchGo(options, deps = {}) {
     const reviewerGate = await gateReviewerVersion({ tool: reviewer, platform, supported, otherTool: REVIEWER_TOOLS.find((tool) => tool !== reviewer), env });
     reviewerVersion = { ok: Boolean(reviewerGate.version), version: reviewerGate.version };
     if (!reviewerGate.ok) throw new Error(`dispatch ${action} is refused: ${reviewerGate.message} Nothing was recorded or started.`);
+    // The model must be one the installed version was checked with (REL9).
+    const modelGate = checkReviewerModel({ tool: reviewer, platform, version: reviewerGate.version, model: options.reviewerModel ?? null, models: deps.supportedReviewerModels ?? SUPPORTED_REVIEWER_MODELS });
+    if (!modelGate.ok) throw new Error(`dispatch ${action} is refused: ${modelGate.message} Nothing was recorded or started.`);
   }
 
   // An answer that names no level takes the lane start's, as --mode does

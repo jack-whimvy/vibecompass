@@ -83,24 +83,24 @@ async function setup(t, { review = ['check: block'], scenario = {}, laneId = 're
   return { ws, lane, standin, relay, mark, home, signals, wip, handoff };
 }
 
-const codexArgs = ['--reviewer-model', 'gpt-test'];
+const codexArgs = ['--reviewer-model', 'gpt-6.2-astra'];
 
 test('one pass: the relay writes the reviewer\'s answer as the pass and stops clean', async (t) => {
   const s = await setup(t, { scenario: { codex: { version: '0.171.0', reviewTurns: [{ answer: CLEAN_ANSWER, threadId: 'thread-1' }] } } });
   await s.mark(null);
   const result = await s.relay(codexArgs);
   assert.equal(result.code, 0, result.out + result.err);
-  assert.match(result.out, /Review relay on lane relay-lane: one pass; reviewer Codex 0\.171\.0 \(gpt-test\); cap 3, ceiling 3\./);
+  assert.match(result.out, /Review relay on lane relay-lane: one pass; reviewer Codex 0\.171\.0 \(gpt-6.2-astra\); cap 3, ceiling 3\./);
   assert.match(result.out, /Stopped: pass 1 is clean: nothing is open or waiting\./);
   assert.match(result.out, /close the lane in the builder's conversation; the relay never closes/);
   const parsed = parse(await s.wip());
   assert.equal(parsed.passCount, 1);
-  assert.equal(parsed.passes[0].reviewer, 'Codex 0.171.0 (gpt-test requested) via the relay');
+  assert.equal(parsed.passes[0].reviewer, 'Codex 0.171.0 (gpt-6.2-astra requested) via the relay');
   assert.match(parsed.passes[0].scope, /^relay write [0-9a-f]{12}, round [0-9a-f]{12}; the diff and the handoff$/);
   assert.match(readSectionBody(await s.handoff(), REVIEWER_TO_BUILDER_HEADING), /^Relay write [0-9a-f]{12}: pass 1 by Codex 0\.171\.0/);
   const [call] = (await s.standin.calls()).filter((item) => item.kind === 'review');
   assert.deepEqual(call.args.slice(0, 5), ['exec', '-s', 'read-only', '--ignore-user-config', '--ignore-rules']);
-  assert.deepEqual(call.args.slice(call.args.indexOf('-m'), call.args.indexOf('-m') + 4), ['-m', 'gpt-test', '--output-schema', path.join(s.lane.laneDir, 'relay-turns', 'answer-schema.json')]);
+  assert.deepEqual(call.args.slice(call.args.indexOf('-m'), call.args.indexOf('-m') + 4), ['-m', 'gpt-6.2-astra', '--output-schema', path.join(s.lane.laneDir, 'relay-turns', 'answer-schema.json')]);
   assert.ok(call.args.join(' ').includes('--disable hooks --disable apps --disable plugins'));
   assert.ok(call.args.includes('--json') && call.args.includes('-o'));
   assert.ok(call.args.includes('--skip-git-repo-check'), 'the workspace folder (the tooling root) is not a git repository');
@@ -131,19 +131,19 @@ test('a named reviewer effort (D-427): checked against the catalog first, passed
   for (const [extra, expected] of [
     [['--reviewer-model', 'gpt-small', '--reviewer-effort', 'max'], /gpt-small doesn't advertise effort max: it takes low, medium, high, xhigh \(default medium\)\. Nothing was recorded or started\./],
     [['--reviewer', 'claude', '--reviewer-effort', 'high'], /--reviewer-effort is for the Codex reviewer/],
-    [['--reviewer-model', 'gpt-test', '--reviewer-effort', 'x y'], /--reviewer-effort takes one of the levels/],
+    [['--reviewer-model', 'gpt-6.2-astra', '--reviewer-effort', 'x y'], /--reviewer-effort takes one of the levels/],
   ]) {
     const { error } = await attempt(extra);
     assert.match(error?.message ?? '', expected, extra.join(' '));
     assert.equal(existsSync(path.join(s.lane.laneDir, 'relay.json')), false, 'nothing recorded');
     assert.equal((await s.standin.calls()).filter((item) => item.kind === 'review').length, 0, 'no reviewer started');
   }
-  const { result, error } = await attempt(['--reviewer-model', 'gpt-test', '--reviewer-effort', 'xhigh']);
+  const { result, error } = await attempt(['--reviewer-model', 'gpt-6.2-astra', '--reviewer-effort', 'xhigh']);
   assert.equal(error, null, error?.message);
-  assert.match(result.out, /Review relay on lane relay-lane: one pass; reviewer Codex 0\.171\.0 \(gpt-test, effort xhigh\); cap 3, ceiling 3\./);
-  assert.match(result.out, /--reviewer-model gpt-test --reviewer-effort xhigh/, 'each printed relay command carries the level');
+  assert.match(result.out, /Review relay on lane relay-lane: one pass; reviewer Codex 0\.171\.0 \(gpt-6.2-astra, effort xhigh\); cap 3, ceiling 3\./);
+  assert.match(result.out, /--reviewer-model gpt-6.2-astra --reviewer-effort xhigh/, 'each printed relay command carries the level');
   const parsed = parse(await s.wip());
-  assert.equal(parsed.passes[0].reviewer, 'Codex 0.171.0 (gpt-test requested, effort xhigh requested) via the relay');
+  assert.equal(parsed.passes[0].reviewer, 'Codex 0.171.0 (gpt-6.2-astra requested, effort xhigh requested) via the relay');
   const [call] = (await s.standin.calls()).filter((item) => item.kind === 'review');
   // The effort is the last -c, after web search off (REL9 pass 1, R1.1).
   assert.equal(call.args[call.args.lastIndexOf('-c') + 1], 'model_reasoning_effort="xhigh"');
@@ -163,11 +163,11 @@ test('a restarted go keeps the reviewer effort it recorded, for the launch, the 
   const restarted = await s.relay([...codexArgs, '--reviewer-effort', 'medium']);
   assert.match(restarted.out, /Restarting run deadbeef0001's go/);
   assert.match(restarted.out, /The restarted go keeps the reviewer effort it recorded \(xhigh\); --reviewer-effort medium applies to a new go after it stops\./);
-  assert.match(restarted.out, /reviewer Codex 0\.171\.0 \(gpt-test, effort xhigh\)/);
-  assert.match(restarted.out, /--reviewer-model gpt-test --reviewer-effort xhigh/, 'the printed command carries the recorded level');
+  assert.match(restarted.out, /reviewer Codex 0\.171\.0 \(gpt-6.2-astra, effort xhigh\)/);
+  assert.match(restarted.out, /--reviewer-model gpt-6.2-astra --reviewer-effort xhigh/, 'the printed command carries the recorded level');
   const [call] = (await s.standin.calls()).filter((item) => item.kind === 'review');
   assert.equal(call.args[call.args.lastIndexOf('-c') + 1], 'model_reasoning_effort="xhigh"');
-  assert.equal(parse(await s.wip()).passes[0].reviewer, 'Codex 0.171.0 (gpt-test requested, effort xhigh requested) via the relay');
+  assert.equal(parse(await s.wip()).passes[0].reviewer, 'Codex 0.171.0 (gpt-6.2-astra requested, effort xhigh requested) via the relay');
 });
 
 test('a restarted go\'s recorded level is checked against the model the restart names, and one that model lacks starts nothing (pass 2, R1.2)', async (t) => {
@@ -175,7 +175,8 @@ test('a restarted go\'s recorded level is checked against the model the restart 
   await s.mark(null);
   await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.lane.laneId), run: { id: 'deadbeef0002', started_at: new Date().toISOString(), go: { at: new Date().toISOString(), mode: 'one-pass', kind: 'normal', ceiling: 3, pass_count_at_go: 0, conversation: null, reviewer_effort: 'ultra' }, stopped: null }, step: 'running' });
   // gpt-small takes low to xhigh in the stand-in's catalog: no ultra.
-  const refused = await s.relay(['--reviewer-model', 'gpt-small']);
+  // gpt-small is listed with 0.171.0 here only, so the effort check is what refuses (REL9).
+  const refused = await s.relay(['--reviewer-model', 'gpt-small'], { supportedReviewerModels: { codex: { darwin: { '0.171.0': ['gpt-6.2-astra', 'gpt-small'] } } } });
   assert.match(refused.out, /the restarted go keeps the reviewer effort it recorded, ultra, and gpt-small doesn't advertise effort ultra: it takes low, medium, high, xhigh \(default medium\)\. Restart with a --reviewer-model that takes ultra\. Nothing was started\./);
   assert.equal((await s.standin.calls()).filter((item) => item.kind === 'review').length, 0, 'no reviewer started');
   assert.equal(parse(await s.wip()).passCount, 0);
@@ -186,7 +187,7 @@ test('one pass with findings stops for the builder; a second run on the same rou
   await s.mark(null);
   const first = await s.relay(codexArgs);
   assert.equal(first.code, 0);
-  assert.match(first.out, /Pass 1 recorded \(findings\) by Codex 0\.171\.0 \(gpt-test requested\) via the relay:\n- R1\.1 \(P2\) open: the parser accepts a bad time/);
+  assert.match(first.out, /Pass 1 recorded \(findings\) by Codex 0\.171\.0 \(gpt-6.2-astra requested\) via the relay:\n- R1\.1 \(P2\) open: the parser accepts a bad time/);
   assert.match(first.out, /Stopped: pass 1 is recorded\./);
   assert.match(first.out, /type `address review relay-lane` in the builder's window/);
   const second = await s.relay(codexArgs);
@@ -217,6 +218,35 @@ test('a saved reviewer thread resumes only with the tool and the version that cr
   assert.equal(reviewerThreadToResume({ ...saved, launch: 'disable:hooks,apps;config:' }, { tool: 'codex', version: '0.171.0', launch }), null);
   assert.equal(reviewerLaunchId('claude'), null);
   assert.equal(reviewerThreadToResume({ tool: 'claude', version: '2.1.330', thread_id: 'c-1' }, { tool: 'claude', version: '2.1.330', launch: reviewerLaunchId('claude') }), 'c-1');
+});
+
+test('the Codex reviewer starts only with the model its installed version was checked with; the refusal names the listed pairs (REL9 pass 2, R1.1)', async (t) => {
+  const s = await setup(t, { scenario: { codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING }] } } });
+  await s.mark(null);
+  // The package's own lists: 0.171.0 with gpt-6.2-astra, 0.177.3 with gpt-6.3-astra.
+  const both = { codex: { darwin: ['0.171.0', '0.177.3'] }, claude: { darwin: [] } };
+  const wrong = await s.relay(['--reviewer-model', 'gpt-6.3-astra'], { supportedReviewerVersions: both });
+  assert.equal(wrong.code, 1);
+  assert.match(wrong.out, /Codex 0\.171\.0 wasn't checked with gpt-6\.3-astra, so the relay doesn't start it as the reviewer/);
+  assert.match(wrong.out, /Listed on darwin: 0\.171\.0 with gpt-6\.2-astra; 0\.177\.3 with gpt-6\.3-astra\./);
+  assert.equal((await s.standin.calls()).filter((item) => item.kind === 'review').length, 0, 'no reviewer started');
+  const right = await s.relay(['--reviewer-model', 'gpt-6.2-astra'], { supportedReviewerVersions: both });
+  assert.equal(right.code, 0, right.out);
+  assert.equal((await s.standin.calls()).filter((item) => item.kind === 'review').length, 1);
+});
+
+test('the model is checked again before each reviewer turn: Codex updated between passes to a version not listed with the model stops before the reviewer starts (REL9)', async (t) => {
+  const s = await setup(t);
+  await s.standin.setScenario({
+    codex: { version: '0.171.0', reviewTurns: [{ answer: ONE_FINDING, threadId: 'thread-9' }, { answer: CONFIRM_R11 }] },
+    claude: { version: '2.1.318', builderTurns: [{ actions: [...answerR11(s.lane, { mark: false }), { type: 'replace-in-file', path: path.join(s.standin.dir, 'scenario.json'), from: '"version": "0.171.0"', to: '"version": "0.177.3"' }, { type: 'mark-ready' }] }] },
+  });
+  await s.mark();
+  const both = { codex: { darwin: ['0.171.0', '0.177.3'] }, claude: { darwin: [] } };
+  const result = await s.relay([...codexArgs, '--conversation-closed'], { supportedReviewerVersions: both });
+  assert.match(result.out, /Pass 1 recorded \(findings\) by Codex 0\.171\.0/);
+  assert.match(result.out, /Codex 0\.177\.3 wasn't checked with gpt-6\.2-astra/);
+  assert.equal((await s.standin.calls()).filter((item) => item.kind === 'review').length, 1, 'the second reviewer turn never started');
 });
 
 test('the loop: a pass, the builder\'s fixed turn, and a resumed reviewer thread until a clean pass', async (t) => {
@@ -265,7 +295,7 @@ test('the loop: a pass, the builder\'s fixed turn, and a resumed reviewer thread
   assert.ok(parsed.findings.every((finding) => finding.resolved));
   const close = await closeProjectSession({ cwd: s.ws.tempDir, rootDir: s.ws.rootDir, sessionId: s.lane.laneId, ...CLOSE });
   assert.equal(close.review.checkLine, 'passed');
-  assert.match(close.review.passesLine, /2 against a cap of 3; reviewers: Codex 0\.171\.0 \(gpt-test requested\) via the relay/);
+  assert.match(close.review.passesLine, /2 against a cap of 3; reviewers: Codex 0\.171\.0 \(gpt-6.2-astra requested\) via the relay/);
 });
 
 test('the loop asks the owner to confirm the conversation is closed', async (t) => {
@@ -369,7 +399,8 @@ test('reviewer versions: only exact listed versions reach the launch', async (t)
     await writeReviewLog(s.lane, []);
     await s.mark(null);
     const before = (await s.standin.calls()).filter((item) => item.kind === 'review').length;
-    const result = await s.relay(codexArgs, { supportedReviewerVersions: listed });
+    // The model list pairs the test's versions with the test's model (REL9).
+    const result = await s.relay(codexArgs, { supportedReviewerVersions: listed, supportedReviewerModels: { codex: { darwin: { '0.170.0': ['gpt-6.2-astra'], '0.172.0': ['gpt-6.2-astra'] } } } });
     const after = (await s.standin.calls()).filter((item) => item.kind === 'review').length;
     assert.equal(after - before, expected === 0 ? 1 : 0, `version ${version}`);
     if (expected === 1) {
@@ -529,7 +560,7 @@ test('the cap: lowered during a run, raised during a run, and --past-cap', async
   const lowered = await low.relay([...codexArgs, '--conversation-closed']);
   assert.equal(lowered.code, 0, lowered.out);
   assert.match(lowered.out, /Stopped: the lane has run 1 pass against a cap of 1: the next pass runs past the cap\./);
-  assert.match(lowered.out, /run `vibecompass review-relay --root \S+ --session cap-low --reviewer codex --reviewer-model gpt-test --past-cap` for one more pass/);
+  assert.match(lowered.out, /run `vibecompass review-relay --root \S+ --session cap-low --reviewer codex --reviewer-model gpt-6.2-astra --past-cap` for one more pass/);
   assert.match(lowered.out, /- R1\.1 \(P2\) accepted, waiting for the reviewer: the parser accepts a bad time/);
 
   // Raised: cap 1, the builder raises it to 3; the go is used up, and a new run continues.
@@ -539,7 +570,7 @@ test('the cap: lowered during a run, raised during a run, and --past-cap', async
   const raised = await high.relay([...codexArgs, '--conversation-closed']);
   assert.equal(raised.code, 0);
   assert.match(raised.out, /Stopped: this run's go covered 1 passes, and the cap is now 3: the go is used up\./);
-  assert.match(raised.out, /run `vibecompass review-relay --root \S+ --session cap-high --reviewer codex --reviewer-model gpt-test` again: a new run continues up to the current cap/);
+  assert.match(raised.out, /run `vibecompass review-relay --root \S+ --session cap-high --reviewer codex --reviewer-model gpt-6.2-astra` again: a new run continues up to the current cap/);
   const resumed = await high.relay([...codexArgs, '--conversation-closed']);
   assert.match(resumed.out, /Stopped: pass 2 is clean/);
 
@@ -659,7 +690,7 @@ test('a relay that dies during a turn: recovery keeps the lane reserved, sends n
   const release = path.join(s.ws.tempDir, 'turn-release');
   await s.standin.setScenario({ codex: { version: '0.171.0', reviewTurns: [{ answer: CLEAN_ANSWER, startedMarker: started, waitFor: release }, { answer: CLEAN_ANSWER }] } });
   await s.mark(null);
-  const harness = runHarness(s, { reviewerModel: 'gpt-test' });
+  const harness = runHarness(s, { reviewerModel: 'gpt-6.2-astra' });
   while (!existsSync(started)) await new Promise((resolve) => setTimeout(resolve, 50));
   // Kill the relay once it has recorded the turn's process and sent the prompt.
   for (;;) {
@@ -730,7 +761,7 @@ test('--recover finishes a recorded write as complete, superseded, or discarded,
     const s = await setup(t, { laneId: `recover-${scenario}` });
     await s.mark(null);
     const now = await computeCurrentFingerprints({ rootDir: s.ws.rootDir, laneDir: s.lane.laneDir, worktrees: { app: s.lane.worktreeDir }, paths: [], projectRepos: [{ id: 'app' }] });
-    const write = prepareRelayWrite({ wipContent: now.wipContent, handoffContent: now.handoffContent, answer: CLEAN_ANSWER, passNumber: 1, time: '2026-11-21 22:00 -08:00', reviewerLabel: 'Codex 0.171.0 (gpt-test requested) via the relay', roundId: now.roundId, fingerprints: now.fingerprints, laneId: s.lane.laneId });
+    const write = prepareRelayWrite({ wipContent: now.wipContent, handoffContent: now.handoffContent, answer: CLEAN_ANSWER, passNumber: 1, time: '2026-11-21 22:00 -08:00', reviewerLabel: 'Codex 0.171.0 (gpt-6.2-astra requested) via the relay', roundId: now.roundId, fingerprints: now.fingerprints, laneId: s.lane.laneId });
     write.paths = [];
     await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.lane.laneId), run: { id: 'dead', go: { kind: 'normal', ceiling: 3, mode: 'one-pass' }, stopped: null }, step: 'write', write });
     if (scenario === 'superseded') {
@@ -850,7 +881,7 @@ test('a timeout ends a descendant that ignores SIGTERM and outlives its leader b
   const result = await s.relay([...codexArgs, '--reviewer-timeout', '0.01'], { relayKillGraceMs: 300, relayGroupSettleMs: 3000 });
   assert.equal(result.code, 1, result.out);
   assert.match(result.out, /Stopped: the reviewer's turn ran past/);
-  assert.match(result.out, /Choices:\n- run `vibecompass review-relay --root \S+ --session relay-lane --reviewer codex --reviewer-model gpt-test --reviewer-timeout 0\.01` again to repeat the turn, with a longer --reviewer-timeout if it needs one\n- review by hand\n/);
+  assert.match(result.out, /Choices:\n- run `vibecompass review-relay --root \S+ --session relay-lane --reviewer codex --reviewer-model gpt-6.2-astra --reviewer-timeout 0\.01` again to repeat the turn, with a longer --reviewer-timeout if it needs one\n- review by hand\n/);
   assert.doesNotMatch(result.out, /reopen it below/, 'a one-pass stop offers no conversation it doesn\'t print');
   const lingering = Number(await readFile(pidFile, 'utf8'));
   assert.equal(isRunning(lingering), false, 'the descendant is gone when the relay returns');
@@ -997,7 +1028,7 @@ test('recovery that finds a write superseded stops the run before any builder tu
   await s.standin.setScenario({ codex: { version: '0.171.0', reviewTurns: [] }, claude: { version: '2.1.318', builderTurns: [{ actions: answerR11(s.lane) }] } });
   await s.mark();
   const now = await computeCurrentFingerprints({ rootDir: s.ws.rootDir, laneDir: s.lane.laneDir, worktrees: { app: s.lane.worktreeDir }, paths: [], projectRepos: [{ id: 'app' }] });
-  const write = prepareRelayWrite({ wipContent: now.wipContent, handoffContent: now.handoffContent, answer: ONE_FINDING, passNumber: 1, time: '2026-11-21 22:00 -08:00', reviewerLabel: 'Codex 0.171.0 (gpt-test requested) via the relay', roundId: now.roundId, fingerprints: now.fingerprints, laneId: s.lane.laneId });
+  const write = prepareRelayWrite({ wipContent: now.wipContent, handoffContent: now.handoffContent, answer: ONE_FINDING, passNumber: 1, time: '2026-11-21 22:00 -08:00', reviewerLabel: 'Codex 0.171.0 (gpt-6.2-astra requested) via the relay', roundId: now.roundId, fingerprints: now.fingerprints, laneId: s.lane.laneId });
   write.paths = [];
   await saveRelayState(s.lane.laneDir, { ...emptyRelayState(s.lane.laneId), run: { id: 'dead', go: { kind: 'normal', ceiling: 3, mode: 'loop', pass_count_at_go: 0 }, stopped: null }, step: 'write', write, builder: { conversation_id: CONV, mode: 'default' } });
   const wip = await s.wip();
@@ -1382,7 +1413,7 @@ test('the pause command, run as printed, keeps the owner\'s options: the Enter, 
   assert.match(first.out, /Stopped: the owner stopped after pass 1, before the builder's turn\./);
   const printed = /run `(vibecompass review-relay [^`]+)` again to continue/.exec(first.out)?.[1];
   assert.ok(printed, first.out);
-  for (const flag of ['--confirm-each-round', '--fresh-reviewer', '--reviewer-timeout 30', '--builder-timeout 50', '--reviewer-model gpt-test']) {
+  for (const flag of ['--confirm-each-round', '--fresh-reviewer', '--reviewer-timeout 30', '--builder-timeout 50', '--reviewer-model gpt-6.2-astra']) {
     assert.ok(printed.includes(flag), `${flag} in ${printed}`);
   }
   assert.ok(!printed.includes('--conversation-closed'), 'the conversation is confirmed again, since the stop prints the command that reopens it');

@@ -32,6 +32,9 @@ import {
   checkClaudeReviewerStream,
   checkReviewerVersion,
   describeListedReviewers,
+  describeReviewerModels,
+  checkReviewerModel,
+  SUPPORTED_REVIEWER_MODELS,
   claudeAnswer,
   claudeBuilderLaunch,
   claudeReviewerLaunch,
@@ -119,6 +122,26 @@ test('the package lists only versions whose capability checks held', () => {
   assert.ok(Object.isFrozen(SUPPORTED_REVIEWER_VERSIONS));
   // Exactly the versions the real-tool checks passed on, and no other platform.
   assert.deepEqual(JSON.parse(JSON.stringify(SUPPORTED_REVIEWER_VERSIONS)), { codex: { darwin: ['0.171.0', '0.177.3'] }, claude: { darwin: [] } });
+});
+
+test('the shipped model pairs: each listed Codex version starts only with the model its checks ran on, no model is refused, and the refusal names the pairs (REL9 pass 2, R1.1)', () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(SUPPORTED_REVIEWER_MODELS)), { codex: { darwin: { '0.171.0': ['gpt-6.2-astra'], '0.177.3': ['gpt-6.3-astra'] } } });
+  assert.ok(Object.isFrozen(SUPPORTED_REVIEWER_MODELS) && Object.isFrozen(SUPPORTED_REVIEWER_MODELS.codex.darwin['0.177.3']));
+  assert.equal(describeReviewerModels('codex', 'darwin'), '0.171.0 with gpt-6.2-astra; 0.177.3 with gpt-6.3-astra');
+  assert.equal(checkReviewerModel({ tool: 'codex', platform: 'darwin', version: '0.171.0', model: 'gpt-6.2-astra' }).ok, true);
+  assert.equal(checkReviewerModel({ tool: 'codex', platform: 'darwin', version: '0.177.3', model: 'gpt-6.3-astra' }).ok, true);
+  for (const [version, model] of [['0.171.0', 'gpt-6.3-astra'], ['0.177.3', 'gpt-6.2-astra'], ['0.177.3', 'gpt-5.5'], ['0.177.3', 'gpt-5.6-luna'], ['0.174.0', 'gpt-6.3-astra']]) {
+    const refused = checkReviewerModel({ tool: 'codex', platform: 'darwin', version, model });
+    assert.equal(refused.ok, false, `${version} ${model}`);
+    assert.match(refused.message, /Listed on darwin: 0\.171\.0 with gpt-6\.2-astra; 0\.177\.3 with gpt-6\.3-astra\./);
+  }
+  for (const model of [null, undefined, '']) {
+    const none = checkReviewerModel({ tool: 'codex', platform: 'darwin', version: '0.177.3', model });
+    assert.equal(none.ok, false);
+    assert.match(none.message, /names none\. The relay refuses a launch with no model, since Codex's default model can change between versions/);
+  }
+  assert.equal(checkReviewerModel({ tool: 'codex', platform: 'linux', version: '0.171.0', model: 'gpt-6.2-astra' }).ok, false);
+  assert.equal(checkReviewerModel({ tool: 'claude', platform: 'darwin', version: '2.1.330', model: null }).ok, true, 'the Claude Code reviewer has its own gate');
 });
 
 test('the shipped list: Codex 0.171.0 and 0.177.3 pass the gate on macOS, a version between or after is refused naming both, and Claude Code stays unlisted (REL9)', () => {

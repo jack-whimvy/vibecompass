@@ -190,7 +190,7 @@ async function codex() {
     const levels = (list) => list.map((effort) => ({ effort, description: `${effort} reasoning` }));
     const catalog = spec.catalog ?? {
       models: [
-        { slug: 'gpt-test', default_reasoning_level: 'low', supported_reasoning_levels: levels(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']) },
+        { slug: 'gpt-6.2-astra', default_reasoning_level: 'low', supported_reasoning_levels: levels(['low', 'medium', 'high', 'xhigh', 'max', 'ultra']) },
         { slug: 'gpt-small', default_reasoning_level: 'medium', supported_reasoning_levels: levels(['low', 'medium', 'high', 'xhigh']) },
       ],
     };

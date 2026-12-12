@@ -161,7 +161,7 @@ test('a go whose check fails is refused with nothing recorded: a changed prompt,
   assert.match(unreadable.error?.message ?? '', /Claude Code's version couldn't be read/);
   nothing();
   await s.standin.setScenario({ claude: { version: '2.1.330' }, codex: { version: '0.147.0' } });
-  const badReviewer = await s.start(['--reviewer-model', 'gpt-test']);
+  const badReviewer = await s.start(['--reviewer-model', 'gpt-6.2-astra']);
   // D-431 item 2: the refusal names the file that ran.
   assert.match(badReviewer.error?.message ?? '', /Codex 0\.147\.0 at \S+\/standin\/bin\/codex isn't a supported reviewer version/);
   nothing();
@@ -196,7 +196,7 @@ test('go commands refuse inside a dispatched turn and inside a relayed turn, how
   const tries = [
     ['dispatch', 'start', '--root', s.ws.rootDir, '--session', 'other-lane', '--prompt', s.promptPath, '--sha256', digestOf(PROMPT)],
     ['dispatch', 'answer', '--root', s.ws.rootDir, '--session', s.laneId, '--text', 'go'],
-    ['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test'],
+    ['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-6.2-astra'],
   ];
   await s.standin.setScenario({
     codex: { version: '0.171.0' },
@@ -412,7 +412,7 @@ test('a relay turn inside the run whose command outlives its group: the stop and
     codex: { version: '0.171.0', reviewTurns: [{ outsideChild: { pidFile, until }, answer: { read: 'r', verdicts: [], findings: [], summary: 'Clean.' } }] },
     claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId), setHandoff('Ready.'), markReady()] }] },
   });
-  const runId = s.runIdOf(await s.start(['--reviewer-model', 'gpt-test']));
+  const runId = s.runIdOf(await s.start(['--reviewer-model', 'gpt-6.2-astra']));
   const stop = await s.wait(runId);
   const child = Number(await readFile(pidFile, 'utf8'));
   const escapeRe = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -510,7 +510,7 @@ test('the printed ask rules match each go command\'s spellings', async (t) => {
 
 test('a terminal relay go\'s Go: line names the reviewer effort it requested, and one that named none stays as it was (REL6 pass 1, R1.3)', () => {
   const record = {
-    gos: [{ kind: 'lane', at: '2026-12-04T10:00:00.000Z', run_id: 'aaaaaaaaaaaa', ceiling: 5, conversation: 'pm', options: { mode: 'auto', reviewer: 'codex', reviewer_model: 'gpt-test', reviewer_effort: 'xhigh' }, prompt: { sha256: '0'.repeat(64) } }],
+    gos: [{ kind: 'lane', at: '2026-12-04T10:00:00.000Z', run_id: 'aaaaaaaaaaaa', ceiling: 5, conversation: 'pm', options: { mode: 'auto', reviewer: 'codex', reviewer_model: 'gpt-6.2-astra', reviewer_effort: 'xhigh' }, prompt: { sha256: '0'.repeat(64) } }],
   };
   const relayRuns = [
     { id: 'bbbbbbbbbbbb', go: { at: '2026-12-04T10:01:00.000Z', mode: 'loop', kind: 'normal', ceiling: 5, conversation: 'owner', reviewer_effort: 'xhigh' } },
@@ -519,7 +519,7 @@ test('a terminal relay go\'s Go: line names the reviewer effort it requested, an
   ];
   const lines = renderGoLines({ record, relayRuns, formatTime: (date) => date.toISOString() });
   assert.equal(lines.length, 3, 'a relay inside a dispatched run is covered by its run\'s go');
-  assert.match(lines[0], /— lane start, run aaaaaaaaaaaa: mode auto; reviewer codex \(gpt-test, effort xhigh\), ceiling 5; prompt sha256 0{64}; conversation pm$/);
+  assert.match(lines[0], /— lane start, run aaaaaaaaaaaa: mode auto; reviewer codex \(gpt-6.2-astra, effort xhigh\), ceiling 5; prompt sha256 0{64}; conversation pm$/);
   assert.equal(lines[1], 'Go: 2026-12-04T10:01:00.000Z — relay go, run bbbbbbbbbbbb: loop, up to 5 passes; reviewer effort xhigh; conversation owner');
   assert.equal(lines[2], 'Go: 2026-12-04T10:02:00.000Z — relay go, run cccccccccccc: one pass, one pass past the cap; conversation none');
 });
@@ -665,7 +665,7 @@ async function laneToCleanPass(t, { laneId = 'disp-lane', startEnv = {}, extraFi
       { actions: respondR11(s.ws), ...relayBuilder },
     ] },
   });
-  const started = await s.start(['--reviewer', 'codex', '--reviewer-model', 'gpt-test', ...startArgs], { env: { ...s.standin.env, ...startEnv } });
+  const started = await s.start(['--reviewer', 'codex', '--reviewer-model', 'gpt-6.2-astra', ...startArgs], { env: { ...s.standin.env, ...startEnv } });
   const runId = s.runIdOf(started);
   const stop = await s.wait(runId);
   return { s, runId, stop, started };
@@ -676,7 +676,7 @@ async function laneToCleanPass(t, { laneId = 'disp-lane', startEnv = {}, extraFi
 test('a lane start\'s levels reach every turn of its run: the reviewer\'s -c on fresh and resumed passes, the builder\'s --effort on its own and the relayed turn, and the lines that show them', async (t) => {
   const { s, runId, stop, started } = await laneToCleanPass(t, { startArgs: ['--reviewer-effort', 'xhigh', '--builder-effort', 'low'] });
   assert.equal(stop.code, 0, stop.out);
-  assert.match(started.out, new RegExp(`Dispatched run ${runId} on lane disp-lane: lane start, mode auto, reviewer Codex \\(gpt-test, effort xhigh\\), ceiling 3, builder effort low, prompt sha256 `));
+  assert.match(started.out, new RegExp(`Dispatched run ${runId} on lane disp-lane: lane start, mode auto, reviewer Codex \\(gpt-6.2-astra, effort xhigh\\), ceiling 3, builder effort low, prompt sha256 `));
   const calls = await s.standin.calls();
   const catalogAt = calls.findIndex((call) => call.kind === 'catalog');
   assert.ok(catalogAt >= 0 && catalogAt < calls.findIndex((call) => call.kind === 'builder'), 'the catalog was read before the first turn');
@@ -698,7 +698,7 @@ test('a lane start\'s levels reach every turn of its run: the reviewer\'s -c on 
   assert.equal(record.builder_effort, 'low');
   assert.deepEqual([record.gos[0].options.reviewer_effort, record.gos[0].options.builder_effort], ['xhigh', 'low']);
   const wip = await readFile(path.join(s.lane.laneDir, 'wip.md'), 'utf8');
-  assert.match(wip, /- pass 1 \| [^|]+ \| Codex 0\.171\.0 \(gpt-test requested, effort xhigh requested\) via the relay \| relay write /);
+  assert.match(wip, /- pass 1 \| [^|]+ \| Codex 0\.171\.0 \(gpt-6.2-astra requested, effort xhigh requested\) via the relay \| relay write /);
   const relay = JSON.parse(await readFile(path.join(s.lane.laneDir, 'relay.json'), 'utf8'));
   assert.equal(relay.run.go.reviewer_effort, 'xhigh');
 
@@ -716,10 +716,10 @@ test('a lane start\'s levels reach every turn of its run: the reviewer\'s -c on 
   assert.deepEqual(later.map((call) => call.args[call.args.indexOf('--effort') + 1]), ['low', 'high', 'low']);
   const note = await readFile(path.join(s.ws.rootDir, /its note is (\S+)\./.exec(closeStop.out)[1]), 'utf8');
   const goLines = note.split('\n').filter((line) => line.startsWith('- Go: '));
-  assert.match(goLines[0], /— lane start, run [0-9a-f]{12}: mode auto; reviewer codex \(gpt-test, effort xhigh\), ceiling 3; builder effort low; prompt sha256 /);
+  assert.match(goLines[0], /— lane start, run [0-9a-f]{12}: mode auto; reviewer codex \(gpt-6.2-astra, effort xhigh\), ceiling 3; builder effort low; prompt sha256 /);
   assert.match(goLines[2], /— answer, run [0-9a-f]{12}: mode auto; builder effort high; text sha256 /);
   assert.match(goLines[3], /— close go, run [0-9a-f]{12}: mode auto; builder effort low; text sha256 /);
-  assert.match(note, /reviewers: Codex 0\.171\.0 \(gpt-test requested, effort xhigh requested\) via the relay/);
+  assert.match(note, /reviewers: Codex 0\.171\.0 \(gpt-6.2-astra requested, effort xhigh requested\) via the relay/);
 });
 
 test('a go whose level fails its check is refused with nothing recorded or started', async (t) => {
@@ -733,25 +733,35 @@ test('a go whose level fails its check is refused with nothing recorded or start
     [['--reviewer-model', 'gpt-unlisted', '--reviewer-effort', 'high'], /gpt-unlisted isn't in this Codex version's bundled model catalog/],
     [['--reviewer', 'claude', '--reviewer-effort', 'high'], /refused/],
   ];
+  // The test's models are listed with 0.171.0 here, so the effort check is what refuses (REL9).
+  const models = { codex: { darwin: { '0.171.0': ['gpt-6.2-astra', 'gpt-small', 'gpt-unlisted'] } } };
   for (const [extra, expected] of cases) {
-    const result = await s.start(extra);
+    const result = await s.start(extra, { runtime: { supportedReviewerModels: models } });
     assert.match(result.error?.message ?? '', expected, extra.join(' '));
     nothing();
   }
   await s.standin.setScenario({ claude: { version: '2.1.330' }, codex: { version: '0.171.0', catalogExit: 2 } });
-  const unreadable = await s.start(['--reviewer-model', 'gpt-test', '--reviewer-effort', 'high']);
+  const unreadable = await s.start(['--reviewer-model', 'gpt-6.2-astra', '--reviewer-effort', 'high']);
   assert.match(unreadable.error?.message ?? '', /Codex's bundled model catalog couldn't be read \(`codex debug models --bundled`: exit 2: catalog unavailable\)/);
   nothing();
   assert.equal((await s.standin.calls()).filter((call) => call.kind === 'builder').length, 0, 'no turn ran');
 });
 
+test('a go naming a model its installed Codex wasn\'t checked with is refused, naming the listed pairs, with nothing recorded or started (REL9 pass 2, R1.1)', async (t) => {
+  const s = await setup(t);
+  const result = await s.start(['--reviewer-model', 'gpt-6.3-astra']);
+  assert.match(result.error?.message ?? '', /dispatch start is refused: Codex 0\.171\.0 wasn't checked with gpt-6\.3-astra, so the relay doesn't start it as the reviewer: .*Listed on darwin: 0\.171\.0 with gpt-6\.2-astra; 0\.177\.3 with gpt-6\.3-astra\..* Nothing was recorded or started\./);
+  assert.equal(existsSync(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId)), false, 'nothing recorded');
+  assert.equal((await s.standin.calls()).filter((call) => call.kind === 'builder' || call.kind === 'review').length, 0, 'no turn ran');
+});
+
 test('an answer whose reviewer model doesn\'t take the lane start\'s level is refused before it is recorded', async (t) => {
   const s = await setup(t);
   await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ hooksBefore: 1, actions: [startLane(s.ws, s.laneId)], lastText: 'Which file?' }] } });
-  const first = s.runIdOf(await s.start(['--reviewer-model', 'gpt-test', '--reviewer-effort', 'max']));
+  const first = s.runIdOf(await s.start(['--reviewer-model', 'gpt-6.2-astra', '--reviewer-effort', 'max']));
   assert.equal((await s.wait(first)).code, 0);
   const before = await s.record();
-  const refused = await s.answer('This one.', ['--reviewer-model', 'gpt-small']);
+  const refused = await s.answer('This one.', ['--reviewer-model', 'gpt-small'], { runtime: { supportedReviewerModels: { codex: { darwin: { '0.171.0': ['gpt-6.2-astra', 'gpt-small'] } } } } });
   assert.match(refused.error?.message ?? '', /dispatch answer is refused: gpt-small doesn't advertise effort max: .* The level is the lane start's; name another with --reviewer-effort\. Nothing was recorded or started\./);
   assert.deepEqual((await s.record()).gos.length, before.gos.length, 'nothing recorded');
 });
@@ -759,9 +769,9 @@ test('an answer whose reviewer model doesn\'t take the lane start\'s level is re
 test('an answer whose record changes between the levels\' check and its admission is refused, recording nothing (pass 1, R1.3)', async (t) => {
   const s = await setup(t);
   await s.standin.setScenario({ codex: { version: '0.171.0' }, claude: { version: '2.1.330', builderTurns: [{ hooksBefore: 1, actions: [startLane(s.ws, s.laneId)], lastText: 'Which file?' }] } });
-  const first = s.runIdOf(await s.start(['--reviewer-model', 'gpt-test', '--reviewer-effort', 'max', '--builder-effort', 'high']));
+  const first = s.runIdOf(await s.start(['--reviewer-model', 'gpt-6.2-astra', '--reviewer-effort', 'max', '--builder-effort', 'high']));
   assert.equal((await s.wait(first)).code, 0);
-  const catalog = { ok: true, error: null, models: [{ slug: 'gpt-test', defaultLevel: 'low', levels: ['low', 'medium', 'max'] }] };
+  const catalog = { ok: true, error: null, models: [{ slug: 'gpt-6.2-astra', defaultLevel: 'low', levels: ['low', 'medium', 'max'] }] };
   for (const [label, change] of [
     ['the lane start\'s level', (record) => ({ ...record, reviewer_effort: 'medium' })],
     ['the builder level', (record) => ({ ...record, builder_effort: 'low' })],
@@ -771,7 +781,7 @@ test('an answer whose record changes between the levels\' check and its admissio
     const capture = captureIo();
     // The catalog read comes after the levels were taken from the record and
     // before admission; the record changes on disk in between.
-    const go = runDispatchGo({ action: 'answer', rootDir: s.ws.rootDir, sessionId: s.laneId, text: 'This one.', reviewer: 'codex', reviewerModel: 'gpt-test' }, {
+    const go = runDispatchGo({ action: 'answer', rootDir: s.ws.rootDir, sessionId: s.laneId, text: 'This one.', reviewer: 'codex', reviewerModel: 'gpt-6.2-astra' }, {
       io: capture.io,
       env: s.standin.env,
       platform: 'darwin',
@@ -829,9 +839,9 @@ test('a clean lane through a close go\'s turn: close-session passes, the note ho
   const note = await readFile(path.join(s.ws.rootDir, /its note is (\S+)\./.exec(stop.out)[1]), 'utf8');
   const goLines = note.split('\n').filter((line) => line.startsWith('- Go: '));
   assert.equal(goLines.length, 2, note);
-  assert.match(goLines[0], new RegExp(`^- Go: \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d [+-]\\d\\d:\\d\\d — lane start, run ${runId}: mode auto; reviewer codex \\(gpt-test\\), ceiling 3; prompt sha256 ${digestOf(PROMPT)}; conversation ${PM_CONVERSATION}$`));
+  assert.match(goLines[0], new RegExp(`^- Go: \\d{4}-\\d\\d-\\d\\d \\d\\d:\\d\\d [+-]\\d\\d:\\d\\d — lane start, run ${runId}: mode auto; reviewer codex \\(gpt-6.2-astra\\), ceiling 3; prompt sha256 ${digestOf(PROMPT)}; conversation ${PM_CONVERSATION}$`));
   assert.match(goLines[1], new RegExp(`— close go, run ${closeRun}: mode auto; text sha256 [0-9a-f]{64}; conversation ${PM_B}$`));
-  assert.match(note, /- Passes: 2 against a cap of 3; reviewers: Codex 0\.171\.0 \(gpt-test requested\) via the relay\n- Go: /);
+  assert.match(note, /- Passes: 2 against a cap of 3; reviewers: Codex 0\.171\.0 \(gpt-6.2-astra requested\) via the relay\n- Go: /);
   assert.equal(existsSync(s.lane.laneDir), false, 'the lane folder is gone');
   assert.equal(existsSync(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId, 'lock.json')), false, 'the run let its lock go');
   assert.equal((await readRunHistory(s.ws.rootDir, closeRun))[0].note, /its note is (\S+)\./.exec(stop.out)[1]);
@@ -885,9 +895,9 @@ test('a terminal relay and a second dispatch, started between a builder turn and
     codex: { version: '0.171.0', reviewTurns: [{ waitFor: release, answer: { read: 'r', verdicts: [], findings: [], summary: 'Clean.' } }] },
     claude: { version: '2.1.330', builderTurns: [{ actions: [startLane(s.ws, s.laneId), setHandoff('Ready.'), markReady()] }] },
   });
-  const runId = s.runIdOf(await s.start(['--reviewer-model', 'gpt-test']));
+  const runId = s.runIdOf(await s.start(['--reviewer-model', 'gpt-6.2-astra']));
   for (let index = 0; index < 200 && !(await s.standin.calls()).some((call) => call.kind === 'review'); index += 1) await new Promise((resolve) => setTimeout(resolve, 50));
-  const relay = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--one-pass']);
+  const relay = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-6.2-astra', '--one-pass']);
   assert.match(relay.error?.message ?? '', new RegExp(`Lane disp-lane is held by a live dispatched run \\(run ${runId}, process \\d+\\); the relay refuses while it runs`));
   const second = await s.answer('Me too.');
   assert.match(second.error?.message ?? '', new RegExp(`a dispatched run is live on lane disp-lane \\(run ${runId}\\)`));
@@ -918,7 +928,7 @@ test('a relay turn\'s refusal the deny list doesn\'t cover is reported when the 
   // A terminal relay run adds its own run, with the go's conversation field.
   await s.standin.setScenario({ codex: { version: '0.171.0', reviewTurns: [{ answer: { read: 'r', verdicts: [], findings: [], summary: 'Clean.' } }] }, claude: { version: '2.1.330' } });
   await s.cli(['ready-for-review', '--root', s.ws.rootDir, '--session', s.laneId, '--path', 'app:src/index.js']);
-  const terminal = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--one-pass'], { env: { ...s.standin.env, CLAUDE_CODE_SESSION_ID: PM_B } });
+  const terminal = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-6.2-astra', '--one-pass'], { env: { ...s.standin.env, CLAUDE_CODE_SESSION_ID: PM_B } });
   assert.equal(terminal.code, 0, terminal.out + (terminal.error?.message ?? ''));
   const after = JSON.parse(await readFile(path.join(s.lane.laneDir, 'relay.json'), 'utf8'));
   assert.equal(after.runs.length, 2);
@@ -1024,7 +1034,7 @@ test('a relayed builder turn that outlives the run keeps the lane and conversati
       { lastText: 'Which test should I add next?' },
     ] },
   });
-  const runId = s.runIdOf(await s.start(['--reviewer-model', 'gpt-test']));
+  const runId = s.runIdOf(await s.start(['--reviewer-model', 'gpt-6.2-astra']));
   const relayPath = path.join(s.lane.laneDir, 'relay.json');
   let relay = null;
   for (let index = 0; index < 300; index += 1) {
@@ -1119,9 +1129,9 @@ test('a terminal relay, in one pass or a loop, refuses a lane whose dispatched r
   process.kill(record.runs.at(-1).runner.pid, 'SIGKILL');
   await new Promise((resolve) => setTimeout(resolve, 300));
   const refusal = new RegExp(`Lane disp-lane's dispatched run ${runId} stopped without recording its end, so its turn may still be using the lane and its conversation; the relay refuses until that run is settled\\. Run \`.+ dispatch recover --root .+ --session disp-lane\`, which also settles the relay inside that run\\.`);
-  const onePass = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--one-pass']);
+  const onePass = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-6.2-astra', '--one-pass']);
   assert.match(onePass.error?.message ?? '', refusal);
-  const loop = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--conversation-closed']);
+  const loop = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-6.2-astra', '--conversation-closed']);
   assert.match(loop.error?.message ?? '', refusal);
   const recoverOnly = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--recover']);
   assert.match(recoverOnly.error?.message ?? '', refusal);
@@ -1139,7 +1149,7 @@ test('a terminal relay, in one pass or a loop, refuses a lane whose dispatched r
   const settled = await s.cli(['dispatch', 'recover', '--root', s.ws.rootDir, '--session', s.laneId]);
   assert.equal(settled.code, 0, settled.out);
   assert.match(settled.out, new RegExp(`Run ${runId} on lane disp-lane stopped: the run's process stopped during its answer turn`));
-  const relayed = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--one-pass']);
+  const relayed = await s.cli(['review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-6.2-astra', '--one-pass']);
   assert.equal(relayed.error, null, relayed.error?.message);
   assert.match(relayed.out, /Took over lane disp-lane's relay lock from run [0-9a-f]{12}, whose process is gone\./);
   assert.match(relayed.out, /Pass 1 recorded \(no findings\)/);
@@ -1274,7 +1284,7 @@ test('a go refuses a lane where a terminal one-pass relay died with its reviewer
   await s.wait(s.runIdOf(await s.start()));
   // A relay in a terminal, in its own process, so it can die mid-review.
   const { spawn } = await import('node:child_process');
-  const relayProcess = spawn(process.execPath, [CLI_PATH, 'review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-test', '--one-pass'], { env: s.standin.env, cwd: s.ws.tempDir, stdio: 'ignore' });
+  const relayProcess = spawn(process.execPath, [CLI_PATH, 'review-relay', '--root', s.ws.rootDir, '--session', s.laneId, '--reviewer-model', 'gpt-6.2-astra', '--one-pass'], { env: s.standin.env, cwd: s.ws.tempDir, stdio: 'ignore' });
   t.after(() => { try { relayProcess.kill('SIGKILL'); } catch {} });
   const relayPath = path.join(s.lane.laneDir, 'relay.json');
   let relay = null;
@@ -1587,8 +1597,8 @@ test('the wait exits 1 only when it has no recorded stop to print: a run whose p
 
 const CAP_OF_ONE = ['check: block', 'round_cap: 1'];
 const CONFIRM_R11_AND_A_NIT = { read: 'response 1 and the fix', verdicts: [{ id: 'R1.1', status: 'confirmed', severity: 'P2', reason: 'fixed', evidence: [] }], findings: [{ severity: 'P3', finding: 'the comment above the answer is stale', evidence: ['src/index.js:1'] }], summary: 'One nit.' };
-const PAST_CAP_ARGS = ['--past-cap', '--reviewer', 'codex', '--reviewer-model', 'gpt-test'];
-const PAST_CAP_GO = /^- one more pass past the cap, in one go: `.+ dispatch answer --root .+ --session disp-lane --text '<your answer>' --past-cap --reviewer codex --reviewer-model gpt-test`$/m;
+const PAST_CAP_ARGS = ['--past-cap', '--reviewer', 'codex', '--reviewer-model', 'gpt-6.2-astra'];
+const PAST_CAP_GO = /^- one more pass past the cap, in one go: `.+ dispatch answer --root .+ --session disp-lane --text '<your answer>' --past-cap --reviewer codex --reviewer-model gpt-6.2-astra`$/m;
 
 function choicesOf(text) {
   return text.slice(text.indexOf('Choices:')).split('\n').filter((line) => line.startsWith('- '));
@@ -1624,7 +1634,7 @@ async function laneAtCapOfOne(t, { relayed, later = () => [], reviews = [] }) {
       ...later(s.ws),
     ] },
   });
-  const runId = s.runIdOf(await s.start(['--reviewer', 'codex', '--reviewer-model', 'gpt-test']));
+  const runId = s.runIdOf(await s.start(['--reviewer', 'codex', '--reviewer-model', 'gpt-6.2-astra']));
   const stop = await s.wait(runId);
   return { s, runId, stop };
 }
@@ -1657,14 +1667,14 @@ test('a builder\'s stop at the cap prints the go for one pass past it; that go\'
   // The same go again, and this turn marks: one pass past the cap.
   const given = await s.answer('One more pass past the cap.', PAST_CAP_ARGS, { env: { ...s.standin.env, CLAUDE_CODE_SESSION_ID: PM_CONVERSATION } });
   const pastRun = s.runIdOf(given);
-  assert.match(given.out, new RegExp(`^Dispatched run ${pastRun} on lane disp-lane: answer, mode auto, reviewer Codex \\(gpt-test\\), one pass past the cap, text sha256 [0-9a-f]{64}, from conversation ${PM_CONVERSATION}\\.$`, 'm'));
+  assert.match(given.out, new RegExp(`^Dispatched run ${pastRun} on lane disp-lane: answer, mode auto, reviewer Codex \\(gpt-6.2-astra\\), one pass past the cap, text sha256 [0-9a-f]{64}, from conversation ${PM_CONVERSATION}\\.$`, 'm'));
   const pastStop = await s.wait(pastRun);
   assert.equal(pastStop.code, 0, pastStop.out);
   assert.match(pastStop.out, /stopped: the relay stopped: the lane has run 2 passes against a cap of 1: the next pass runs past the cap\./);
   // The cap stop after a mark: the go first, then the relay's own command, which works there because a mark waits.
   const capChoices = choicesOf(pastStop.out);
   assert.match(capChoices[0], PAST_CAP_GO);
-  assert.match(capChoices[1], /^- or run the relay yourself for that pass, in your own terminal until it ends: `.+ review-relay --root .+ --session disp-lane --reviewer codex --reviewer-model gpt-test --builder-mode auto --conversation-closed --past-cap`$/);
+  assert.match(capChoices[1], /^- or run the relay yourself for that pass, in your own terminal until it ends: `.+ review-relay --root .+ --session disp-lane --reviewer codex --reviewer-model gpt-6.2-astra --builder-mode auto --conversation-closed --past-cap`$/);
   assert.match(capChoices[2], /^- defer findings: /);
   assert.equal(capChoices[3], '- leave the lane open');
 
@@ -1679,7 +1689,7 @@ test('a builder\'s stop at the cap prints the go for one pass past it; that go\'
 
   // The pass, and the owner line the relay writes in the same write, in its own --past-cap words.
   const wip = await readFile(path.join(s.lane.laneDir, 'wip.md'), 'utf8');
-  const written = /^- owner \| .+ \| the owner \| another round \| the owner ran the relay for one pass past the cap \(relay write ([0-9a-f]{12})\)\n- pass 2 \| .+ \| Codex 0\.171\.0 \(gpt-test requested\) via the relay \| relay write ([0-9a-f]{12}), round [0-9a-f]{12}; /m.exec(wip);
+  const written = /^- owner \| .+ \| the owner \| another round \| the owner ran the relay for one pass past the cap \(relay write ([0-9a-f]{12})\)\n- pass 2 \| .+ \| Codex 0\.171\.0 \(gpt-6.2-astra requested\) via the relay \| relay write ([0-9a-f]{12}), round [0-9a-f]{12}; /m.exec(wip);
   assert.ok(written, wip);
   assert.equal(written[1], written[2], 'the owner line names the pass\'s own write');
   assert.equal(wip.split('\n').filter((line) => line.startsWith('- owner |')).length, 1);
@@ -1698,8 +1708,8 @@ test('a builder\'s stop at the cap prints the go for one pass past it; that go\'
   assert.equal(relay.run.go.ceiling, 2);
   assert.equal(relay.run.go.dispatch_run, pastRun);
   const goLines = renderGoLines({ record, formatTime: () => 'T' });
-  assert.match(goLines.at(-1), new RegExp(`^Go: T — answer, run ${pastRun}: mode auto; reviewer codex \\(gpt-test\\), one pass past the cap; text sha256 [0-9a-f]{64}; conversation ${PM_CONVERSATION}$`));
-  assert.match(goLines[0], /^Go: T — lane start, run [0-9a-f]{12}: mode auto; reviewer codex \(gpt-test\), ceiling 1; /);
+  assert.match(goLines.at(-1), new RegExp(`^Go: T — answer, run ${pastRun}: mode auto; reviewer codex \\(gpt-6.2-astra\\), one pass past the cap; text sha256 [0-9a-f]{64}; conversation ${PM_CONVERSATION}$`));
+  assert.match(goLines[0], /^Go: T — lane start, run [0-9a-f]{12}: mode auto; reviewer codex \(gpt-6.2-astra\), ceiling 1; /);
   const check = await s.cli(['review-check', '--root', s.ws.rootDir, '--session', s.laneId]);
   assert.match(check.out, /2 against a cap of 1, 1 past it/);
 });
@@ -1721,7 +1731,7 @@ test('the cap stop after a mark: an ordinary answer with a reviewer still stops 
   const waiting = await readMark();
 
   // An ordinary answer with a reviewer: its turn marks again, and the relay stops at the cap as before, with no pass.
-  const ordinary = await s.wait(s.runIdOf(await s.answer('Go on.', ['--reviewer', 'codex', '--reviewer-model', 'gpt-test'])));
+  const ordinary = await s.wait(s.runIdOf(await s.answer('Go on.', ['--reviewer', 'codex', '--reviewer-model', 'gpt-6.2-astra'])));
   assert.match(ordinary.out, /stopped: the relay stopped: the lane has run 1 pass against a cap of 1: the next pass runs past the cap\./);
   assert.equal(await reviewCalls(s), 1, 'an ordinary go runs no pass past the cap');
   assert.equal((await s.record()).gos.at(-1).ceiling, 1);
@@ -1860,9 +1870,9 @@ test('a cap stop reads the lane as it is: with nothing waiting for the reviewer 
       { actions: [{ type: 'write-file', path: path.join(s.ws.appDir, 'src', 'index.js'), content: 'export const answer = 44;\n' }, markReady()], lastText: 'Marked more work.' },
     ] },
   });
-  const clean = await s.wait(s.runIdOf(await s.start(['--reviewer', 'codex', '--reviewer-model', 'gpt-test'])));
+  const clean = await s.wait(s.runIdOf(await s.start(['--reviewer', 'codex', '--reviewer-model', 'gpt-6.2-astra'])));
   assert.match(clean.out, /pass 1 is clean/);
-  const stop = await s.wait(s.runIdOf(await s.answer('Add the rest.', ['--reviewer', 'codex', '--reviewer-model', 'gpt-test'])));
+  const stop = await s.wait(s.runIdOf(await s.answer('Add the rest.', ['--reviewer', 'codex', '--reviewer-model', 'gpt-6.2-astra'])));
   assert.match(stop.out, /stopped: the relay stopped: the lane has run 1 pass against a cap of 1: the next pass runs past the cap\./);
   const choices = choicesOf(stop.out);
   assert.match(choices[0], /^- one more pass past the cap: `.+ review-relay --root .+ --past-cap`$/, 'as before the go existed');

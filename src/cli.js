@@ -292,6 +292,7 @@ export async function runCli(argv, io = createDefaultIo(), runtime = {}) {
       platform: runtime.platform,
       table: runtime.relayProcessTable,
       supportedReviewerVersions: runtime.supportedReviewerVersions,
+      supportedReviewerModels: runtime.supportedReviewerModels,
       userInfo: runtime.userInfo,
       signals: runtime.signals,
       // Test seams for the relay's own timing and failure paths.
@@ -326,6 +327,7 @@ export async function runCli(argv, io = createDefaultIo(), runtime = {}) {
       platform: runtime.platform,
       table: runtime.relayProcessTable,
       supportedReviewerVersions: runtime.supportedReviewerVersions,
+      supportedReviewerModels: runtime.supportedReviewerModels,
       userInfo: runtime.userInfo,
       pollMs: runtime.dispatchPollMs,
       // A test seam for the recovery's serialization.

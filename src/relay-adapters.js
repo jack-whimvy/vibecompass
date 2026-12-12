@@ -31,6 +31,48 @@ export const SUPPORTED_REVIEWER_VERSIONS = Object.freeze({
   claude: Object.freeze({ darwin: Object.freeze([]) }),
 });
 
+/**
+ * The models each listed Codex version was checked with (REL9 pass 2, R1.1;
+ * the founder's choice, 2026-12-12). A model's catalog entry decides the
+ * reviewer's tools (code mode, the sub-agent version, the experimental
+ * tools), so the checks hold only for the (version, model) pair they ran on:
+ * the relay refuses any other model, and a launch that names none, before the
+ * reviewer starts, since Codex's default model can change between versions.
+ */
+export const SUPPORTED_REVIEWER_MODELS = Object.freeze({
+  codex: Object.freeze({
+    darwin: Object.freeze({
+      '0.171.0': Object.freeze(['gpt-6.2-astra']),
+      '0.177.3': Object.freeze(['gpt-6.3-astra']),
+    }),
+  }),
+});
+
+/** The listed (version, model) pairs on a platform, as words: "0.171.0 with gpt-6.2-astra; 0.177.3 with gpt-6.3-astra". */
+export function describeReviewerModels(tool, platform, models = SUPPORTED_REVIEWER_MODELS) {
+  const pairs = Object.entries(models?.[tool]?.[platform] ?? {}).flatMap(([version, list]) => list.map((model) => `${version} with ${model}`));
+  return pairs.length > 0 ? pairs.join('; ') : 'none';
+}
+
+/**
+ * The reviewer model's gate: for Codex, the model must be one its checked
+ * version is listed with; no model, or another, is refused, naming the
+ * listed pairs. The Claude Code reviewer has no listed version, so its own
+ * gate refuses it first.
+ */
+export function checkReviewerModel({ tool, platform, version, model, models = SUPPORTED_REVIEWER_MODELS }) {
+  if (tool !== 'codex') return { ok: true, message: null };
+  const listed = models?.[tool]?.[platform]?.[version] ?? [];
+  const pairs = describeReviewerModels(tool, platform, models);
+  if (!model) {
+    return { ok: false, message: `The Codex reviewer needs a model its version was checked with, and this launch names none. The relay refuses a launch with no model, since Codex's default model can change between versions. Listed on ${platform}: ${pairs}.` };
+  }
+  if (!listed.includes(model)) {
+    return { ok: false, message: `Codex ${version} wasn't checked with ${model}, so the relay doesn't start it as the reviewer: a model's own settings decide the reviewer's tools. Listed on ${platform}: ${pairs}. Name the model listed with the installed version, or install the version listed with this model.` };
+  }
+  return { ok: true, message: null };
+}
+
 // The builder: Claude Code from the oldest checked version on; newer runs, and
 // the relay prints the newest version checked. A relay run in a terminal keeps
 // this launch and this minimum (D-425 item 12).

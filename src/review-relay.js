@@ -5,6 +5,7 @@ import path from 'node:path';
 import { GROUP_SETTLE_MS, KILL_GRACE_MS, formatMinutes, runTurn } from './relay-turn.js';
 import {
   REVIEWER_TOOLS,
+  SUPPORTED_REVIEWER_MODELS,
   SUPPORTED_REVIEWER_VERSIONS,
   TOOL_NAMES,
   builderPrompt,
@@ -16,6 +17,7 @@ import {
   checkDispatchBuilderVersion,
   denialMatchesDenyList,
   checkReviewerEffort,
+  checkReviewerModel,
   gateReviewerVersion,
   claudeAnswer,
   cliSpelling,
@@ -314,6 +316,7 @@ export async function runReviewRelay(options = {}, deps = {}) {
   const platform = deps.platform ?? process.platform;
   const table = deps.table ?? createProcessTable();
   const supported = deps.supportedReviewerVersions ?? SUPPORTED_REVIEWER_VERSIONS;
+  const supportedModels = deps.supportedReviewerModels ?? SUPPORTED_REVIEWER_MODELS;
   const out = (line = '') => io.stdout.write(`${line}\n`);
   // A dispatched run's loop (D-425 items 8 and 11): it runs in the run's own
   // process as the holder of the locks the run took, with the go standing for
@@ -485,6 +488,9 @@ export async function runReviewRelay(options = {}, deps = {}) {
     if (!reviewerGate.ok) {
       throw new RelayStop('unsupported', reviewerGate.message);
     }
+    // The model must be one the installed version was checked with (REL9).
+    const modelGate = checkReviewerModel({ tool: reviewerTool, platform, version: reviewerGate.version, model: options.reviewerModel ?? null, models: supportedModels });
+    if (!modelGate.ok) throw new RelayStop('unsupported', modelGate.message);
     const reviewerVersion = { version: reviewerGate.version };
     let builderVersion = null;
     if (dispatch && conversationId !== dispatch.conversationId) {
@@ -597,7 +603,7 @@ export async function runReviewRelay(options = {}, deps = {}) {
       options, deps, io, env, out, table, active, save, getState: () => state,
       rootDir, laneDir, laneId, worktrees, projectRepos, toolingRoot, relayCwd, turnDir, runId, token,
       reviewerTool, reviewerVersion: reviewerVersion.version, builderVersion: builderVersion?.version ?? null,
-      builderMode, reviewerEffort, reviewerTimeoutMs, builderTimeoutMs, conversationId, mode, go, supported, platform,
+      builderMode, reviewerEffort, reviewerTimeoutMs, builderTimeoutMs, conversationId, mode, go, supported, supportedModels, platform,
       killGraceMs: deps.killGraceMs ?? KILL_GRACE_MS, settleMs: deps.groupSettleMs ?? GROUP_SETTLE_MS,
       commands, stopMark, dispatch,
     };
@@ -1092,6 +1098,9 @@ async function reviewerTurn(ctx, { passNumber, mark, comparison, parsed, pastCap
   // Before each turn the installed version is checked again.
   const gate = await gateReviewerVersion({ tool: ctx.reviewerTool, platform: ctx.platform, supported: ctx.supported, env: ctx.env });
   if (!gate.ok) throw new RelayStop('unsupported', gate.message);
+  // And the model against the version just checked, before the reviewer starts (REL9).
+  const modelGate = checkReviewerModel({ tool: ctx.reviewerTool, platform: ctx.platform, version: gate.version, model: ctx.options.reviewerModel ?? null, models: ctx.supportedModels });
+  if (!modelGate.ok) throw new RelayStop('unsupported', modelGate.message);
   // The pass is labelled with the version checked for this turn.
   ctx.reviewerVersion = gate.version;
   const version = { version: gate.version };

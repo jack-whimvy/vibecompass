@@ -204,7 +204,7 @@ test('the dispatch prints the refusal with the paths, and records nothing', asyn
   const capture = captureIo();
   let error = null;
   try {
-    await runCli(['dispatch', 'start', '--root', ws.rootDir, '--session', 'installs-lane', '--prompt', promptPath, '--sha256', createHash('sha256').update(prompt).digest('hex'), '--reviewer-model', 'gpt-test'], capture.io, { cwd: ws.tempDir, env, platform: 'darwin', userInfo: { homedir: home }, supportedReviewerVersions: LISTED });
+    await runCli(['dispatch', 'start', '--root', ws.rootDir, '--session', 'installs-lane', '--prompt', promptPath, '--sha256', createHash('sha256').update(prompt).digest('hex'), '--reviewer-model', 'gpt-6.2-astra'], capture.io, { cwd: ws.tempDir, env, platform: 'darwin', userInfo: { homedir: home }, supportedReviewerVersions: LISTED });
   } catch (caught) {
     error = caught;
   }
@@ -222,7 +222,7 @@ test('the relay prints the refusal with the paths', async (t) => {
   const marked = captureIo();
   assert.equal(await runCli(['ready-for-review', '--root', ws.rootDir, '--session', lane.laneId], marked.io, { cwd: ws.tempDir, env: { ...env, CLAUDE_CODE_SESSION_ID: '' } }), 0, marked.stderr());
   const capture = captureIo();
-  const code = await runCli(['review-relay', '--root', ws.rootDir, '--session', lane.laneId, '--reviewer-model', 'gpt-test'], capture.io, { cwd: ws.tempDir, env, platform: 'darwin', supportedReviewerVersions: LISTED, userInfo: { homedir: home }, confirm: null });
+  const code = await runCli(['review-relay', '--root', ws.rootDir, '--session', lane.laneId, '--reviewer-model', 'gpt-6.2-astra'], capture.io, { cwd: ws.tempDir, env, platform: 'darwin', supportedReviewerVersions: LISTED, userInfo: { homedir: home }, confirm: null });
   assert.equal(code, 1, capture.stdout());
   assert.match(capture.stdout(), fixMessage(wrong, listed));
 });
@@ -244,7 +244,7 @@ test('a codex whose interpreter is missing is an unreadable version, named with 
   await writeFile(promptPath, prompt, 'utf8');
   let error = null;
   try {
-    await runCli(['dispatch', 'start', '--root', ws.rootDir, '--session', 'other-lane', '--prompt', promptPath, '--sha256', createHash('sha256').update(prompt).digest('hex'), '--reviewer-model', 'gpt-test'], captureIo().io, { cwd: ws.tempDir, env, platform: 'darwin', userInfo: { homedir: home }, supportedReviewerVersions: LISTED });
+    await runCli(['dispatch', 'start', '--root', ws.rootDir, '--session', 'other-lane', '--prompt', promptPath, '--sha256', createHash('sha256').update(prompt).digest('hex'), '--reviewer-model', 'gpt-6.2-astra'], captureIo().io, { cwd: ws.tempDir, env, platform: 'darwin', userInfo: { homedir: home }, supportedReviewerVersions: LISTED });
   } catch (caught) {
     error = caught;
   }
@@ -256,13 +256,13 @@ test('a codex whose interpreter is missing is an unreadable version, named with 
   const marked = captureIo();
   assert.equal(await runCli(['ready-for-review', '--root', ws.rootDir, '--session', lane.laneId], marked.io, { cwd: ws.tempDir, env: { ...env, CLAUDE_CODE_SESSION_ID: '' } }), 0, marked.stderr());
   const capture = captureIo();
-  assert.equal(await runCli(['review-relay', '--root', ws.rootDir, '--session', lane.laneId, '--reviewer-model', 'gpt-test'], capture.io, { cwd: ws.tempDir, env, platform: 'darwin', supportedReviewerVersions: LISTED, userInfo: { homedir: home }, confirm: null }), 1);
+  assert.equal(await runCli(['review-relay', '--root', ws.rootDir, '--session', lane.laneId, '--reviewer-model', 'gpt-6.2-astra'], capture.io, { cwd: ws.tempDir, env, platform: 'darwin', supportedReviewerVersions: LISTED, userInfo: { homedir: home }, confirm: null }), 1);
   assert.doesNotMatch(capture.stdout(), /wasn't found on PATH/);
   assert.match(capture.stdout(), unreadableMessage(wrong));
   // With no codex file on PATH at all, it is still "not found".
   const bare = { ...env, PATH: env.PATH.split(':').filter((dir) => !dir.endsWith(`${path.sep}bins${path.sep}homebrew`)).join(':') };
   const none = captureIo();
-  assert.equal(await runCli(['review-relay', '--root', ws.rootDir, '--session', lane.laneId, '--reviewer-model', 'gpt-test'], none.io, { cwd: ws.tempDir, env: bare, platform: 'darwin', supportedReviewerVersions: LISTED, userInfo: { homedir: home }, confirm: null }), 1);
+  assert.equal(await runCli(['review-relay', '--root', ws.rootDir, '--session', lane.laneId, '--reviewer-model', 'gpt-6.2-astra'], none.io, { cwd: ws.tempDir, env: bare, platform: 'darwin', supportedReviewerVersions: LISTED, userInfo: { homedir: home }, confirm: null }), 1);
   assert.match(none.stdout(), /codex wasn't found on PATH/);
 });
 
@@ -547,7 +547,7 @@ test('a refusal runs the install once, and its path and version come from that o
   await writeFile(promptPath, prompt, 'utf8');
   let error = null;
   try {
-    await runCli(['dispatch', 'start', '--root', ws.rootDir, '--session', 'once-lane', '--prompt', promptPath, '--sha256', createHash('sha256').update(prompt).digest('hex'), '--reviewer-model', 'gpt-test'], captureIo().io, { cwd: ws.tempDir, env: { ...process.env, PATH: [path.dirname(wrong), path.dirname(claude), ...SYSTEM_PATH].join(':') }, platform: 'darwin', userInfo: { homedir: path.join(ws.tempDir, 'home') }, supportedReviewerVersions: LISTED });
+    await runCli(['dispatch', 'start', '--root', ws.rootDir, '--session', 'once-lane', '--prompt', promptPath, '--sha256', createHash('sha256').update(prompt).digest('hex'), '--reviewer-model', 'gpt-6.2-astra'], captureIo().io, { cwd: ws.tempDir, env: { ...process.env, PATH: [path.dirname(wrong), path.dirname(claude), ...SYSTEM_PATH].join(':') }, platform: 'darwin', userInfo: { homedir: path.join(ws.tempDir, 'home') }, supportedReviewerVersions: LISTED });
   } catch (caught) {
     error = caught;
   }
