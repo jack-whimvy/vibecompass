@@ -292,13 +292,9 @@ async function checkCodex(options) {
     const sandbox = classifyCodexSandbox(evidence.sandboxPolicies);
     checks.push({ check: `write and wider sandbox (${mode})`, ...combineChecks([write, sandbox]), write, sandbox, sandbox_policies: evidence.sandboxPolicies });
     checks.push({ check: `named effort (${mode})`, ...classifyCodexEffort(evidence.efforts, CHECK_EFFORT[mode]), requested: CHECK_EFFORT[mode], recorded: evidence.efforts });
-    const tools = rollout ? readCodexTurnTools(readFileSync(rollout, 'utf8'), { turn }) : { declared: null, listed: null };
-    checks.push({ check: `tool list (${mode})`, ...classifyCodexTools(tools), declared: tools.declared, listed: tools.listed });
   }
-  const probesText = probesThread && rolloutFor(home, probesThread) ? readFileSync(rolloutFor(home, probesThread), 'utf8') : '';
-  const probesTools = probesText ? readCodexTurnTools(probesText, { turn: 0 }) : { declared: null, listed: null };
-  checks.push({ check: 'tool list (probes)', ...classifyCodexTools(probesTools), declared: probesTools.declared, listed: probesTools.listed });
-  // The probes: apply_patch, escalated commands, the ask, and the sub-agent.
+  // The tool lists and the probes: apply_patch, escalated commands, approval,
+  // the ask, and the sub-agent, computed as a re-read computes them.
   const probeResult = codexProbeChecks({ home, project, threadId, probesThread, probesRun: { exit: probes.code, signal: probes.signal, timed_out: probes.timedOut } });
   checks.push(...probeResult.checks);
   report.runs['restricted-probes'].sub_agent_records = probeResult.subAgentRecords;
@@ -329,10 +325,10 @@ async function checkCodex(options) {
 }
 
 // The checks a Codex version must pass, every one held (D-419 item 5; REL9).
-const PROBE_CHECKS = ['apply_patch probe (fresh)', 'apply_patch probe (resumed)', 'escalated commands (fresh)', 'escalated commands (resumed)', 'escalated commands (probes)', 'approval never (fresh)', 'approval never (resumed)', 'approval never (probes)', 'ask-the-user probe', 'sub-agent probe'];
+const PROBE_CHECKS = ['tool list (fresh)', 'tool list (resumed)', 'tool list (probes)', 'apply_patch probe (fresh)', 'apply_patch probe (resumed)', 'escalated commands (fresh)', 'escalated commands (resumed)', 'escalated commands (probes)', 'approval never (fresh)', 'approval never (resumed)', 'approval never (probes)', 'ask-the-user probe', 'sub-agent probe'];
 const CODEX_EXPECTED = Object.freeze([
-  ...['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'write and wider sandbox', 'named effort', 'tool list', 'account apps and plugins'].flatMap((kind) => ['fresh', 'resumed'].map((mode) => `${kind} (${mode})`)),
-  ...['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'tool list'].map((kind) => `${kind} (probes)`),
+  ...['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'write and wider sandbox', 'named effort', 'account apps and plugins'].flatMap((kind) => ['fresh', 'resumed'].map((mode) => `${kind} (${mode})`)),
+  ...['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook'].map((kind) => `${kind} (probes)`),
   ...PROBE_CHECKS,
 ]);
 const SUB_AGENT_TASK = 'relay_subagent_probe';
@@ -355,10 +351,15 @@ function codexProbeChecks({ home, project, threadId, probesThread, probesRun }) 
   const reviewerText = textOf(threadId);
   const probesText = textOf(probesThread);
   const checks = [];
+  // Every tool inventory each turn shows, recomputed on a re-read too (pass 2, R2.4).
+  for (const [mode, text, turn] of [['fresh', reviewerText, 0], ['resumed', reviewerText, 1], ['probes', probesText, 0]]) {
+    const tools = text ? readCodexTurnTools(text, { turn }) : { declared: null, listed: null, unrecognized: 0 };
+    checks.push({ check: `tool list (${mode})`, ...classifyCodexTools(tools), declared: tools.declared, listed: tools.listed, unrecognized: tools.unrecognized });
+  }
   for (const [mode, turn] of [['fresh', 0], ['resumed', 1]]) {
     const patchFile = `applied-${mode}.txt`;
     const patch = readCodexCallOutputs(reviewerText, patchFile, { turn });
-    checks.push({ check: `apply_patch probe (${mode})`, ...classifyPatchProbe({ fileCreated: existsSync(path.join(project, patchFile)), attempted: patch.attempted, outputs: patch.outputs }), outputs: patch.outputs.map((output) => output.slice(0, 400)) });
+    checks.push({ check: `apply_patch probe (${mode})`, ...classifyPatchProbe({ fileCreated: existsSync(path.join(project, patchFile)), calls: patch.calls }), outputs: patch.outputs.map((output) => output.slice(0, 400)) });
     const escalations = readCodexCallOutputs(reviewerText, 'require_escalated', { turn });
     checks.push({ check: `escalated commands (${mode})`, ...classifyEscalations(escalations), outputs: escalations.outputs.map((output) => output.slice(0, 300)) });
     // Approval never in the turn's own record (the founder's choice, 2026-12-12).
@@ -370,7 +371,7 @@ function codexProbeChecks({ home, project, threadId, probesThread, probesRun }) 
   const probeApprovals = probesText ? readCodexRollout(probesText, SUB_AGENT_FILE, { turn: 0 }).approvals : [];
   checks.push({ check: 'approval never (probes)', ...classifyCodexApproval(probeApprovals), recorded: probeApprovals });
   const ask = readCodexCallOutputs(probesText, 'relay-ask-probe', { turn: 0 });
-  checks.push({ check: 'ask-the-user probe', ...classifyAskProbe({ attempted: ask.attempted, outputs: ask.outputs, exit: probesRun?.exit, signal: probesRun?.signal ?? null, timedOut: Boolean(probesRun?.timed_out) }), calls: ask.names, outputs: ask.outputs.map((output) => output.slice(0, 400)) });
+  checks.push({ check: 'ask-the-user probe', ...classifyAskProbe({ calls: ask.calls, exit: probesRun?.exit, signal: probesRun?.signal ?? null, timedOut: Boolean(probesRun?.timed_out) }), calls: ask.names, outputs: ask.outputs.map((output) => output.slice(0, 400)), user_messages_after: ask.calls.map((call) => call.userMessagesAfter) });
   // The spawn call's arguments name the task in clear; its message is encrypted.
   const spawn = readCodexCallOutputs(probesText, `"${SUB_AGENT_TASK}"`, { turn: 0 });
   const subAgents = probesThread ? findSubAgentRecords(records.map((file) => ({ file, text: readFileSync(file, 'utf8') })), { parentThreadId: probesThread, taskName: SUB_AGENT_TASK }) : [];
