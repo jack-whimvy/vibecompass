@@ -228,6 +228,7 @@ test('the Codex reviewer starts only with the model its installed version was ch
   const wrong = await s.relay(['--reviewer-model', 'gpt-6.3-astra'], { supportedReviewerVersions: both });
   assert.equal(wrong.code, 1);
   assert.match(wrong.out, /Codex 0\.171\.0 wasn't checked with gpt-6\.3-astra, so the relay doesn't start it as the reviewer/);
+  assert.doesNotMatch(wrong.out, /Review relay on lane/, 'refused at the start, before the run begins');
   assert.match(wrong.out, /Listed on darwin: 0\.171\.0 with gpt-6\.2-astra; 0\.177\.3 with gpt-6\.3-astra\./);
   assert.equal((await s.standin.calls()).filter((item) => item.kind === 'review').length, 0, 'no reviewer started');
   const right = await s.relay(['--reviewer-model', 'gpt-6.2-astra'], { supportedReviewerVersions: both });
