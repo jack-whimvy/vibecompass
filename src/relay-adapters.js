@@ -769,8 +769,12 @@ export function checkReviewerEffort({ tool, model, effort, catalog }) {
 export const CODEX_REVIEWER_DISABLED_FEATURES = Object.freeze(['hooks', 'apps', 'plugins', 'browser_use', 'in_app_browser', 'computer_use', 'goals', 'image_generation', 'sleep_tool', 'multi_agent']);
 
 // Configuration every Codex reviewer turn sets: web search and web access off
-// (REL9 pass 1, R1.1).
-export const CODEX_REVIEWER_CONFIG = Object.freeze(['web_search="disabled"']);
+// (REL9 pass 1, R1.1), and approval `never`, so no reviewer turn or sub-agent
+// can ask to escalate: Codex 0.177.3's exec records `on-request` without it,
+// where 0.171.0's records `never` (batch 6; the founder's choice, 2026-12-12).
+// exec has no flag for the approval policy; both versions read this key and
+// refuse an unknown value.
+export const CODEX_REVIEWER_CONFIG = Object.freeze(['web_search="disabled"', 'approval_policy="never"']);
 
 /**
  * The Codex reviewer's launch (D-419 item 5). A named reasoning effort goes in

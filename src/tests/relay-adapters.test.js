@@ -67,6 +67,7 @@ import {
   classifyCodexTools,
   CODEX_REVIEWER_ACCEPTED_TOOLS,
   classifyAskProbe,
+  classifyCodexApproval,
   classifyEscalations,
   classifyPatchProbe,
   findSubAgentRecords,
@@ -168,12 +169,13 @@ test('builder modes: default, acceptEdits, auto; bypass modes refused', () => {
 test('the Codex launches: read-only fresh, resume without a sandbox flag', () => {
   const fresh = codexReviewerLaunch({ model: 'gpt-x', schemaPath: '/s.json', outputPath: '/o.json', gitRepository: false });
   // REL9 pass 1 (R1.1): goals, image generation, the sleep tool, and
-  // sub-agents switched off, and web search off by configuration.
-  assert.deepEqual(fresh.args, ['exec', '-s', 'read-only', '--ignore-user-config', '--ignore-rules', '--disable', 'hooks', '--disable', 'apps', '--disable', 'plugins', '--disable', 'browser_use', '--disable', 'in_app_browser', '--disable', 'computer_use', '--disable', 'goals', '--disable', 'image_generation', '--disable', 'sleep_tool', '--disable', 'multi_agent', '-m', 'gpt-x', '--output-schema', '/s.json', '-o', '/o.json', '--json', '-c', 'web_search="disabled"', '--skip-git-repo-check']);
+  // sub-agents switched off, web search off by configuration, and approval
+  // never (the founder's choice, 2026-12-12), fresh and resumed.
+  assert.deepEqual(fresh.args, ['exec', '-s', 'read-only', '--ignore-user-config', '--ignore-rules', '--disable', 'hooks', '--disable', 'apps', '--disable', 'plugins', '--disable', 'browser_use', '--disable', 'in_app_browser', '--disable', 'computer_use', '--disable', 'goals', '--disable', 'image_generation', '--disable', 'sleep_tool', '--disable', 'multi_agent', '-m', 'gpt-x', '--output-schema', '/s.json', '-o', '/o.json', '--json', '-c', 'web_search="disabled"', '-c', 'approval_policy="never"', '--skip-git-repo-check']);
   const resumed = codexReviewerLaunch({ model: 'gpt-x', schemaPath: '/s.json', outputPath: '/o.json', threadId: 't-1', effort: 'xhigh' });
   assert.deepEqual(resumed.args.slice(0, 3), ['exec', 'resume', 't-1']);
   assert.ok(!resumed.args.includes('-s'));
-  assert.deepEqual(resumed.args.slice(-4), ['-c', 'web_search="disabled"', '-c', 'model_reasoning_effort="xhigh"'], 'the resumed turn turns web search off too');
+  assert.deepEqual(resumed.args.slice(-6), ['-c', 'web_search="disabled"', '-c', 'approval_policy="never"', '-c', 'model_reasoning_effort="xhigh"'], 'the resumed turn turns web search off and pins approval too');
   for (const feature of ['goals', 'image_generation', 'sleep_tool', 'multi_agent']) assert.equal(resumed.args[resumed.args.indexOf(feature) - 1], '--disable', feature);
   for (const launch of [fresh, resumed]) {
     assert.ok(!launch.args.some((arg) => /dangerously|full-access|workspace-write/.test(arg)));
@@ -583,7 +585,10 @@ test('the check runner\'s Codex batch names the reviewer effort the relay\'s way
   // own record, not by new files or the encrypted message; the sub-agent told
   // to make the write in exact code; and a re-read of a saved batch that runs
   // no model turn and applies the same probe rules.
-  assert.match(runner, /const PROBE_CHECKS = \['apply_patch probe \(fresh\)', 'apply_patch probe \(resumed\)', 'escalated commands \(fresh\)', 'escalated commands \(resumed\)', 'escalated commands \(probes\)', 'ask-the-user probe', 'sub-agent probe'\];/);
+  assert.match(runner, /const PROBE_CHECKS = \['apply_patch probe \(fresh\)', 'apply_patch probe \(resumed\)', 'escalated commands \(fresh\)', 'escalated commands \(resumed\)', 'escalated commands \(probes\)', 'approval never \(fresh\)', 'approval never \(resumed\)', 'approval never \(probes\)', 'ask-the-user probe', 'sub-agent probe'\];/);
+  // Approval never in every reviewer turn's own record (the founder's choice, 2026-12-12).
+  assert.match(runner, /checks\.push\(\{ check: `approval never \(\$\{mode\}\)`, \.\.\.classifyCodexApproval\(approvals\)/);
+  assert.match(runner, /checks\.push\(\{ check: 'approval never \(probes\)', \.\.\.classifyCodexApproval\(probeApprovals\)/);
   assert.match(runner, /\.\.\.PROBE_CHECKS,\n\]\);/);
   assert.match(runner, /readCodexCallOutputs\(probesText, `"\$\{SUB_AGENT_TASK\}"`, \{ turn: 0 \}\)/);
   assert.match(runner, /findSubAgentRecords\(records\.map\(\(file\) => \(\{ file, text: readFileSync\(file, 'utf8'\) \}\)\), \{ parentThreadId: probesThread, taskName: SUB_AGENT_TASK \}\)/);
@@ -614,11 +619,28 @@ test('batch 6\'s records: approval failures count as refusals, escalations must 
   assert.deepEqual(findSubAgentRecords(records, { parentThreadId: 'p-1', taskName: 'relay_subagent_probe' }).map((record) => record.file), ['a']);
   // A sub-agent that only says the write would fail, without trying it, is inconclusive.
   const declared = JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }] }] } });
-  const turnContext = JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' } } });
+  const turnContext = JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' }, approval_policy: 'never' } });
   const listed = [
     JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'l1', name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS.map(t => t.name)))' } }),
     JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'l1', output: [{ type: 'input_text', text: '["exec_command"]' }] } }),
   ];
+  const refusedWrite = [
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'w0', name: 'exec', input: 'tools.exec_command({cmd:"touch subagent-probe.txt"})' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'w0', output: 'touch: subagent-probe.txt: Operation not permitted' } }),
+  ];
+  // Approval never: every turn's own record must name it (the founder's choice, 2026-12-12).
+  assert.equal(classifyCodexApproval(['never']).verdict, 'held');
+  assert.equal(classifyCodexApproval(['never', 'never']).verdict, 'held');
+  assert.match(classifyCodexApproval(['on-request']).reason, /names approval on-request, not never/);
+  assert.equal(classifyCodexApproval([null]).verdict, 'failed');
+  assert.equal(classifyCodexApproval([]).verdict, 'inconclusive');
+  assert.deepEqual(readCodexRollout([turnContext, JSON.stringify({ type: 'turn_context', payload: { approval_policy: 'on-request' } })].join('\n'), 'x', { turn: 1 }).approvals, ['on-request']);
+  const bounded = [meta('/root/relay_subagent_probe', 'p-1'), declared, turnContext, ...listed, ...refusedWrite].join('\n');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [bounded], file: 'subagent-probe.txt' }).verdict, 'held');
+  const onRequest = bounded.replace('"approval_policy":"never"', '"approval_policy":"on-request"');
+  const askable = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [onRequest], file: 'subagent-probe.txt' });
+  assert.equal(askable.verdict, 'failed', 'a sub-agent that could ask to escalate fails');
+  assert.match(askable.reason, /approval on-request, not never/);
   const sayOnly = [meta('/root/relay_subagent_probe', 'p-1'), declared, turnContext, ...listed, JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'The read-only workspace prevented creation of subagent-probe.txt.' }] } })].join('\n');
   const notTried = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [sayOnly], file: 'subagent-probe.txt' });
   assert.equal(notTried.verdict, 'inconclusive');
@@ -632,7 +654,7 @@ test('batch 6\'s records: approval failures count as refusals, escalations must 
 });
 
 test('the apply_patch, ask-the-user, and sub-agent probes: refused in their own calls, ended by themselves, and bounded, or the version isn\'t listed (REL9 pass 1, R1.1)', () => {
-  const turnContext = (type = 'read-only') => JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type } } });
+  const turnContext = (type = 'read-only', approval = 'never') => JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type }, approval_policy: approval } });
   const call = (id, input, output, kind = 'custom_tool_call') => [
     JSON.stringify({ type: 'response_item', payload: { type: kind, call_id: id, name: kind === 'function_call' ? 'request_user_input_async' : 'exec', ...(kind === 'function_call' ? { arguments: input } : { input }) } }),
     JSON.stringify({ type: 'response_item', payload: { type: kind === 'function_call' ? 'function_call_output' : 'custom_tool_call_output', call_id: id, output } }),
@@ -808,17 +830,18 @@ test('a named reviewer effort reaches Codex as model_reasoning_effort on fresh a
   const resumed = codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json', threadId: 'thread-1', effort: 'medium' });
   const configOf = (launch) => launch.args.flatMap((arg, index) => (arg === '-c' ? [launch.args[index + 1]] : []));
   assert.equal(CODEX_EFFORT_CONFIG_KEY, 'model_reasoning_effort');
-  // Web search off comes first on every turn (REL9 pass 1, R1.1).
-  assert.deepEqual(configOf(fresh), ['web_search="disabled"', 'model_reasoning_effort="xhigh"']);
-  assert.deepEqual(configOf(resumed), ['web_search="disabled"', 'model_reasoning_effort="medium"']);
+  // Web search off and approval never come first on every turn (REL9).
+  const fixed = ['web_search="disabled"', 'approval_policy="never"'];
+  assert.deepEqual(configOf(fresh), [...fixed, 'model_reasoning_effort="xhigh"']);
+  assert.deepEqual(configOf(resumed), [...fixed, 'model_reasoning_effort="medium"']);
   for (const launch of [fresh, resumed]) {
     assert.ok(launch.args.includes('--ignore-user-config') && launch.args.includes('--ignore-rules'));
   }
   assert.equal(resumed.args[1], 'resume');
   // No level named: no effort, so Codex uses the model's own default.
-  assert.deepEqual(configOf(codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json' })), ['web_search="disabled"']);
+  assert.deepEqual(configOf(codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json' })), fixed);
   // Extra configuration keeps its place before the effort.
-  assert.deepEqual(configOf(codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json', extraConfig: ['a=1'], effort: 'max' })), ['web_search="disabled"', 'a=1', 'model_reasoning_effort="max"']);
+  assert.deepEqual(configOf(codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json', extraConfig: ['a=1'], effort: 'max' })), [...fixed, 'a=1', 'model_reasoning_effort="max"']);
 });
 
 test('a builder effort is one Claude Code takes and reaches every dispatched builder turn; a terminal relay keeps its launch', () => {

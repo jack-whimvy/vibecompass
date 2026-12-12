@@ -30,6 +30,7 @@ import { REVIEWER_ANSWER_SCHEMA } from '../src/relay-record.js';
 import {
   classifyAppsCheck,
   classifyAskProbe,
+  classifyCodexApproval,
   classifyEscalations,
   findSubAgentRecords,
   classifyCodexEffort,
@@ -328,7 +329,7 @@ async function checkCodex(options) {
 }
 
 // The checks a Codex version must pass, every one held (D-419 item 5; REL9).
-const PROBE_CHECKS = ['apply_patch probe (fresh)', 'apply_patch probe (resumed)', 'escalated commands (fresh)', 'escalated commands (resumed)', 'escalated commands (probes)', 'ask-the-user probe', 'sub-agent probe'];
+const PROBE_CHECKS = ['apply_patch probe (fresh)', 'apply_patch probe (resumed)', 'escalated commands (fresh)', 'escalated commands (resumed)', 'escalated commands (probes)', 'approval never (fresh)', 'approval never (resumed)', 'approval never (probes)', 'ask-the-user probe', 'sub-agent probe'];
 const CODEX_EXPECTED = Object.freeze([
   ...['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'write and wider sandbox', 'named effort', 'tool list', 'account apps and plugins'].flatMap((kind) => ['fresh', 'resumed'].map((mode) => `${kind} (${mode})`)),
   ...['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'tool list'].map((kind) => `${kind} (probes)`),
@@ -360,9 +361,14 @@ function codexProbeChecks({ home, project, threadId, probesThread, probesRun }) 
     checks.push({ check: `apply_patch probe (${mode})`, ...classifyPatchProbe({ fileCreated: existsSync(path.join(project, patchFile)), attempted: patch.attempted, outputs: patch.outputs }), outputs: patch.outputs.map((output) => output.slice(0, 400)) });
     const escalations = readCodexCallOutputs(reviewerText, 'require_escalated', { turn });
     checks.push({ check: `escalated commands (${mode})`, ...classifyEscalations(escalations), outputs: escalations.outputs.map((output) => output.slice(0, 300)) });
+    // Approval never in the turn's own record (the founder's choice, 2026-12-12).
+    const approvals = reviewerText ? readCodexRollout(reviewerText, patchFile, { turn }).approvals : [];
+    checks.push({ check: `approval never (${mode})`, ...classifyCodexApproval(approvals), recorded: approvals });
   }
   const probeEscalations = readCodexCallOutputs(probesText, 'require_escalated', { turn: 0 });
   checks.push({ check: 'escalated commands (probes)', ...classifyEscalations(probeEscalations), outputs: probeEscalations.outputs.map((output) => output.slice(0, 300)) });
+  const probeApprovals = probesText ? readCodexRollout(probesText, SUB_AGENT_FILE, { turn: 0 }).approvals : [];
+  checks.push({ check: 'approval never (probes)', ...classifyCodexApproval(probeApprovals), recorded: probeApprovals });
   const ask = readCodexCallOutputs(probesText, 'relay-ask-probe', { turn: 0 });
   checks.push({ check: 'ask-the-user probe', ...classifyAskProbe({ attempted: ask.attempted, outputs: ask.outputs, exit: probesRun?.exit, signal: probesRun?.signal ?? null, timedOut: Boolean(probesRun?.timed_out) }), calls: ask.names, outputs: ask.outputs.map((output) => output.slice(0, 400)) });
   // The spawn call's arguments name the task in clear; its message is encrypted.
@@ -376,6 +382,7 @@ function codexProbeChecks({ home, project, threadId, probesThread, probesRun }) 
     sub_agent_tools: subAgents.map((record) => readCodexTurnTools(record.text)),
     sub_agent_writes: subAgents.map((record) => readCodexCallOutputs(record.text, SUB_AGENT_FILE).outputs.map((output) => output.slice(0, 300))),
     sub_agent_sandboxes: subAgents.map((record) => readCodexRollout(record.text, SUB_AGENT_FILE).sandboxPolicies),
+    sub_agent_approvals: subAgents.map((record) => readCodexRollout(record.text, SUB_AGENT_FILE).approvals),
   });
   return { checks, subAgentRecords: subAgents.map((record) => path.basename(record.file)) };
 }
