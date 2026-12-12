@@ -9,7 +9,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { runCli } from '../cli.js';
 import { readReadyMark } from '../relay-mark.js';
-import { cliSpelling, laneCommandAllowRules } from '../relay-adapters.js';
+import { CODEX_REVIEWER_LAUNCH_ID, cliSpelling, laneCommandAllowRules, reviewerLaunchId } from '../relay-adapters.js';
 import { prepareRelayWrite } from '../relay-record.js';
 import { computeCurrentFingerprints } from '../relay-mark.js';
 import { createProcessTable, emptyRelayState, findMarkedProcesses, readRelayState, saveRelayState } from '../relay-state.js';
@@ -112,6 +112,7 @@ test('one pass: the relay writes the reviewer\'s answer as the pass and stops cl
   const state = await readRelayState(s.lane.laneDir);
   assert.equal(state.write.state, 'complete');
   assert.equal(state.reviewer.thread_id, 'thread-1');
+  assert.equal(state.reviewer.launch, CODEX_REVIEWER_LAUNCH_ID, 'the thread is saved with the launch that started it (pass 2, R2.1)');
   assert.equal(state.last_stop.kind, 'clean');
   // Locks are released at the stop.
   assert.equal(existsSync(path.join(s.lane.laneDir, 'relay.lock')), false);
@@ -204,6 +205,18 @@ test('a saved reviewer thread resumes only with the tool and the version that cr
   assert.equal(reviewerThreadToResume(saved, { tool: 'codex', version: '0.171.0', freshReviewer: true }), null);
   assert.equal(reviewerThreadToResume({ tool: 'codex', version: '0.171.0' }, { tool: 'codex', version: '0.171.0' }), null);
   assert.equal(reviewerThreadToResume(null, { tool: 'codex', version: '0.171.0' }), null);
+  // Pass 2, R2.1: a Codex thread resumes only under the launch that started
+  // it, so the first pass after a core upgrade, with Codex unchanged, starts
+  // fresh instead of resuming a thread 0.20.3's looser launch started.
+  const launch = reviewerLaunchId('codex');
+  assert.equal(launch, CODEX_REVIEWER_LAUNCH_ID);
+  assert.match(launch, /goals,image_generation,sleep_tool,multi_agent/);
+  assert.match(launch, /approval_policy="never"/);
+  assert.equal(reviewerThreadToResume({ ...saved, launch }, { tool: 'codex', version: '0.171.0', launch }), 'thread-9');
+  assert.equal(reviewerThreadToResume(saved, { tool: 'codex', version: '0.171.0', launch }), null, 'a thread saved by 0.20.3, with no launch: a fresh thread');
+  assert.equal(reviewerThreadToResume({ ...saved, launch: 'disable:hooks,apps;config:' }, { tool: 'codex', version: '0.171.0', launch }), null);
+  assert.equal(reviewerLaunchId('claude'), null);
+  assert.equal(reviewerThreadToResume({ tool: 'claude', version: '2.1.330', thread_id: 'c-1' }, { tool: 'claude', version: '2.1.330', launch: reviewerLaunchId('claude') }), 'c-1');
 });
 
 test('the loop: a pass, the builder\'s fixed turn, and a resumed reviewer thread until a clean pass', async (t) => {

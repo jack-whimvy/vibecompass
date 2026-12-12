@@ -777,6 +777,18 @@ export const CODEX_REVIEWER_DISABLED_FEATURES = Object.freeze(['hooks', 'apps', 
 export const CODEX_REVIEWER_CONFIG = Object.freeze(['web_search="disabled"', 'approval_policy="never"']);
 
 /**
+ * What the Codex reviewer's launch restricts, as one string saved with the
+ * reviewer's thread: a thread resumes only under the launch that started it,
+ * so a thread an earlier core started with fewer restrictions is never
+ * resumed under this one (REL9 pass 2, R2.1). Null for a
+ * tool with no launch restrictions of this kind.
+ */
+export const CODEX_REVIEWER_LAUNCH_ID = `disable:${CODEX_REVIEWER_DISABLED_FEATURES.join(',')};config:${CODEX_REVIEWER_CONFIG.join(',')}`;
+export function reviewerLaunchId(tool) {
+  return tool === 'codex' ? CODEX_REVIEWER_LAUNCH_ID : null;
+}
+
+/**
  * The Codex reviewer's launch (D-419 item 5). A named reasoning effort goes in
  * as `-c model_reasoning_effort="<level>"` on fresh and resumed turns, while
  * `--ignore-user-config` keeps the owner's own configuration out (D-427 item 1).

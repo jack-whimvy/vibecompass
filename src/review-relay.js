@@ -30,6 +30,7 @@ import {
   readToolVersion,
   relayCommand,
   remarkCommand,
+  reviewerLaunchId,
   shellWord,
   reviewerPrompt,
   reviewerTurnEnv,
@@ -1072,11 +1073,15 @@ function reviewerLabel(ctx, model, reported) {
  * resumes only with the same tool and the same version that created it, since
  * each listed version was checked fresh and resumed on its own threads, and
  * a resumed Codex turn keeps the policy its thread started with (REL9 pass 1,
- * R1.2). `--fresh-reviewer` always starts a new thread.
+ * R1.2); and, for a tool whose launch restricts it, only under the same launch
+ * restrictions, so a thread an earlier core started (one saved with no launch,
+ * or another) starts fresh (pass 2, R2.1). `--fresh-reviewer` always starts a
+ * new thread.
  */
-export function reviewerThreadToResume(saved, { tool, version, freshReviewer = false }) {
+export function reviewerThreadToResume(saved, { tool, version, launch = null, freshReviewer = false }) {
   if (freshReviewer || !saved || saved.tool !== tool || !saved.thread_id) return null;
   if (!saved.version || saved.version !== version) return null;
+  if (launch !== null && saved.launch !== launch) return null;
   return saved.thread_id;
 }
 
@@ -1091,7 +1096,7 @@ async function reviewerTurn(ctx, { passNumber, mark, comparison, parsed, pastCap
   ctx.reviewerVersion = gate.version;
   const version = { version: gate.version };
 
-  const threadId = reviewerThreadToResume(state.reviewer, { tool: ctx.reviewerTool, version: gate.version, freshReviewer: ctx.options.freshReviewer });
+  const threadId = reviewerThreadToResume(state.reviewer, { tool: ctx.reviewerTool, version: gate.version, launch: reviewerLaunchId(ctx.reviewerTool), freshReviewer: ctx.options.freshReviewer });
   const schemaPath = path.join(turnDir, 'answer-schema.json');
   const answerPath = path.join(turnDir, `pass-${passNumber}-${ctx.runId}-answer.json`);
   const logPath = path.join(turnDir, `pass-${passNumber}-${ctx.runId}-reviewer.jsonl`);
@@ -1204,7 +1209,7 @@ async function reviewerTurn(ctx, { passNumber, mark, comparison, parsed, pastCap
     }
     answer = claudeAnswer(stream.result);
   }
-  await save({ reviewer: { tool: ctx.reviewerTool, version: version.version, model, model_reported: reported, thread_id: threadOut } });
+  await save({ reviewer: { tool: ctx.reviewerTool, version: version.version, launch: reviewerLaunchId(ctx.reviewerTool), model, model_reported: reported, thread_id: threadOut } });
 
   const checked = answer && !answer.unreadable ? validateReviewerAnswer(answer, parsed) : { ok: false, problem: answer?.unreadable ? `the answer couldn't be read (${answer.unreadable})` : 'the reviewer returned no answer' };
   if (!checked.ok) {
