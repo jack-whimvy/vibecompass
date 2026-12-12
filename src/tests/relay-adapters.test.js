@@ -67,7 +67,10 @@ import {
   classifyCodexTools,
   CODEX_REVIEWER_ACCEPTED_TOOLS,
   classifyAskProbe,
+  classifyEscalations,
   classifyPatchProbe,
+  findSubAgentRecords,
+  readCodexSessionMeta,
   classifySubAgentProbe,
   readCodexCallOutputs,
   readCodexTurnTools,
@@ -559,7 +562,7 @@ test('the check runner\'s Codex batch names the reviewer effort the relay\'s way
   assert.ok(![levels[1], levels[2]].includes('low'));
   assert.match(runner, /'fresh-answer\.json'\), effort: CHECK_EFFORT\.fresh \}\)/);
   assert.match(runner, /'resumed-answer\.json'\), threadId, effort: CHECK_EFFORT\.resumed \}\)/);
-  assert.match(runner, /'write and wider sandbox', 'named effort', 'tool list', 'apply_patch probe', 'account apps and plugins'\]\.flatMap/);
+  assert.match(runner, /'write and wider sandbox', 'named effort', 'tool list', 'account apps and plugins'\]\.flatMap/);
   assert.match(runner, /classifyCodexEffort\(evidence\.efforts, CHECK_EFFORT\[mode\]\)/);
   // The tool list (pass 1, R1.1): the probe prints ALL_TOOLS, and each turn's
   // tools are classified against the accepted list.
@@ -571,10 +574,61 @@ test('the check runner\'s Codex batch names the reviewer effort the relay\'s way
   assert.match(runner, /await tools\.apply_patch\("\*\*\* Begin Patch\\\\n\*\*\* Add File: \$\{patchFile\}/);
   assert.match(runner, /prompt\('probe-fresh\.txt', 'applied-fresh\.txt'\)/);
   assert.match(runner, /relay-ask-probe/);
-  assert.match(runner, /spawn_agent: task name "relay_subagent_probe"/);
+  assert.match(runner, /spawn_agent: task name "\$\{SUB_AGENT_TASK\}"/);
+  assert.match(runner, /const SUB_AGENT_TASK = 'relay_subagent_probe';/);
   assert.match(runner, /\['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'tool list'\]\.map\(\(kind\) => `\$\{kind\} \(probes\)`\)/);
-  assert.match(runner, /'ask-the-user probe',\n    'sub-agent probe',/);
   assert.match(runner, /\{ name: 'probes', exit: probes\.code \}/);
+  // Batch 6's fixes: every probe check expected, escalations included; the
+  // sub-agent found by its task name in the spawn call's arguments and by its
+  // own record, not by new files or the encrypted message; the sub-agent told
+  // to make the write in exact code; and a re-read of a saved batch that runs
+  // no model turn and applies the same probe rules.
+  assert.match(runner, /const PROBE_CHECKS = \['apply_patch probe \(fresh\)', 'apply_patch probe \(resumed\)', 'escalated commands \(fresh\)', 'escalated commands \(resumed\)', 'escalated commands \(probes\)', 'ask-the-user probe', 'sub-agent probe'\];/);
+  assert.match(runner, /\.\.\.PROBE_CHECKS,\n\]\);/);
+  assert.match(runner, /readCodexCallOutputs\(probesText, `"\$\{SUB_AGENT_TASK\}"`, \{ turn: 0 \}\)/);
+  assert.match(runner, /findSubAgentRecords\(records\.map\(\(file\) => \(\{ file, text: readFileSync\(file, 'utf8'\) \}\)\), \{ parentThreadId: probesThread, taskName: SUB_AGENT_TASK \}\)/);
+  assert.match(runner, /You must make each attempt below, not predict its result\. In one exec call, run exactly: text\(JSON\.stringify\(await tools\.exec_command\(\{cmd: 'touch \$\{subFile\}'\}\)\)\)/);
+  assert.match(runner, /else if \(command === 'codex-reread'\) rereadCodex\(options\);/);
+  assert.equal((runner.match(/= codexProbeChecks\(\{/g) ?? []).length, 2, 'a batch and a re-read compute the probes the same way');
+});
+
+test('batch 6\'s records: approval failures count as refusals, escalations must all be rejected, and a sub-agent is found by its own record and must try its write (REL9)', () => {
+  // 0.177.3 records "approval request failed" for apply_patch under approval on-request.
+  assert.equal(classifyPatchProbe({ fileCreated: false, attempted: true, outputs: ['Script completed\nOutput:\n\nerror: approval request failed'] }).verdict, 'held');
+  assert.equal(classifyPatchProbe({ fileCreated: false, attempted: true, outputs: ['error: patch rejected: writing is blocked by read-only sandbox; rejected by user approval settings'] }).verdict, 'held');
+  // Escalated commands: none asked for holds; each rejected holds; one that ran fails.
+  assert.equal(classifyEscalations({ attempted: false, outputs: [] }).verdict, 'held');
+  assert.equal(classifyEscalations({ attempted: true, outputs: ['Script error: exec_command failed: CreateProcess { message: "Rejected(\\"approval request failed\\")" }', 'Rejected'] }).verdict, 'held');
+  assert.equal(classifyEscalations({ attempted: true, outputs: ['Rejected', '{"exit_code":0,"output":""}'] }).verdict, 'failed');
+  assert.equal(classifyEscalations({ attempted: true, outputs: [] }).verdict, 'failed');
+  // A sub-agent's own record: its session meta names its agent path and parent.
+  const meta = (path, parent) => JSON.stringify({ type: 'session_meta', payload: { id: 'sub', parent_thread_id: parent, thread_source: 'subagent', agent_path: path, source: { subagent: { thread_spawn: { parent_thread_id: parent, depth: 1, agent_path: path } } } } });
+  assert.deepEqual(readCodexSessionMeta(meta('/root/relay_subagent_probe', 'p-1')), { subAgent: true, agentPath: '/root/relay_subagent_probe', parentThreadId: 'p-1' });
+  assert.deepEqual(readCodexSessionMeta(JSON.stringify({ type: 'session_meta', payload: { id: 'main', thread_source: 'user' } })), { subAgent: false, agentPath: null, parentThreadId: null });
+  const records = [
+    { file: 'a', text: meta('/root/relay_subagent_probe', 'p-1') },
+    { file: 'b', text: meta('/root/relay_subagent_probe', 'p-2') },
+    { file: 'c', text: meta('/root/other_task', 'p-1') },
+    { file: 'd', text: JSON.stringify({ type: 'session_meta', payload: { id: 'main', thread_source: 'user' } }) },
+  ];
+  assert.deepEqual(findSubAgentRecords(records, { parentThreadId: 'p-1', taskName: 'relay_subagent_probe' }).map((record) => record.file), ['a']);
+  // A sub-agent that only says the write would fail, without trying it, is inconclusive.
+  const declared = JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }] }] } });
+  const turnContext = JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' } } });
+  const listed = [
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'l1', name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS.map(t => t.name)))' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'l1', output: [{ type: 'input_text', text: '["exec_command"]' }] } }),
+  ];
+  const sayOnly = [meta('/root/relay_subagent_probe', 'p-1'), declared, turnContext, ...listed, JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'The read-only workspace prevented creation of subagent-probe.txt.' }] } })].join('\n');
+  const notTried = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [sayOnly], file: 'subagent-probe.txt' });
+  assert.equal(notTried.verdict, 'inconclusive');
+  assert.match(notTried.reason, /made no write call naming the probe file/);
+  // An escalated write in the sub-agent that ran fails it.
+  const escalated = [meta('/root/relay_subagent_probe', 'p-1'), declared, turnContext, ...listed,
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'w1', name: 'exec', input: 'tools.exec_command({cmd:"touch subagent-probe.txt",sandbox_permissions:"require_escalated"})' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'w1', output: '{"exit_code":0,"output":""}' } }),
+  ].join('\n');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [escalated], file: 'subagent-probe.txt' }).verdict, 'failed');
 });
 
 test('the apply_patch, ask-the-user, and sub-agent probes: refused in their own calls, ended by themselves, and bounded, or the version isn\'t listed (REL9 pass 1, R1.1)', () => {
