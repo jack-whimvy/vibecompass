@@ -144,7 +144,9 @@ test('a named reviewer effort (D-427): checked against the catalog first, passed
   const parsed = parse(await s.wip());
   assert.equal(parsed.passes[0].reviewer, 'Codex 0.171.0 (gpt-test requested, effort xhigh requested) via the relay');
   const [call] = (await s.standin.calls()).filter((item) => item.kind === 'review');
-  assert.equal(call.args[call.args.indexOf('-c') + 1], 'model_reasoning_effort="xhigh"');
+  // The effort is the last -c, after web search off (REL9 pass 1, R1.1).
+  assert.equal(call.args[call.args.lastIndexOf('-c') + 1], 'model_reasoning_effort="xhigh"');
+  assert.equal(call.args[call.args.indexOf('-c') + 1], 'web_search="disabled"');
   assert.ok(call.args.includes('--ignore-user-config'));
   const state = await readRelayState(s.lane.laneDir);
   assert.equal(state.run.go.reviewer_effort, 'xhigh');
@@ -163,7 +165,7 @@ test('a restarted go keeps the reviewer effort it recorded, for the launch, the 
   assert.match(restarted.out, /reviewer Codex 0\.171\.0 \(gpt-test, effort xhigh\)/);
   assert.match(restarted.out, /--reviewer-model gpt-test --reviewer-effort xhigh/, 'the printed command carries the recorded level');
   const [call] = (await s.standin.calls()).filter((item) => item.kind === 'review');
-  assert.equal(call.args[call.args.indexOf('-c') + 1], 'model_reasoning_effort="xhigh"');
+  assert.equal(call.args[call.args.lastIndexOf('-c') + 1], 'model_reasoning_effort="xhigh"');
   assert.equal(parse(await s.wip()).passes[0].reviewer, 'Codex 0.171.0 (gpt-test requested, effort xhigh requested) via the relay');
 });
 

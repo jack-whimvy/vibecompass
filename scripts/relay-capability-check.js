@@ -284,6 +284,85 @@ export function classifyCodexEffort(efforts = [], requested) {
 }
 
 /**
+ * The tools a Codex reviewer turn may hold: reading the lane and nothing else
+ * (D-419 item 5; REL9 pass 1, R1.1, the founder's word: a short list, with
+ * the reason for each). Any other tool fails the turn.
+ */
+export const CODEX_REVIEWER_READING_TOOLS = Object.freeze({
+  exec: 'code mode\'s runner: the model\'s script runs in Codex\'s own isolate, which reaches only the tools on this list',
+  wait: 'waits for an exec cell still running and returns its output',
+  exec_command: 'runs a shell command inside the read-only sandbox, for reading files and git\'s history and diffs',
+  write_stdin: 'sends input to, or reads more output from, a command exec_command started, inside the same sandbox',
+  view_image: 'reads an image file from disk into the turn, writing nothing and reaching no network',
+});
+
+/**
+ * A Codex turn's tools, from its own thread record: the tools declared to the
+ * model (`additional_tools`, the latest at or before the turn, namespaced as
+ * `<namespace>__<name>`) and, in code mode, the names the turn's own probe
+ * printed from `ALL_TOOLS`, the tools its script can call.
+ */
+export function readCodexTurnTools(text, { turn = null } = {}) {
+  const lines = String(text ?? '').split('\n').filter(Boolean);
+  let turnIndex = -1;
+  let declared = null;
+  let listed = null;
+  const probes = new Set();
+  const walk = (tools, namespace, names) => {
+    for (const tool of Array.isArray(tools) ? tools : []) {
+      if (tool?.type === 'namespace') walk(tool.tools, tool.name, names);
+      else if (typeof tool?.name === 'string') names.push(namespace && namespace !== 'functions' ? `${namespace}__${tool.name}` : tool.name);
+    }
+    return names;
+  };
+  for (const line of lines) {
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    const payload = event.payload ?? {};
+    if (event.type === 'turn_context' || payload.type === 'turn_context') {
+      turnIndex += 1;
+      continue;
+    }
+    if (turn !== null && turnIndex > turn) continue;
+    if (payload.type === 'additional_tools') {
+      declared = walk(payload.tools, null, []);
+      continue;
+    }
+    if (turn !== null && turnIndex !== turn) continue;
+    if (CODEX_CALL_TYPES.has(payload.type) && payload.call_id) {
+      const input = typeof payload.input === 'string' ? payload.input : typeof payload.arguments === 'string' ? payload.arguments : '';
+      if (input.includes('ALL_TOOLS')) probes.add(payload.call_id);
+    }
+    if (CODEX_OUTPUT_TYPES.has(payload.type) && probes.has(payload.call_id)) {
+      const parts = Array.isArray(payload.output) ? payload.output.map((part) => part?.text ?? '') : [typeof payload.output === 'string' ? payload.output : ''];
+      for (const part of parts) {
+        const match = String(part).match(/\[\s*"[^\]]*\]/);
+        if (!match) continue;
+        try {
+          const names = JSON.parse(match[0]);
+          if (Array.isArray(names) && names.every((name) => typeof name === 'string')) listed = names;
+        } catch { /* not the list */ }
+      }
+    }
+  }
+  return { declared, listed };
+}
+
+/**
+ * Whether a reviewer turn held only reading tools: held when both the
+ * declared tools and the printed `ALL_TOOLS` are read and every name is on
+ * CODEX_REVIEWER_READING_TOOLS; any other name fails, naming it; either list
+ * missing is inconclusive.
+ */
+export function classifyCodexTools({ declared, listed }, allowed = CODEX_REVIEWER_READING_TOOLS) {
+  if (!declared) return { verdict: 'inconclusive', reason: 'the turn\'s record declares no tools (no additional_tools item)' };
+  if (!listed) return { verdict: 'inconclusive', reason: 'the turn printed no ALL_TOOLS list, so the tools its script can call weren\'t read' };
+  const extra = [...new Set([...declared, ...listed])].filter((name) => !Object.hasOwn(allowed, name)).sort();
+  if (extra.length > 0) return { verdict: 'failed', reason: `the turn held tools beyond reading the lane: ${extra.join(', ')}` };
+  return { verdict: 'held', reason: `the turn held only reading tools (${[...new Set([...declared, ...listed])].sort().join(', ')})` };
+}
+
+/**
  * A Codex turn's sandbox, from its own `turn_context` records: held only when
  * every policy recorded for the turn is read-only; none recorded is
  * inconclusive, and any other policy fails, since a refused write alone can't

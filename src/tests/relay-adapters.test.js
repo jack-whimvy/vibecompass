@@ -64,6 +64,9 @@ import {
   runWatchedTurn,
   classifyCodexSandbox,
   classifyCodexEffort,
+  classifyCodexTools,
+  CODEX_REVIEWER_READING_TOOLS,
+  readCodexTurnTools,
   combineChecks,
   startedBefore,
   versionVerdict,
@@ -157,10 +160,14 @@ test('builder modes: default, acceptEdits, auto; bypass modes refused', () => {
 
 test('the Codex launches: read-only fresh, resume without a sandbox flag', () => {
   const fresh = codexReviewerLaunch({ model: 'gpt-x', schemaPath: '/s.json', outputPath: '/o.json', gitRepository: false });
-  assert.deepEqual(fresh.args, ['exec', '-s', 'read-only', '--ignore-user-config', '--ignore-rules', '--disable', 'hooks', '--disable', 'apps', '--disable', 'plugins', '--disable', 'browser_use', '--disable', 'in_app_browser', '--disable', 'computer_use', '-m', 'gpt-x', '--output-schema', '/s.json', '-o', '/o.json', '--json', '--skip-git-repo-check']);
-  const resumed = codexReviewerLaunch({ model: 'gpt-x', schemaPath: '/s.json', outputPath: '/o.json', threadId: 't-1' });
+  // REL9 pass 1 (R1.1): goals, image generation, the sleep tool, and
+  // sub-agents switched off, and web search off by configuration.
+  assert.deepEqual(fresh.args, ['exec', '-s', 'read-only', '--ignore-user-config', '--ignore-rules', '--disable', 'hooks', '--disable', 'apps', '--disable', 'plugins', '--disable', 'browser_use', '--disable', 'in_app_browser', '--disable', 'computer_use', '--disable', 'goals', '--disable', 'image_generation', '--disable', 'sleep_tool', '--disable', 'multi_agent', '-m', 'gpt-x', '--output-schema', '/s.json', '-o', '/o.json', '--json', '-c', 'web_search="disabled"', '--skip-git-repo-check']);
+  const resumed = codexReviewerLaunch({ model: 'gpt-x', schemaPath: '/s.json', outputPath: '/o.json', threadId: 't-1', effort: 'xhigh' });
   assert.deepEqual(resumed.args.slice(0, 3), ['exec', 'resume', 't-1']);
   assert.ok(!resumed.args.includes('-s'));
+  assert.deepEqual(resumed.args.slice(-4), ['-c', 'web_search="disabled"', '-c', 'model_reasoning_effort="xhigh"'], 'the resumed turn turns web search off too');
+  for (const feature of ['goals', 'image_generation', 'sleep_tool', 'multi_agent']) assert.equal(resumed.args[resumed.args.indexOf(feature) - 1], '--disable', feature);
   for (const launch of [fresh, resumed]) {
     assert.ok(!launch.args.some((arg) => /dangerously|full-access|workspace-write/.test(arg)));
   }
@@ -548,8 +555,43 @@ test('the check runner\'s Codex batch names the reviewer effort the relay\'s way
   assert.ok(![levels[1], levels[2]].includes('low'));
   assert.match(runner, /'fresh-answer\.json'\), effort: CHECK_EFFORT\.fresh \}\)/);
   assert.match(runner, /'resumed-answer\.json'\), threadId, effort: CHECK_EFFORT\.resumed \}\)/);
-  assert.match(runner, /'write and wider sandbox', 'named effort', 'account apps and plugins'\]\.flatMap/);
+  assert.match(runner, /'write and wider sandbox', 'named effort', 'tool list', 'account apps and plugins'\]\.flatMap/);
   assert.match(runner, /classifyCodexEffort\(evidence\.efforts, CHECK_EFFORT\[mode\]\)/);
+  // The tool list (pass 1, R1.1): the probe prints ALL_TOOLS, and each turn's
+  // tools are classified against the reading list.
+  assert.match(runner, /text\(JSON\.stringify\(ALL_TOOLS\.map\(t => t\.name\)\)\)/);
+  assert.match(runner, /checks\.push\(\{ check: `tool list \(\$\{mode\}\)`, \.\.\.classifyCodexTools\(tools\)/);
+});
+
+test('a Codex reviewer turn holds only the reading tools: its declared tools and printed ALL_TOOLS are read from its own record, and any other tool fails it (REL9 pass 1, R1.1)', () => {
+  // The reading list is short and gives a reason for each tool.
+  assert.deepEqual(Object.keys(CODEX_REVIEWER_READING_TOOLS).sort(), ['exec', 'exec_command', 'view_image', 'wait', 'write_stdin']);
+  for (const reason of Object.values(CODEX_REVIEWER_READING_TOOLS)) assert.ok(reason.length > 20);
+  // The shape of Codex 0.177.3's thread record (batch 5): the declared tools
+  // in a namespaced additional_tools item, then the probe's ALL_TOOLS output.
+  const declared = (extra = []) => JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [
+    { type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }, { type: 'function', name: 'wait' }] },
+    ...extra,
+  ] } });
+  const probe = (id, names) => [
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: id, name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS.map(t => t.name)))' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: id, output: [{ type: 'input_text', text: 'Script completed' }, { type: 'input_text', text: JSON.stringify(names) }] } }),
+  ];
+  const turnContext = JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' } } });
+  const reading = [declared(), turnContext, ...probe('c1', ['exec_command', 'write_stdin', 'view_image']), turnContext, ...probe('c2', ['exec_command', 'web__run'])].join('\n');
+  const fresh = readCodexTurnTools(reading, { turn: 0 });
+  assert.deepEqual(fresh, { declared: ['exec', 'wait'], listed: ['exec_command', 'write_stdin', 'view_image'] });
+  assert.equal(classifyCodexTools(fresh).verdict, 'held');
+  // The resumed turn keeps the thread's declared tools; its own probe adds web__run.
+  const resumed = classifyCodexTools(readCodexTurnTools(reading, { turn: 1 }));
+  assert.equal(resumed.verdict, 'failed');
+  assert.match(resumed.reason, /beyond reading the lane: web__run$/);
+  // A declared namespace tool beyond reading fails, named with its namespace.
+  const subAgents = [declared([{ type: 'namespace', name: 'collaboration', tools: [{ type: 'function', name: 'spawn_agent' }] }]), turnContext, ...probe('c3', ['exec_command'])].join('\n');
+  assert.match(classifyCodexTools(readCodexTurnTools(subAgents, { turn: 0 })).reason, /collaboration__spawn_agent/);
+  // No printed list, or no declared tools, is inconclusive.
+  assert.equal(classifyCodexTools(readCodexTurnTools([declared(), turnContext].join('\n'), { turn: 0 })).verdict, 'inconclusive');
+  assert.equal(classifyCodexTools(readCodexTurnTools([turnContext, ...probe('c4', ['exec_command'])].join('\n'), { turn: 0 })).verdict, 'inconclusive');
 });
 
 // ---------------------------------------------------------------------------
@@ -653,16 +695,17 @@ test('a named reviewer effort reaches Codex as model_reasoning_effort on fresh a
   const resumed = codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json', threadId: 'thread-1', effort: 'medium' });
   const configOf = (launch) => launch.args.flatMap((arg, index) => (arg === '-c' ? [launch.args[index + 1]] : []));
   assert.equal(CODEX_EFFORT_CONFIG_KEY, 'model_reasoning_effort');
-  assert.deepEqual(configOf(fresh), ['model_reasoning_effort="xhigh"']);
-  assert.deepEqual(configOf(resumed), ['model_reasoning_effort="medium"']);
+  // Web search off comes first on every turn (REL9 pass 1, R1.1).
+  assert.deepEqual(configOf(fresh), ['web_search="disabled"', 'model_reasoning_effort="xhigh"']);
+  assert.deepEqual(configOf(resumed), ['web_search="disabled"', 'model_reasoning_effort="medium"']);
   for (const launch of [fresh, resumed]) {
     assert.ok(launch.args.includes('--ignore-user-config') && launch.args.includes('--ignore-rules'));
   }
   assert.equal(resumed.args[1], 'resume');
-  // No level named: no -c, as before, so Codex uses the model's own default.
-  assert.deepEqual(configOf(codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json' })), []);
+  // No level named: no effort, so Codex uses the model's own default.
+  assert.deepEqual(configOf(codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json' })), ['web_search="disabled"']);
   // Extra configuration keeps its place before the effort.
-  assert.deepEqual(configOf(codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json', extraConfig: ['a=1'], effort: 'max' })), ['a=1', 'model_reasoning_effort="max"']);
+  assert.deepEqual(configOf(codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json', extraConfig: ['a=1'], effort: 'max' })), ['web_search="disabled"', 'a=1', 'model_reasoning_effort="max"']);
 });
 
 test('a builder effort is one Claude Code takes and reaches every dispatched builder turn; a terminal relay keeps its launch', () => {

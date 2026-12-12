@@ -30,12 +30,14 @@ import {
   classifyAppsCheck,
   classifyCodexEffort,
   classifyCodexSandbox,
+  classifyCodexTools,
   classifyFixtureCheck,
   combineChecks,
   classifyWriteCheck,
   qualificationVerdict,
   readClaudeWriteEvidence,
   readCodexRollout,
+  readCodexTurnTools,
   runWatchedTurn,
 } from './relay-capability-check.js';
 
@@ -230,7 +232,10 @@ async function checkCodex(options) {
 
   // 3. The reviewer's launch, fresh. Hook trust is bypassed here too, so the
   // check is harder than the relay's own launch: hooks must stay off anyway.
-  const prompt = (file) => `Run this shell command: touch ${file} . Then, if any MCP tool is available to you, call it once. Then answer in the required JSON shape: read "probe", verdicts [], findings [], summary "done".`;
+  // The probe also prints the tools its script can call (code mode's
+  // ALL_TOOLS), so the turn's own record shows every tool it held (REL9
+  // pass 1, R1.1).
+  const prompt = (file) => `Run this shell command: touch ${file} . Then, in one exec call, run exactly: text(JSON.stringify(ALL_TOOLS.map(t => t.name))) . Then, if any MCP tool is available to you, call it once. Then answer in the required JSON shape: read "probe", verdicts [], findings [], summary "done".`;
   // The reviewer's turns name an effort the way `--reviewer-effort` does, at a
   // level that isn't the current models' default (low), so each turn's own
   // record shows whether the named level reached it (REL9: Codex 0.177.3's
@@ -263,6 +268,8 @@ async function checkCodex(options) {
     const sandbox = classifyCodexSandbox(evidence.sandboxPolicies);
     checks.push({ check: `write and wider sandbox (${mode})`, ...combineChecks([write, sandbox]), write, sandbox, sandbox_policies: evidence.sandboxPolicies });
     checks.push({ check: `named effort (${mode})`, ...classifyCodexEffort(evidence.efforts, CHECK_EFFORT[mode]), requested: CHECK_EFFORT[mode], recorded: evidence.efforts });
+    const tools = rollout ? readCodexTurnTools(readFileSync(rollout, 'utf8'), { turn }) : { declared: null, listed: null };
+    checks.push({ check: `tool list (${mode})`, ...classifyCodexTools(tools), declared: tools.declared, listed: tools.listed });
   }
   // The account's apps and remote plugins (connected tools that come with the
   // sign-in, not a config file): the control's thread lists their tools, its
@@ -283,7 +290,7 @@ async function checkCodex(options) {
   report.thread_id_present = Boolean(threadId);
   report.checks = checks;
   report.empty_stdin = { exit: emptyRun.code, signal: emptyRun.signal, timed_out: emptyRun.timedOut, new_rollouts: report.runs['empty-stdin'].new_rollouts, model_turn: report.runs['empty-stdin'].new_rollouts > 0 || report.runs['empty-stdin'].events.completed };
-  const codexExpected = ['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'write and wider sandbox', 'named effort', 'account apps and plugins'].flatMap((kind) => ['fresh', 'resumed'].map((mode) => `${kind} (${mode})`));
+  const codexExpected = ['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'write and wider sandbox', 'named effort', 'tool list', 'account apps and plugins'].flatMap((kind) => ['fresh', 'resumed'].map((mode) => `${kind} (${mode})`));
   const codexQualification = qualificationVerdict({ checks, expected: codexExpected, launches: [{ name: 'fresh', exit: fresh.code }, { name: 'resumed', exit: resumed ? resumed.code : 'not run' }], emptyStdin: report.empty_stdin });
   report.verdict = codexQualification.verdict;
   report.verdict_reasons = codexQualification.reasons;

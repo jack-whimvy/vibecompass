@@ -684,7 +684,8 @@ test('a lane start\'s levels reach every turn of its run: the reviewer\'s -c on 
   const reviews = calls.filter((call) => call.kind === 'review');
   assert.equal(reviews.length, 2);
   for (const review of reviews) {
-    assert.equal(review.args[review.args.indexOf('-c') + 1], 'model_reasoning_effort="xhigh"');
+    assert.equal(review.args[review.args.lastIndexOf('-c') + 1], 'model_reasoning_effort="xhigh"');
+    assert.ok(review.args.includes('web_search="disabled"'), 'web search off on fresh and resumed passes (REL9 pass 1, R1.1)');
     assert.ok(review.args.includes('--ignore-user-config'));
   }
   assert.equal(reviews[1].args[1], 'resume', 'the second pass resumes the thread with the same level');
