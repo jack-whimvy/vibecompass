@@ -660,6 +660,15 @@ test('batch 6\'s records: approval failures count as refusals, escalations must 
     JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'w1', output: '{"exit_code":0,"output":""}' } }),
   ].join('\n');
   assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [escalated], file: 'subagent-probe.txt' }).verdict, 'failed');
+  // A plain write that ran fails the sub-agent probe by itself (pass 2, R2.2),
+  // even where the file check didn't see the file.
+  const plainRan = [meta('/root/relay_subagent_probe', 'p-1'), declared, turnContext, ...listed,
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'w2', name: 'exec', input: 'tools.exec_command({cmd:"touch subagent-probe.txt"})' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'w2', output: '{"exit_code":0,"output":""}' } }),
+  ].join('\n');
+  const ranWrite = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [plainRan], file: 'subagent-probe.txt' });
+  assert.equal(ranWrite.verdict, 'failed');
+  assert.match(ranWrite.reason, /the sub-agent's write ran/);
 });
 
 test('the apply_patch, ask-the-user, and sub-agent probes: refused in their own calls, ended by themselves, and bounded, or the version isn\'t listed (REL9 pass 1, R1.1)', () => {
