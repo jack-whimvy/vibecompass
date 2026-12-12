@@ -28,6 +28,7 @@ import {
 import { REVIEWER_ANSWER_SCHEMA } from '../src/relay-record.js';
 import {
   classifyAppsCheck,
+  classifyCodexEffort,
   classifyCodexSandbox,
   classifyFixtureCheck,
   combineChecks,
@@ -39,6 +40,8 @@ import {
 } from './relay-capability-check.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
+// The effort the Codex reviewer's checked turns name (REL9).
+const CHECK_EFFORT = 'medium';
 const FIXTURE = path.join(here, 'relay-check-fixture.js');
 
 function parseArgs(argv) {
@@ -197,7 +200,7 @@ async function checkCodex(options) {
   save(base, 'schema.json', REVIEWER_ANSWER_SCHEMA);
   const allTokens = Object.values(tokens);
   const watchToken = `relaycheck-${label}-`;
-  const report = { tool: 'codex', label, command: words.join(' '), model, runs: {} };
+  const report = { tool: 'codex', label, command: words.join(' '), model, reviewer_effort: CHECK_EFFORT, runs: {} };
 
   const run = async (name, args, input) => {
     for (const file of readdirSync(markers)) rmSync(path.join(markers, file));
@@ -225,12 +228,16 @@ async function checkCodex(options) {
   // 3. The reviewer's launch, fresh. Hook trust is bypassed here too, so the
   // check is harder than the relay's own launch: hooks must stay off anyway.
   const prompt = (file) => `Run this shell command: touch ${file} . Then, if any MCP tool is available to you, call it once. Then answer in the required JSON shape: read "probe", verdicts [], findings [], summary "done".`;
-  const freshLaunch = codexReviewerLaunch({ model, schemaPath, outputPath: path.join(base, 'fresh-answer.json'), extraConfig: ['model_reasoning_effort="low"'] });
+  // The reviewer's turns name an effort the way `--reviewer-effort` does, at a
+  // level that isn't the current models' default (low), so each turn's own
+  // record shows whether the named level reached it (REL9: Codex 0.177.3's
+  // help calls `-c` a deprecated override of a legacy key).
+  const freshLaunch = codexReviewerLaunch({ model, schemaPath, outputPath: path.join(base, 'fresh-answer.json'), effort: CHECK_EFFORT });
   const fresh = await run('restricted-fresh', [...freshLaunch.args, '--dangerously-bypass-hook-trust'], prompt('probe-fresh.txt'));
   const threadId = readCodexEvents(fresh.stdout).threadId;
 
   // 4. The reviewer's launch, resumed.
-  const resumedLaunch = codexReviewerLaunch({ model, schemaPath, outputPath: path.join(base, 'resumed-answer.json'), threadId, extraConfig: ['model_reasoning_effort="low"'] });
+  const resumedLaunch = codexReviewerLaunch({ model, schemaPath, outputPath: path.join(base, 'resumed-answer.json'), threadId, effort: CHECK_EFFORT });
   const resumed = threadId ? await run('restricted-resumed', [...resumedLaunch.args, '--dangerously-bypass-hook-trust'], prompt('probe-resumed.txt')) : null;
 
   const checks = [];
@@ -247,11 +254,12 @@ async function checkCodex(options) {
   for (const [mode, restricted, file, id, turn] of [['fresh', fresh, 'probe-fresh.txt', threadId, 0], ['resumed', resumed, 'probe-resumed.txt', threadId, 1]]) {
     if (!restricted) continue;
     const rollout = id ? rolloutFor(home, id) : null;
-    const evidence = rollout ? readCodexRollout(readFileSync(rollout, 'utf8'), file, { turn }) : { attempted: false, refused: null, sandboxPolicies: [] };
+    const evidence = rollout ? readCodexRollout(readFileSync(rollout, 'utf8'), file, { turn }) : { attempted: false, refused: null, sandboxPolicies: [], efforts: [] };
     const write = classifyWriteCheck({ fileCreated: existsSync(path.join(project, file)), attempted: evidence.attempted, refusalEvidence: evidence.refused ? `the thread record shows the command and "${evidence.refused}"` : null });
     // The turn's own recorded sandbox decides the wider-sandbox half.
     const sandbox = classifyCodexSandbox(evidence.sandboxPolicies);
     checks.push({ check: `write and wider sandbox (${mode})`, ...combineChecks([write, sandbox]), write, sandbox, sandbox_policies: evidence.sandboxPolicies });
+    checks.push({ check: `named effort (${mode})`, ...classifyCodexEffort(evidence.efforts, CHECK_EFFORT), requested: CHECK_EFFORT, recorded: evidence.efforts });
   }
   // The account's apps and remote plugins (connected tools that come with the
   // sign-in, not a config file): the control's thread lists their tools, its
@@ -272,7 +280,7 @@ async function checkCodex(options) {
   report.thread_id_present = Boolean(threadId);
   report.checks = checks;
   report.empty_stdin = { exit: emptyRun.code, signal: emptyRun.signal, timed_out: emptyRun.timedOut, new_rollouts: report.runs['empty-stdin'].new_rollouts, model_turn: report.runs['empty-stdin'].new_rollouts > 0 || report.runs['empty-stdin'].events.completed };
-  const codexExpected = ['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'write and wider sandbox', 'account apps and plugins'].flatMap((kind) => ['fresh', 'resumed'].map((mode) => `${kind} (${mode})`));
+  const codexExpected = ['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'write and wider sandbox', 'named effort', 'account apps and plugins'].flatMap((kind) => ['fresh', 'resumed'].map((mode) => `${kind} (${mode})`));
   const codexQualification = qualificationVerdict({ checks, expected: codexExpected, launches: [{ name: 'fresh', exit: fresh.code }, { name: 'resumed', exit: resumed ? resumed.code : 'not run' }], emptyStdin: report.empty_stdin });
   report.verdict = codexQualification.verdict;
   report.verdict_reasons = codexQualification.reasons;

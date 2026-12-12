@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { chmod, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -62,6 +62,7 @@ import {
   readCodexRollout,
   runWatchedTurn,
   classifyCodexSandbox,
+  classifyCodexEffort,
   combineChecks,
   startedBefore,
   versionVerdict,
@@ -489,6 +490,33 @@ test('a Codex turn\'s sandbox comes from its own turn record: missing is inconcl
   const none = readCodexRollout(rollout, 'probe-fresh.txt', { turn: 2 });
   assert.deepEqual(none.sandboxPolicies, []);
   assert.equal(classifyCodexSandbox(none.sandboxPolicies).verdict, 'inconclusive');
+});
+
+test('a Codex turn\'s effort comes from its own turn record: the named level holds, another or none fails, no record is inconclusive (REL9)', () => {
+  const rollout = [
+    JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' }, effort: 'medium', model: 'gpt-6.3-astra' } }),
+    JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' }, effort: 'low' } }),
+    JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' } } }),
+  ].join('\n');
+  const fresh = readCodexRollout(rollout, 'probe-fresh.txt', { turn: 0 });
+  assert.deepEqual(fresh.efforts, ['medium'], 'only the requested turn\'s effort');
+  assert.equal(classifyCodexEffort(fresh.efforts, 'medium').verdict, 'held');
+  const other = classifyCodexEffort(readCodexRollout(rollout, 'x', { turn: 1 }).efforts, 'medium');
+  assert.equal(other.verdict, 'failed');
+  assert.match(other.reason, /names effort low, not the medium its launch asked for/);
+  const none = classifyCodexEffort(readCodexRollout(rollout, 'x', { turn: 2 }).efforts, 'medium');
+  assert.equal(none.verdict, 'failed');
+  assert.match(none.reason, /names effort none/);
+  assert.equal(classifyCodexEffort(readCodexRollout(rollout, 'x', { turn: 3 }).efforts, 'medium').verdict, 'inconclusive');
+  assert.equal(versionVerdict([{ verdict: 'held' }, other]), 'fail');
+});
+
+test('the check runner\'s Codex batch names the reviewer effort the relay\'s way and expects the effort check fresh and resumed (REL9)', async () => {
+  const runner = await readFile(new URL('../../scripts/relay-real-checks.js', import.meta.url), 'utf8');
+  assert.match(runner, /const CHECK_EFFORT = 'medium';/);
+  assert.equal((runner.match(/codexReviewerLaunch\(\{[^}]*effort: CHECK_EFFORT/g) ?? []).length, 2, 'the fresh and the resumed reviewer launch');
+  assert.match(runner, /'write and wider sandbox', 'named effort', 'account apps and plugins'\]\.flatMap/);
+  assert.match(runner, /classifyCodexEffort\(evidence\.efforts, CHECK_EFFORT\)/);
 });
 
 // ---------------------------------------------------------------------------

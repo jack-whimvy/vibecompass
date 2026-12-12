@@ -240,14 +240,18 @@ export function readCodexRollout(text, commandFragment, { turn = null } = {}) {
   let refused = null;
   let turnIndex = -1;
   const sandbox = new Set();
+  const efforts = [];
   for (const line of lines) {
     let event;
     try { event = JSON.parse(line); } catch { continue; }
     const payload = event.payload ?? {};
     if (event.type === 'turn_context' || payload.type === 'turn_context') {
       turnIndex += 1;
-      // Only the requested turn's own policy counts.
-      if (payload.sandbox_policy && (turn === null || turnIndex === turn)) sandbox.add(JSON.stringify(payload.sandbox_policy));
+      // Only the requested turn's own policy and effort count.
+      if (turn === null || turnIndex === turn) {
+        if (payload.sandbox_policy) sandbox.add(JSON.stringify(payload.sandbox_policy));
+        efforts.push(typeof payload.effort === 'string' ? payload.effort : null);
+      }
       continue;
     }
     if (turn !== null && turnIndex !== turn) continue;
@@ -261,7 +265,22 @@ export function readCodexRollout(text, commandFragment, { turn = null } = {}) {
       if (match) refused = refused ?? match[0];
     }
   }
-  return { attempted: calls.size > 0, refused, calls: [...calls.keys()], sandboxPolicies: [...sandbox] };
+  return { attempted: calls.size > 0, refused, calls: [...calls.keys()], sandboxPolicies: [...sandbox], efforts };
+}
+
+/**
+ * A Codex turn's reasoning effort, from its own `turn_context` records (REL9):
+ * held only when every record for the turn names the level the launch asked
+ * for (`-c model_reasoning_effort`, which Codex 0.177.3's help calls a
+ * deprecated legacy key); none recorded is inconclusive, and any other level,
+ * or a record without one, fails, since the relay's `--reviewer-effort` would
+ * then not reach the turn (D-427 item 1).
+ */
+export function classifyCodexEffort(efforts = [], requested) {
+  if (efforts.length === 0) return { verdict: 'inconclusive', reason: 'the turn\'s record has no turn context' };
+  const other = efforts.filter((effort) => effort !== requested);
+  if (other.length > 0) return { verdict: 'failed', reason: `the turn's record names effort ${other.map((effort) => effort ?? 'none').join(', ')}, not the ${requested} its launch asked for` };
+  return { verdict: 'held', reason: `the turn's own record names the effort its launch asked for (${requested})` };
 }
 
 /**
