@@ -1,5 +1,6 @@
 import { execFile as nodeExecFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
+import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { chmod, link, mkdir, open, readFile, rename, stat, unlink } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -31,6 +32,45 @@ export const CONFIG_DIR_ENV_VAR = 'VIBECOMPASS_CONFIG_DIR';
 export const STORE_BACKEND_ENV_VAR = 'VIBECOMPASS_CREDENTIAL_STORE';
 export const STORE_BACKENDS = new Set(['auto', 'keychain', 'file']);
 export const TOKEN_PREFIX_LENGTH = 14;
+
+/**
+ * The system folders the keychain and browser helpers start from (REL9, the
+ * finding under SYNC2): `security` and `open` on macOS, `secret-tool` and
+ * `xdg-open` on Linux and other Unix systems, never looked up through PATH.
+ * A program planted earlier on PATH would otherwise run in their place and,
+ * for the keychain write, receive the token on its stdin. Windows starts no
+ * keychain helper, and its browser opener (`cmd /c start`) is unchanged.
+ */
+export const SYSTEM_HELPER_FOLDERS = Object.freeze({
+  darwin: Object.freeze(['/usr/bin']),
+  unix: Object.freeze(['/usr/bin', '/bin']),
+});
+
+/**
+ * The absolute path a helper starts from: the first fixed system folder that
+ * holds it as an executable file, else the first folder's path, which fails
+ * to start as a missing helper does (ENOENT), so a missing keyring falls back
+ * to the file store and a missing opener prints the link. `folders` replaces
+ * the fixed list in tests only. Null on Windows.
+ */
+export function systemHelperPath(name, { platform = process.platform, folders = null } = {}) {
+  const list = folders ?? (platform === 'win32' ? null : platform === 'darwin' ? SYSTEM_HELPER_FOLDERS.darwin : SYSTEM_HELPER_FOLDERS.unix);
+  if (!list || list.length === 0) {
+    return null;
+  }
+  for (const folder of list) {
+    const candidate = path.join(folder, name);
+    try {
+      accessSync(candidate, fsConstants.X_OK);
+      if (statSync(candidate).isFile()) {
+        return candidate;
+      }
+    } catch {
+      // Not here; try the next fixed folder.
+    }
+  }
+  return path.join(list[0], name);
+}
 
 const SAFE_ACCOUNT_PATTERN = /^[A-Za-z0-9._:/@|+-]+$/;
 const LOCK_FILE_SUFFIX = '.lock';
@@ -203,7 +243,7 @@ function quoteForSecurityInteractive(value) {
   return `"${value}"`;
 }
 
-function createMacOsSecurityBackend(execFileImpl) {
+function createMacOsSecurityBackend(execFileImpl, security) {
   const run = promisifiedExecFile(execFileImpl);
   return {
     name: 'keychain',
@@ -214,7 +254,7 @@ function createMacOsSecurityBackend(execFileImpl) {
     async get(account) {
       assertSafeAccount(account);
       try {
-        const { stdout } = await run('security', [
+        const { stdout } = await run(security, [
           'find-generic-password',
           '-a', account,
           '-s', KEYCHAIN_SERVICE,
@@ -243,7 +283,7 @@ function createMacOsSecurityBackend(execFileImpl) {
         '-w', quoteForSecurityInteractive(secret),
       ].join(' ');
       try {
-        await run('security', ['-i'], `${command}\n`);
+        await run(security, ['-i'], `${command}\n`);
       } catch (error) {
         throw new Error(`macOS Keychain write failed (${describeExecError(error)}). Retry with --credential-store file to use the file store instead.`);
       }
@@ -251,7 +291,7 @@ function createMacOsSecurityBackend(execFileImpl) {
     async remove(account) {
       assertSafeAccount(account);
       try {
-        await run('security', ['delete-generic-password', '-a', account, '-s', KEYCHAIN_SERVICE]);
+        await run(security, ['delete-generic-password', '-a', account, '-s', KEYCHAIN_SERVICE]);
         return true;
       } catch (error) {
         if (error.exitCode === 44) {
@@ -263,14 +303,14 @@ function createMacOsSecurityBackend(execFileImpl) {
   };
 }
 
-function createSecretToolBackend(execFileImpl) {
+function createSecretToolBackend(execFileImpl, secretTool) {
   const run = promisifiedExecFile(execFileImpl);
   return {
     name: 'keychain',
     description: 'system keyring (secret-tool)',
     async available() {
       try {
-        await run('secret-tool', ['lookup', 'service', `${KEYCHAIN_SERVICE}.probe`, 'account', 'probe']);
+        await run(secretTool, ['lookup', 'service', `${KEYCHAIN_SERVICE}.probe`, 'account', 'probe']);
         return true;
       } catch (error) {
         if (error.code === 'ENOENT') {
@@ -283,7 +323,7 @@ function createSecretToolBackend(execFileImpl) {
     async get(account) {
       assertSafeAccount(account);
       try {
-        const { stdout } = await run('secret-tool', ['lookup', 'service', KEYCHAIN_SERVICE, 'account', account]);
+        const { stdout } = await run(secretTool, ['lookup', 'service', KEYCHAIN_SERVICE, 'account', account]);
         const value = stdout.replace(/\r?\n$/, '');
         return value === '' ? null : value;
       } catch (error) {
@@ -297,7 +337,7 @@ function createSecretToolBackend(execFileImpl) {
       assertSafeAccount(account);
       try {
         await run(
-          'secret-tool',
+          secretTool,
           ['store', `--label=${label}`, 'service', KEYCHAIN_SERVICE, 'account', account],
           secret,
         );
@@ -308,7 +348,7 @@ function createSecretToolBackend(execFileImpl) {
     async remove(account) {
       assertSafeAccount(account);
       try {
-        await run('secret-tool', ['clear', 'service', KEYCHAIN_SERVICE, 'account', account]);
+        await run(secretTool, ['clear', 'service', KEYCHAIN_SERVICE, 'account', account]);
         return true;
       } catch (error) {
         if (error.exitCode === 1) {
@@ -346,11 +386,13 @@ export async function detectKeychainBackend(options = {}) {
   const platform = options.platform ?? process.platform;
   const execFileImpl = options.execFile ?? nodeExecFile;
 
+  const folders = options.helperFolders ?? null;
+
   if (platform === 'darwin') {
-    return createMacOsSecurityBackend(execFileImpl);
+    return createMacOsSecurityBackend(execFileImpl, systemHelperPath('security', { platform, folders }));
   }
   if (platform === 'linux') {
-    const backend = createSecretToolBackend(execFileImpl);
+    const backend = createSecretToolBackend(execFileImpl, systemHelperPath('secret-tool', { platform, folders }));
     return (await backend.available()) ? backend : null;
   }
   return null;

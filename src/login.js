@@ -9,6 +9,7 @@ import {
   credentialStoreOptionsFrom,
   normalizeApiUrl,
   storeSyncCredential,
+  systemHelperPath,
 } from './credential-store.js';
 import { PACKAGE_VERSION } from './version.js';
 
@@ -228,11 +229,14 @@ async function postJson(fetchImpl, apiUrl, routeName, body, timing) {
 async function openBrowser(url, environment) {
   const platform = environment.runtime?.platform ?? process.platform;
   const execFileImpl = environment.runtime?.execFile ?? nodeExecFile;
+  const folders = environment.runtime?.helperFolders ?? null;
+  // The opener starts from a fixed system folder, never through PATH (REL9);
+  // Windows keeps `cmd /c start`.
   const [file, args] = platform === 'darwin'
-    ? ['open', [url]]
+    ? [systemHelperPath('open', { platform, folders }), [url]]
     : platform === 'win32'
       ? ['cmd', ['/c', 'start', '', url]]
-      : ['xdg-open', [url]];
+      : [systemHelperPath('xdg-open', { platform, folders }), [url]];
   return new Promise((resolve) => {
     try {
       execFileImpl(file, args, { windowsHide: true }, (error) => resolve(!error));

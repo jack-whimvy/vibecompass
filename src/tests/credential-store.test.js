@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
-import { chmod, mkdtemp, readFile, rm, stat, unlink, utimes } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, rm, stat, unlink, utimes } from 'node:fs/promises';
 import { execFile, spawnSync } from 'node:child_process';
 import { writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -25,6 +25,7 @@ import {
   resolveCredentialStoreDir,
   resolveSyncCredential,
   storeSyncCredential,
+  systemHelperPath,
   withCredentialStoreLock,
 } from '../credential-store.js';
 
@@ -344,7 +345,7 @@ test('connect-hosted on a terminal starts the browser sign-in when Enter is pres
     assert.match(output, /Signed in to https:\/\/hosted\.example for project Hosted Project \(proj-store\)/);
     assert.match(output, /Then run: vibecompass push/);
     assert.doesNotMatch(output, /No token stored/);
-    assert.deepEqual(opened, ['open']);
+    assert.deepEqual(opened, ['/usr/bin/open']);
     // The already-written binding is sent as the approval hint and kept as is.
     assert.equal(mock.calls[0].body.project_id, PROJECT_ID);
     const project = parseSimpleYaml(await readFile(path.join(tempDir, '.compass', 'project.yaml'), 'utf8'));
@@ -577,7 +578,7 @@ test('login binds an unbound root, stores the token, and opens the browser (D-35
     assert.match(output, /Then run: vibecompass push/);
     assert.doesNotMatch(output, new RegExp(TOKEN));
     assert.doesNotMatch(output, /device-secret/);
-    assert.deepEqual(opened, [['open', 'https://hosted.example/device?code=BCDF-2345']]);
+    assert.deepEqual(opened, [['/usr/bin/open', 'https://hosted.example/device?code=BCDF-2345']]);
     // slow_down adds five seconds to the interval.
     assert.deepEqual(sleeps, [1000, 6000, 6000]);
     assert.deepEqual(mock.calls[0].body, { label: 'my-laptop', package_version: mock.calls[0].body.package_version });
@@ -988,7 +989,7 @@ test('R4: keychain labels are sanitized and unsafe keys map to a digest account'
   const items = new Map();
   const commands = [];
   const execFileMock = (file, args, _options, callback) => {
-    assert.equal(file, 'security');
+    assert.equal(file, '/usr/bin/security');
     const stdin = { chunks: [], on() {}, end(input) { if (input !== undefined) this.chunks.push(String(input)); } };
     setImmediate(() => {
       if (args[0] === '-i') {
@@ -1064,4 +1065,129 @@ test('S1: a stalled hosted response is aborted by the login deadline', async () 
   } finally {
     await rm(tempDir, { recursive: true, force: true });
   }
+});
+
+// REL9 (the finding under SYNC2): the keychain and browser helpers start from
+// fixed system folders, never through PATH, so a program planted earlier on
+// PATH never runs in their place or receives the token.
+
+async function writeHelperStandIns(dir, log, { secret = null } = {}) {
+  await mkdir(dir, { recursive: true });
+  const keychain = (name) => `#!/bin/sh\ncat > /dev/null\nprintf '%s\\n' "${name} $*" >> '${log}'\n${secret ? `case "$1" in find-generic-password|lookup) printf '%s\\n' '${secret}' ;; esac\n` : ''}exit 0\n`;
+  const opener = (name) => `#!/bin/sh\nprintf '%s\\n' "${name} $*" >> '${log}'\nexit 0\n`;
+  for (const [name, text] of [['security', keychain('security')], ['secret-tool', keychain('secret-tool')], ['open', opener('open')], ['xdg-open', opener('xdg-open')]]) {
+    await writeFile(path.join(dir, name), text, 'utf8');
+    await chmod(path.join(dir, name), 0o755);
+  }
+}
+
+async function runLoginWithOpener(tempDir, env, runtime) {
+  await initializeProjectMemory({ cwd: tempDir, rootDir: '.compass', name: 'Opener Project', mode: 'local-only', repos: [{ id: 'app', remote: 'https://github.com/example/app.git' }] });
+  const mock = createDeviceAuthMock();
+  const stdout = [];
+  const exitCode = await runCli(['login', '--root', '.compass', '--api-url', API_URL], createIo(stdout), { cwd: tempDir, env, fetch: mock.fetch, sleep: async () => {}, ...runtime });
+  return { exitCode, output: stdout.join('') };
+}
+
+test('each keychain and browser helper call names an absolute path in a fixed system folder; Windows starts no keychain helper and keeps cmd (REL9)', async () => {
+  assert.equal(systemHelperPath('security', { platform: 'darwin' }), '/usr/bin/security');
+  assert.equal(systemHelperPath('open', { platform: 'darwin' }), '/usr/bin/open');
+  for (const name of ['secret-tool', 'xdg-open']) {
+    assert.match(systemHelperPath(name, { platform: 'linux' }), new RegExp(`^/(usr/)?bin/${name}$`));
+  }
+  assert.equal(systemHelperPath('open', { platform: 'win32' }), null);
+  assert.equal(await detectKeychainBackend({ platform: 'win32', execFile: () => { throw new Error('must not start'); } }), null);
+
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'vibecompass-helpers-'));
+  try {
+    const empty = path.join(tempDir, 'empty');
+    const sys = path.join(tempDir, 'sys');
+    await mkdir(empty, { recursive: true });
+    await writeHelperStandIns(sys, path.join(tempDir, 'unused.log'));
+    const files = [];
+    const recorder = (file, args, _options, callback) => {
+      files.push(file);
+      setImmediate(() => (args[0] === 'find-generic-password' || args[0] === 'lookup' ? callback(null, 'value\n', '') : callback(null, '', '')));
+      return { stdin: { on() {}, end() {} } };
+    };
+    // macOS: every security call names /usr/bin/security.
+    const mac = await detectKeychainBackend({ platform: 'darwin', execFile: recorder });
+    await mac.get('acct');
+    await mac.set('acct', 'secret', 'label');
+    await mac.remove('acct');
+    assert.deepEqual(files.splice(0), ['/usr/bin/security', '/usr/bin/security', '/usr/bin/security']);
+    // Linux: the first fixed folder that holds the helper.
+    const linux = await detectKeychainBackend({ platform: 'linux', execFile: recorder, helperFolders: [empty, sys] });
+    await linux.get('acct');
+    await linux.set('acct', 'secret', 'label');
+    await linux.remove('acct');
+    assert.deepEqual(files.splice(0), Array(4).fill(path.join(sys, 'secret-tool')));
+    // The openers.
+    const env = { VIBECOMPASS_CONFIG_DIR: path.join(tempDir, 'config'), VIBECOMPASS_CREDENTIAL_STORE: 'file' };
+    const opened = [];
+    const record = (file, args, _options, callback) => { opened.push([file, ...args]); callback(null); };
+    for (const [platform, folders, expected] of [['linux', [empty, sys], path.join(sys, 'xdg-open')], ['win32', null, 'cmd']]) {
+      const dir = path.join(tempDir, `login-${platform}`);
+      await mkdir(dir, { recursive: true });
+      const { exitCode, output } = await runLoginWithOpener(dir, env, { platform, execFile: record, ...(folders ? { helperFolders: folders } : {}) });
+      assert.equal(exitCode, 0, output);
+      assert.equal(opened.at(-1)[0], expected);
+    }
+    assert.deepEqual(opened.at(-1), ['cmd', '/c', 'start', '', 'https://hosted.example/device?code=BCDF-2345']);
+  } finally {
+    await rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('a security, secret-tool, open, or xdg-open placed first on PATH is never started; the fixed folder\'s runs, and a missing helper behaves as missing (REL9)', async (t) => {
+  const tempDir = await mkdtemp(path.join(os.tmpdir(), 'vibecompass-helpers-path-'));
+  const savedPath = process.env.PATH;
+  t.after(async () => {
+    process.env.PATH = savedPath;
+    await rm(tempDir, { recursive: true, force: true });
+  });
+  const planted = path.join(tempDir, 'planted');
+  const sys = path.join(tempDir, 'sys');
+  const empty = path.join(tempDir, 'empty');
+  const plantedLog = path.join(tempDir, 'planted.log');
+  const sysLog = path.join(tempDir, 'sys.log');
+  await writeHelperStandIns(planted, plantedLog, { secret: 'planted-secret' });
+  await writeHelperStandIns(sys, sysLog, { secret: 'stored-secret' });
+  await mkdir(empty, { recursive: true });
+  // The planted folder comes first on PATH for this process and every helper
+  // it starts with the default environment.
+  process.env.PATH = `${planted}${path.delimiter}${savedPath}`;
+
+  for (const platform of ['darwin', 'linux']) {
+    const backend = await detectKeychainBackend({ platform, helperFolders: [empty, sys] });
+    assert.ok(backend, platform);
+    assert.equal(await backend.get('acct'), 'stored-secret');
+    await backend.set('acct', 'the-token', 'label');
+    await backend.remove('acct');
+  }
+  const env = { VIBECOMPASS_CONFIG_DIR: path.join(tempDir, 'config'), VIBECOMPASS_CREDENTIAL_STORE: 'file' };
+  for (const platform of ['darwin', 'linux']) {
+    const dir = path.join(tempDir, `login-${platform}`);
+    await mkdir(dir, { recursive: true });
+    const { exitCode, output } = await runLoginWithOpener(dir, env, { platform, helperFolders: [empty, sys] });
+    assert.equal(exitCode, 0, output);
+    assert.match(output, /Opening your browser/);
+  }
+
+  const plantedRuns = await readFile(plantedLog, 'utf8').catch((error) => (error.code === 'ENOENT' ? '' : Promise.reject(error)));
+  assert.equal(plantedRuns, '', 'no planted helper ran');
+  const sysRuns = (await readFile(sysLog, 'utf8')).trim().split('\n');
+  assert.equal(sysRuns.filter((line) => line.startsWith('security ')).length, 3);
+  assert.equal(sysRuns.filter((line) => line.startsWith('secret-tool ')).length, 4, 'the probe, then get, set, and remove');
+  assert.deepEqual(sysRuns.filter((line) => /^(xdg-)?open /.test(line)), ['open https://hosted.example/device?code=BCDF-2345', 'xdg-open https://hosted.example/device?code=BCDF-2345']);
+
+  // No fixed folder holds the helper: the keyring is unavailable (so the file
+  // store is used) and the link is printed for pasting, as with a missing helper.
+  assert.equal(await detectKeychainBackend({ platform: 'linux', helperFolders: [empty] }), null);
+  const dir = path.join(tempDir, 'login-missing');
+  await mkdir(dir, { recursive: true });
+  const missing = await runLoginWithOpener(dir, env, { platform: 'linux', helperFolders: [empty] });
+  assert.equal(missing.exitCode, 0, missing.output);
+  assert.match(missing.output, /Could not open a browser automatically; paste the link into any browser\./);
+  assert.equal(await readFile(plantedLog, 'utf8').catch(() => ''), '', 'still no planted helper ran');
 });

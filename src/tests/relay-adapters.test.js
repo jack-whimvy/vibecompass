@@ -31,6 +31,7 @@ import {
   checkBuilderVersion,
   checkClaudeReviewerStream,
   checkReviewerVersion,
+  describeListedReviewers,
   claudeAnswer,
   claudeBuilderLaunch,
   claudeReviewerLaunch,
@@ -106,7 +107,33 @@ test('the package lists only versions whose capability checks held', () => {
   }
   assert.ok(Object.isFrozen(SUPPORTED_REVIEWER_VERSIONS));
   // Exactly the versions the real-tool checks passed on, and no other platform.
-  assert.deepEqual(JSON.parse(JSON.stringify(SUPPORTED_REVIEWER_VERSIONS)), { codex: { darwin: ['0.171.0'] }, claude: { darwin: [] } });
+  assert.deepEqual(JSON.parse(JSON.stringify(SUPPORTED_REVIEWER_VERSIONS)), { codex: { darwin: ['0.171.0', '0.177.3'] }, claude: { darwin: [] } });
+});
+
+test('the shipped list: Codex 0.171.0 and 0.177.3 pass the gate on macOS, a version between or after is refused naming both, and Claude Code stays unlisted (REL9)', () => {
+  for (const version of ['0.171.0', '0.177.3']) {
+    assert.equal(checkReviewerVersion({ tool: 'codex', version, platform: 'darwin' }).ok, true, version);
+    assert.equal(checkReviewerVersion({ tool: 'codex', version, platform: 'linux' }).ok, false, `${version} on linux`);
+  }
+  for (const version of ['0.174.0', '0.177.2', '0.177.4', '0.178.0']) {
+    const refused = checkReviewerVersion({ tool: 'codex', version, platform: 'darwin', otherTool: 'claude' });
+    assert.equal(refused.ok, false, version);
+    assert.match(refused.message, new RegExp(`Codex ${version.replaceAll('.', '\\.')} isn't a supported reviewer version on darwin \\(supported: 0\\.171\\.0, 0\\.177\\.3\\)\\. The relay checks exact versions only\\.`));
+  }
+  assert.match(checkReviewerVersion({ tool: 'claude', version: '2.1.330', platform: 'darwin' }).message, /The Claude Code reviewer isn't enabled on darwin/);
+  assert.match(describeListedReviewers('darwin'), /0\.171\.0, 0\.177\.3/);
+});
+
+test('the effort check against Codex 0.177.3\'s own bundled catalog: gpt-6.3-astra at xhigh passes, a model it lacks is refused (REL9)', async () => {
+  // Codex 0.177.3's `codex debug models --bundled` output, read 2026-12-11,
+  // with each model's slug, default level, and levels kept and the rest cut.
+  const raw = JSON.parse(await readFile(new URL('./fixtures/codex-0.177.3-bundled-catalog.json', import.meta.url), 'utf8'));
+  const catalog = { ok: true, error: null, models: raw.models.map((entry) => ({ slug: entry.slug, defaultLevel: entry.default_reasoning_level, levels: entry.supported_reasoning_levels.map((level) => level.effort) })) };
+  assert.equal(catalog.models.length, 15);
+  assert.equal(checkReviewerEffort({ tool: 'codex', model: 'gpt-6.3-astra', effort: 'xhigh', catalog }).ok, true);
+  assert.equal(checkReviewerEffort({ tool: 'codex', model: 'gpt-6.2-astra', effort: 'xhigh', catalog }).ok, true);
+  assert.match(checkReviewerEffort({ tool: 'codex', model: 'gpt-6.4-astra', effort: 'xhigh', catalog }).message, /gpt-6\.4-astra isn't in this Codex version's bundled model catalog/);
+  assert.match(checkReviewerEffort({ tool: 'codex', model: 'gpt-5.5', effort: 'max', catalog }).message, /gpt-5\.5 doesn't advertise effort max: it takes low, medium, high, xhigh \(default medium\)/);
 });
 
 test('the builder gate: the minimum, and newer versions run with a note', () => {

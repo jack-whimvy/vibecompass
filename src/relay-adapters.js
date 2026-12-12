@@ -18,12 +18,16 @@ import { fileURLToPath } from 'node:url';
  * An adapter with no listed version is not enabled.
  */
 export const SUPPORTED_REVIEWER_VERSIONS = Object.freeze({
-  // Codex 0.171.0 on macOS: session 63's checks, 2026-11-22. The Claude Code
-  // reviewer isn't listed: its read-only git commands can run helpers a
+  // Codex 0.171.0 on macOS: session 63's checks, 2026-11-22. Codex 0.177.3 on
+  // macOS: REL9's checks (batch 5, `gpt-6.3-astra`, the named effort included),
+  // 2026-12-11, run from a separate install through npx. Versions stay exact,
+  // and a newer one is added only when wanted, by a package lane that runs the
+  // checks on it and releases (the founder's choice, 2026-12-11). The Claude
+  // Code reviewer isn't listed: its read-only git commands can run helpers a
   // repository's own configuration names (an fsmonitor hook, a textconv or
   // external diff driver), and nothing confines those helpers to reading
   // (D-419 item 5). Codex runs every command inside its read-only sandbox.
-  codex: Object.freeze({ darwin: Object.freeze(['0.171.0']) }),
+  codex: Object.freeze({ darwin: Object.freeze(['0.171.0', '0.177.3']) }),
   claude: Object.freeze({ darwin: Object.freeze([]) }),
 });
 
