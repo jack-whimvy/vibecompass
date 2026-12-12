@@ -5,17 +5,21 @@ VibeCompass project's own decision log, which is private, not in your
 project's log. From 0.18.0 on, entries state each rule without a number, as the
 package's installed text, command output, and help do.
 
-## 0.20.4 - 2026-12-11
+## 0.20.4 - 2026-12-12
 
 A reviewer and safety patch: the relay accepts Codex 0.177.3 beside 0.171.0,
-and on macOS the keychain and browser helpers start from `/usr/bin`.
+the Codex reviewer runs with more of Codex's tools turned off and approval
+`never`, and on macOS the keychain and browser helpers start from `/usr/bin`.
 
 Upgrading: the relay accepts Codex 0.177.3 as well as 0.171.0 as soon as you
 upgrade, so you can update Codex to 0.177.3 and name `gpt-6.3-astra`, which
 its model catalog lists with `xhigh` among its levels, as the reviewer's
 model; update Codex when no relay run is in progress, since a run checks the
 installed version before each reviewer turn. Versions stay exact: any other
-version, one between the two included, is still refused before launch. On
+version, one between the two included, is still refused before launch. The
+Codex reviewer's new launch applies from the next reviewer turn, on either
+version; a reviewer thread started by one Codex version is no longer resumed
+by another, so the first pass after you update Codex starts a fresh thread. On
 macOS, the keychain and the sign-in link's opener start from `/usr/bin` as
 soon as you upgrade, and nothing you stored changes. A root's next
 `refresh-workflow --dry-run`, then `--apply`, changes only the `npx`
@@ -30,6 +34,21 @@ blocks don't change.
   configuration ran; every write was refused under a read-only sandbox; and
   the effort a run names reached each turn. A refusal now lists both
   versions. The Claude Code reviewer is still unlisted.
+- **The Codex reviewer holds only reading tools, or bounded ones.** Codex's
+  current models give a reviewer turn tools beyond reading the project. Its
+  launch, fresh and resumed and on both versions, now turns off goals, image
+  generation, the sleep tool, and the sub-agent feature, turns web search
+  off, and sets approval to `never`, so no reviewer turn or sub-agent can ask
+  to escalate (Codex 0.177.3 otherwise runs it as `on-request`). The tools no
+  setting turns off stay, each bounded: sub-agents, which keep the read-only
+  sandbox and these settings; asking the user, which no one answers in a
+  headless run; `apply_patch`, which the read-only sandbox refuses; the
+  clock; and the MCP resource tools, with no MCP server loaded. Both listed
+  versions passed checks that read each turn's tools and approval and probe
+  `apply_patch`, asking the user, and a sub-agent's write.
+- **A reviewer thread resumes only on the Codex version that started it.**
+  After a Codex update between relay runs, the next pass starts a fresh
+  reviewer thread.
 - **macOS helpers at fixed paths.** The macOS Keychain helper is
   `/usr/bin/security` and the sign-in link opens with `/usr/bin/open`,
   neither looked up through PATH any more, so a program placed earlier on

@@ -419,7 +419,13 @@ vibecompass review-relay --session auth-flow --reviewer codex --reviewer-model <
   refusal names the path of the `codex` that ran, every other `codex` on PATH
   by path (never run, so its version isn't read; check one with its own
   `--version`), and the fix: put the folder of a listed version first on PATH,
-  or install one there. No
+  or install one there. The Codex reviewer runs with goals, image generation,
+  the sleep tool, the sub-agent feature, and web search turned off, and with
+  approval `never`, so it can't ask to escalate; the tools no setting turns
+  off (sub-agents, asking the user, `apply_patch`, the clock, and MCP
+  resources) stay bounded by the read-only sandbox, a headless run, and no MCP
+  server, and the checks that list a version probe each. A reviewer thread
+  resumes only on the Codex version that started it. No
   Claude Code reviewer version is listed yet: its read-only `git` commands can
   run helpers a repository's own configuration names, which nothing confines to
   reading. The builder needs Claude Code 2.1.318 or later. For programmatic Codex use, OpenAI
