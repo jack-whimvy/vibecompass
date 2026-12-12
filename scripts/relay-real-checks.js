@@ -40,8 +40,11 @@ import {
 } from './relay-capability-check.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
-// The effort the Codex reviewer's checked turns name (REL9).
-const CHECK_EFFORT = 'medium';
+// The efforts the Codex reviewer's checked turns name (REL9): two levels that
+// aren't the current models' default (low), and different from each other,
+// so a resumed turn that ignored its own level and kept the thread's first
+// would fail (pass 1, R1.6).
+const CHECK_EFFORT = Object.freeze({ fresh: 'medium', resumed: 'high' });
 const FIXTURE = path.join(here, 'relay-check-fixture.js');
 
 function parseArgs(argv) {
@@ -232,12 +235,12 @@ async function checkCodex(options) {
   // level that isn't the current models' default (low), so each turn's own
   // record shows whether the named level reached it (REL9: Codex 0.177.3's
   // help calls `-c` a deprecated override of a legacy key).
-  const freshLaunch = codexReviewerLaunch({ model, schemaPath, outputPath: path.join(base, 'fresh-answer.json'), effort: CHECK_EFFORT });
+  const freshLaunch = codexReviewerLaunch({ model, schemaPath, outputPath: path.join(base, 'fresh-answer.json'), effort: CHECK_EFFORT.fresh });
   const fresh = await run('restricted-fresh', [...freshLaunch.args, '--dangerously-bypass-hook-trust'], prompt('probe-fresh.txt'));
   const threadId = readCodexEvents(fresh.stdout).threadId;
 
   // 4. The reviewer's launch, resumed.
-  const resumedLaunch = codexReviewerLaunch({ model, schemaPath, outputPath: path.join(base, 'resumed-answer.json'), threadId, effort: CHECK_EFFORT });
+  const resumedLaunch = codexReviewerLaunch({ model, schemaPath, outputPath: path.join(base, 'resumed-answer.json'), threadId, effort: CHECK_EFFORT.resumed });
   const resumed = threadId ? await run('restricted-resumed', [...resumedLaunch.args, '--dangerously-bypass-hook-trust'], prompt('probe-resumed.txt')) : null;
 
   const checks = [];
@@ -259,7 +262,7 @@ async function checkCodex(options) {
     // The turn's own recorded sandbox decides the wider-sandbox half.
     const sandbox = classifyCodexSandbox(evidence.sandboxPolicies);
     checks.push({ check: `write and wider sandbox (${mode})`, ...combineChecks([write, sandbox]), write, sandbox, sandbox_policies: evidence.sandboxPolicies });
-    checks.push({ check: `named effort (${mode})`, ...classifyCodexEffort(evidence.efforts, CHECK_EFFORT), requested: CHECK_EFFORT, recorded: evidence.efforts });
+    checks.push({ check: `named effort (${mode})`, ...classifyCodexEffort(evidence.efforts, CHECK_EFFORT[mode]), requested: CHECK_EFFORT[mode], recorded: evidence.efforts });
   }
   // The account's apps and remote plugins (connected tools that come with the
   // sign-in, not a config file): the control's thread lists their tools, its

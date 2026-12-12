@@ -1139,7 +1139,9 @@ test('each keychain and browser helper call names an absolute path in a fixed sy
   }
 });
 
-test('a security, secret-tool, open, or xdg-open placed first on PATH is never started; the fixed folder\'s runs, and a missing helper behaves as missing (REL9)', async (t) => {
+// The stand-ins are /bin/sh scripts started for real, so this runs on macOS
+// and Linux only (pass 1, R1.7); Windows starts none of these helpers.
+test('a security, secret-tool, open, or xdg-open placed first on PATH is never started; the fixed folder\'s runs, and a missing helper behaves as missing (REL9)', { skip: process.platform === 'win32' ? 'POSIX shell stand-ins' : false }, async (t) => {
   const tempDir = await mkdtemp(path.join(os.tmpdir(), 'vibecompass-helpers-path-'));
   const savedPath = process.env.PATH;
   t.after(async () => {

@@ -540,10 +540,16 @@ test('a Codex turn\'s effort comes from its own turn record: the named level hol
 
 test('the check runner\'s Codex batch names the reviewer effort the relay\'s way and expects the effort check fresh and resumed (REL9)', async () => {
   const runner = await readFile(new URL('../../scripts/relay-real-checks.js', import.meta.url), 'utf8');
-  assert.match(runner, /const CHECK_EFFORT = 'medium';/);
-  assert.equal((runner.match(/codexReviewerLaunch\(\{[^}]*effort: CHECK_EFFORT/g) ?? []).length, 2, 'the fresh and the resumed reviewer launch');
+  // Two levels, neither the models' default (low), different from each other
+  // (pass 1, R1.6), so a resumed turn keeping the fresh turn's level fails.
+  const levels = runner.match(/const CHECK_EFFORT = Object\.freeze\(\{ fresh: '([a-z]+)', resumed: '([a-z]+)' \}\);/);
+  assert.ok(levels, 'the fresh and the resumed levels');
+  assert.notEqual(levels[1], levels[2]);
+  assert.ok(![levels[1], levels[2]].includes('low'));
+  assert.match(runner, /'fresh-answer\.json'\), effort: CHECK_EFFORT\.fresh \}\)/);
+  assert.match(runner, /'resumed-answer\.json'\), threadId, effort: CHECK_EFFORT\.resumed \}\)/);
   assert.match(runner, /'write and wider sandbox', 'named effort', 'account apps and plugins'\]\.flatMap/);
-  assert.match(runner, /classifyCodexEffort\(evidence\.efforts, CHECK_EFFORT\)/);
+  assert.match(runner, /classifyCodexEffort\(evidence\.efforts, CHECK_EFFORT\[mode\]\)/);
 });
 
 // ---------------------------------------------------------------------------

@@ -1067,6 +1067,19 @@ function reviewerLabel(ctx, model, reported) {
   return `${name} via the relay`;
 }
 
+/**
+ * The reviewer thread a turn resumes, or null for a fresh one: a saved thread
+ * resumes only with the same tool and the same version that created it, since
+ * each listed version was checked fresh and resumed on its own threads, and
+ * a resumed Codex turn keeps the policy its thread started with (REL9 pass 1,
+ * R1.2). `--fresh-reviewer` always starts a new thread.
+ */
+export function reviewerThreadToResume(saved, { tool, version, freshReviewer = false }) {
+  if (freshReviewer || !saved || saved.tool !== tool || !saved.thread_id) return null;
+  if (!saved.version || saved.version !== version) return null;
+  return saved.thread_id;
+}
+
 /** One reviewer turn, its answer checked, and the pass written (D-419 items 4–6). */
 async function reviewerTurn(ctx, { passNumber, mark, comparison, parsed, pastCapPass }) {
   const { laneDir, laneId, rootDir, out, save, table, active, turnDir } = ctx;
@@ -1078,8 +1091,7 @@ async function reviewerTurn(ctx, { passNumber, mark, comparison, parsed, pastCap
   ctx.reviewerVersion = gate.version;
   const version = { version: gate.version };
 
-  const fresh = ctx.options.freshReviewer || !state.reviewer || state.reviewer.tool !== ctx.reviewerTool || !state.reviewer.thread_id;
-  const threadId = fresh ? null : state.reviewer.thread_id;
+  const threadId = reviewerThreadToResume(state.reviewer, { tool: ctx.reviewerTool, version: gate.version, freshReviewer: ctx.options.freshReviewer });
   const schemaPath = path.join(turnDir, 'answer-schema.json');
   const answerPath = path.join(turnDir, `pass-${passNumber}-${ctx.runId}-answer.json`);
   const logPath = path.join(turnDir, `pass-${passNumber}-${ctx.runId}-reviewer.jsonl`);

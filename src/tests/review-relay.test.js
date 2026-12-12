@@ -13,7 +13,7 @@ import { cliSpelling, laneCommandAllowRules } from '../relay-adapters.js';
 import { prepareRelayWrite } from '../relay-record.js';
 import { computeCurrentFingerprints } from '../relay-mark.js';
 import { createProcessTable, emptyRelayState, findMarkedProcesses, readRelayState, saveRelayState } from '../relay-state.js';
-import { coveredRepositories } from '../review-relay.js';
+import { coveredRepositories, reviewerThreadToResume } from '../review-relay.js';
 import { withMemoryRootLock } from '../serialization.js';
 import { REVIEWER_TO_BUILDER_HEADING, readSectionBody } from '../relay-sections.js';
 import { extractReviewLogLines, parseReviewLog } from '../review-log.js';
@@ -191,6 +191,17 @@ test('one pass with findings stops for the builder; a second run on the same rou
   assert.match(second.out, /pass 1 on this round is already recorded; the builder answers it\./);
   assert.equal((await s.standin.calls()).filter((item) => item.kind === 'review').length, 1);
   assert.equal(parse(await s.wip()).passCount, 1);
+});
+
+test('a saved reviewer thread resumes only with the tool and the version that created it (REL9 pass 1, R1.2)', () => {
+  const saved = { tool: 'codex', version: '0.171.0', thread_id: 'thread-9' };
+  assert.equal(reviewerThreadToResume(saved, { tool: 'codex', version: '0.171.0' }), 'thread-9');
+  assert.equal(reviewerThreadToResume(saved, { tool: 'codex', version: '0.177.3' }), null, 'Codex updated between passes: a fresh thread');
+  assert.equal(reviewerThreadToResume({ ...saved, version: undefined }, { tool: 'codex', version: '0.171.0' }), null, 'no saved version: a fresh thread');
+  assert.equal(reviewerThreadToResume(saved, { tool: 'claude', version: '0.171.0' }), null);
+  assert.equal(reviewerThreadToResume(saved, { tool: 'codex', version: '0.171.0', freshReviewer: true }), null);
+  assert.equal(reviewerThreadToResume({ tool: 'codex', version: '0.171.0' }, { tool: 'codex', version: '0.171.0' }), null);
+  assert.equal(reviewerThreadToResume(null, { tool: 'codex', version: '0.171.0' }), null);
 });
 
 test('the loop: a pass, the builder\'s fixed turn, and a resumed reviewer thread until a clean pass', async (t) => {

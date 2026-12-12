@@ -58,8 +58,11 @@ export function systemHelperPath(name, { platform = process.platform, folders = 
   if (!list || list.length === 0) {
     return null;
   }
+  // The fixed folders are POSIX paths whatever the host; folders a test gives
+  // are the host's (pass 1, R1.7).
+  const join = folders ? path.join : path.posix.join;
   for (const folder of list) {
-    const candidate = path.join(folder, name);
+    const candidate = join(folder, name);
     try {
       accessSync(candidate, fsConstants.X_OK);
       if (statSync(candidate).isFile()) {
@@ -69,7 +72,7 @@ export function systemHelperPath(name, { platform = process.platform, folders = 
       // Not here; try the next fixed folder.
     }
   }
-  return path.join(list[0], name);
+  return join(list[0], name);
 }
 
 const SAFE_ACCOUNT_PATTERN = /^[A-Za-z0-9._:/@|+-]+$/;
