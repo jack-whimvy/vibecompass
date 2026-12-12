@@ -16,10 +16,15 @@ upgrade, so you can update Codex to 0.177.3 and name `gpt-6.3-astra`, which
 its model catalog lists with `xhigh` among its levels, as the reviewer's
 model; update Codex when no relay run is in progress, since a run checks the
 installed version before each reviewer turn. Versions stay exact: any other
-version, one between the two included, is still refused before launch. The
-Codex reviewer's new launch applies from the next reviewer turn, on either
-version; a reviewer thread started by one Codex version is no longer resumed
-by another, so the first pass after you update Codex starts a fresh thread. On
+version, one between the two included, is still refused before launch. Each
+version now starts only with the model it was checked with, 0.171.0 with
+`gpt-6.2-astra` and 0.177.3 with `gpt-6.3-astra`, so change
+`--reviewer-model` in the same step as Codex: another model, or none, is
+refused before the reviewer starts, at a go and before each reviewer turn.
+The Codex reviewer's new launch applies from the next reviewer turn, on either
+version; a reviewer thread started under another Codex version or an earlier
+core's launch is not resumed, so the first pass after you upgrade the core or
+update Codex starts a fresh thread. On
 macOS, the keychain and the sign-in link's opener start from `/usr/bin` as
 soon as you upgrade, and nothing you stored changes. A root's next
 `refresh-workflow --dry-run`, then `--apply`, changes only the `npx`
@@ -44,11 +49,17 @@ blocks don't change.
   sandbox and these settings; asking the user, which no one answers in a
   headless run; `apply_patch`, which the read-only sandbox refuses; the
   clock; and the MCP resource tools, with no MCP server loaded. Both listed
-  versions passed checks that read each turn's tools and approval and probe
-  `apply_patch`, asking the user, and a sub-agent's write.
-- **A reviewer thread resumes only on the Codex version that started it.**
-  After a Codex update between relay runs, the next pass starts a fresh
-  reviewer thread.
+  versions, each with its model, passed checks that read each turn's tools
+  and approval and probe `apply_patch`, asking the user, and a sub-agent's
+  write.
+- **Each Codex version is listed with the model its checks ran on.** A
+  model's own settings decide the reviewer's tools, so the relay starts
+  0.171.0 only with `gpt-6.2-astra` and 0.177.3 only with `gpt-6.3-astra`;
+  another model, or a launch that names none, is refused before the reviewer
+  starts, and the refusal lists the pairs.
+- **A reviewer thread resumes only under the version and launch that started
+  it.** After a Codex update, or an upgrade of the core, the next pass starts
+  a fresh reviewer thread.
 - **macOS helpers at fixed paths.** The macOS Keychain helper is
   `/usr/bin/security` and the sign-in link opens with `/usr/bin/open`,
   neither looked up through PATH any more, so a program placed earlier on

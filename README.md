@@ -414,8 +414,11 @@ vibecompass review-relay --session auth-flow --reviewer codex --reviewer-model <
   0.177.3); an unlisted version, even one between two listed ones, stops
   before launch, and you review by hand as before. A newer Codex is listed
   only by a package release that ran the checks on it, so update Codex to a
-  listed version, not past it, and name a model its catalog lists (0.177.3
-  lists `gpt-6.3-astra`). The
+  listed version, not past it. Each version is listed with the model its
+  checks ran on, since a model's own settings decide the reviewer's tools:
+  0.171.0 with `gpt-6.2-astra`, 0.177.3 with `gpt-6.3-astra`. Name that model
+  with `--reviewer-model`; another model, or none, is refused before the
+  reviewer starts, and the refusal lists the pairs. The
   refusal names the path of the `codex` that ran, every other `codex` on PATH
   by path (never run, so its version isn't read; check one with its own
   `--version`), and the fix: put the folder of a listed version first on PATH,
@@ -425,7 +428,8 @@ vibecompass review-relay --session auth-flow --reviewer codex --reviewer-model <
   off (sub-agents, asking the user, `apply_patch`, the clock, and MCP
   resources) stay bounded by the read-only sandbox, a headless run, and no MCP
   server, and the checks that list a version probe each. A reviewer thread
-  resumes only on the Codex version that started it. No
+  resumes only under the Codex version and the core's launch that started it,
+  so the first pass after you update either starts a fresh thread. No
   Claude Code reviewer version is listed yet: its read-only `git` commands can
   run helpers a repository's own configuration names, which nothing confines to
   reading. The builder needs Claude Code 2.1.318 or later. For programmatic Codex use, OpenAI
