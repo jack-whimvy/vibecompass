@@ -796,7 +796,7 @@ test('the role text carries the mark, the relay, a relayed pass, and the project
   assert.match(help.stdout(), /--reviewer-effort <level> {12}Codex's reasoning effort for this run/);
   assert.match(help.stdout(), /--builder-effort <low\|medium\|high\|xhigh\|max>/);
   assert.match(help.stdout(), /Exits 0 when it printed a stop the run recorded, whatever its kind; 2 at its own --timeout; 1 when it has no/);
-  assert.match(help.stdout(), /Listed on macOS: Codex 0\.171\.0; no Claude Code version\n/);
+  assert.match(help.stdout(), /Listed on macOS: Codex 0\.171\.0, 0\.177\.3; no Claude Code version\n/);
   for (const text of [context, guide]) {
     assert.doesNotMatch(text, /\bD-\d{3}\b/, 'installed text names no decision number');
   }
