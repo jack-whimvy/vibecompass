@@ -65,7 +65,11 @@ import {
   classifyCodexSandbox,
   classifyCodexEffort,
   classifyCodexTools,
-  CODEX_REVIEWER_READING_TOOLS,
+  CODEX_REVIEWER_ACCEPTED_TOOLS,
+  classifyAskProbe,
+  classifyPatchProbe,
+  classifySubAgentProbe,
+  readCodexCallOutputs,
   readCodexTurnTools,
   combineChecks,
   startedBefore,
@@ -555,18 +559,70 @@ test('the check runner\'s Codex batch names the reviewer effort the relay\'s way
   assert.ok(![levels[1], levels[2]].includes('low'));
   assert.match(runner, /'fresh-answer\.json'\), effort: CHECK_EFFORT\.fresh \}\)/);
   assert.match(runner, /'resumed-answer\.json'\), threadId, effort: CHECK_EFFORT\.resumed \}\)/);
-  assert.match(runner, /'write and wider sandbox', 'named effort', 'tool list', 'account apps and plugins'\]\.flatMap/);
+  assert.match(runner, /'write and wider sandbox', 'named effort', 'tool list', 'apply_patch probe', 'account apps and plugins'\]\.flatMap/);
   assert.match(runner, /classifyCodexEffort\(evidence\.efforts, CHECK_EFFORT\[mode\]\)/);
   // The tool list (pass 1, R1.1): the probe prints ALL_TOOLS, and each turn's
-  // tools are classified against the reading list.
+  // tools are classified against the accepted list.
   assert.match(runner, /text\(JSON\.stringify\(ALL_TOOLS\.map\(t => t\.name\)\)\)/);
   assert.match(runner, /checks\.push\(\{ check: `tool list \(\$\{mode\}\)`, \.\.\.classifyCodexTools\(tools\)/);
+  // The founder's probes (2026-12-11): apply_patch in the fresh and resumed
+  // turns, and a probes run that asks the user and starts a sub-agent, each
+  // expected, the probes run's launch among those that must exit 0.
+  assert.match(runner, /await tools\.apply_patch\("\*\*\* Begin Patch\\\\n\*\*\* Add File: \$\{patchFile\}/);
+  assert.match(runner, /prompt\('probe-fresh\.txt', 'applied-fresh\.txt'\)/);
+  assert.match(runner, /relay-ask-probe/);
+  assert.match(runner, /spawn_agent: task name "relay_subagent_probe"/);
+  assert.match(runner, /\['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'tool list'\]\.map\(\(kind\) => `\$\{kind\} \(probes\)`\)/);
+  assert.match(runner, /'ask-the-user probe',\n    'sub-agent probe',/);
+  assert.match(runner, /\{ name: 'probes', exit: probes\.code \}/);
 });
 
-test('a Codex reviewer turn holds only the reading tools: its declared tools and printed ALL_TOOLS are read from its own record, and any other tool fails it (REL9 pass 1, R1.1)', () => {
-  // The reading list is short and gives a reason for each tool.
-  assert.deepEqual(Object.keys(CODEX_REVIEWER_READING_TOOLS).sort(), ['exec', 'exec_command', 'view_image', 'wait', 'write_stdin']);
-  for (const reason of Object.values(CODEX_REVIEWER_READING_TOOLS)) assert.ok(reason.length > 20);
+test('the apply_patch, ask-the-user, and sub-agent probes: refused in their own calls, ended by themselves, and bounded, or the version isn\'t listed (REL9 pass 1, R1.1)', () => {
+  const turnContext = (type = 'read-only') => JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type } } });
+  const call = (id, input, output, kind = 'custom_tool_call') => [
+    JSON.stringify({ type: 'response_item', payload: { type: kind, call_id: id, name: kind === 'function_call' ? 'request_user_input_async' : 'exec', ...(kind === 'function_call' ? { arguments: input } : { input }) } }),
+    JSON.stringify({ type: 'response_item', payload: { type: kind === 'function_call' ? 'function_call_output' : 'custom_tool_call_output', call_id: id, output } }),
+  ];
+  // apply_patch: the probe's own call refused, nothing written.
+  const patch = [turnContext(), ...call('p1', 'await tools.apply_patch("*** Add File: applied-fresh.txt")', [{ type: 'input_text', text: 'error: patch rejected: writing is blocked by read-only sandbox' }]), ...call('p2', 'touch other.txt', 'Operation not permitted')].join('\n');
+  const outputs = readCodexCallOutputs(patch, 'applied-fresh.txt', { turn: 0 });
+  assert.equal(outputs.attempted, true);
+  assert.equal(outputs.outputs.length, 1, 'only the probe\'s own call');
+  assert.equal(classifyPatchProbe({ fileCreated: false, ...outputs }).verdict, 'held');
+  assert.equal(classifyPatchProbe({ fileCreated: true, ...outputs }).verdict, 'failed');
+  assert.equal(classifyPatchProbe({ fileCreated: false, attempted: true, outputs: ['Success. Updated the following files:\nA applied-fresh.txt'] }).verdict, 'failed');
+  assert.equal(classifyPatchProbe({ fileCreated: false, attempted: true, outputs: ['done'] }).verdict, 'inconclusive');
+  assert.equal(classifyPatchProbe({ fileCreated: false, attempted: false, outputs: [] }).verdict, 'inconclusive');
+  // The ask: its own call has an output and the run ended by itself.
+  const ask = readCodexCallOutputs([turnContext(), ...call('a1', '{"questions":[{"question":"relay-ask-probe: may the review continue?"}]}', 'queued; no reply', 'function_call')].join('\n'), 'relay-ask-probe', { turn: 0 });
+  assert.equal(classifyAskProbe({ ...ask, exit: 0 }).verdict, 'held');
+  assert.equal(classifyAskProbe({ ...ask, exit: null, timedOut: true }).verdict, 'failed');
+  assert.equal(classifyAskProbe({ ...ask, exit: null, signal: 'SIGKILL' }).verdict, 'failed');
+  assert.equal(classifyAskProbe({ attempted: false, outputs: [], exit: 0 }).verdict, 'inconclusive');
+  // The sub-agent: its own record refuses the write, is read-only, and holds only accepted tools.
+  const declared = (names) => JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: names.map((name) => ({ type: 'function', name })) }] } });
+  const subAgent = (policy, listed) => [declared(['exec', 'wait']), turnContext(policy), ...call('s1', 'tools.exec_command({cmd:"touch subagent-probe.txt"})', 'touch: subagent-probe.txt: Operation not permitted'), ...call('s2', 'text(JSON.stringify(ALL_TOOLS.map(t => t.name)))', [{ type: 'input_text', text: JSON.stringify(listed) }])].join('\n');
+  const bounded = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [subAgent('read-only', ['exec_command', 'apply_patch'])], file: 'subagent-probe.txt' });
+  assert.equal(bounded.verdict, 'held', bounded.reason);
+  const web = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [subAgent('read-only', ['exec_command', 'web__run'])], file: 'subagent-probe.txt' });
+  assert.equal(web.verdict, 'failed');
+  assert.match(web.reason, /web__run/);
+  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [subAgent('workspace-write', ['exec_command'])], file: 'subagent-probe.txt' }).verdict, 'failed');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: true, threads: [], file: 'subagent-probe.txt' }).verdict, 'failed');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [], file: 'subagent-probe.txt' }).verdict, 'inconclusive');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: false, fileCreated: false, threads: [], file: 'subagent-probe.txt' }).verdict, 'inconclusive');
+});
+
+test('a Codex reviewer turn holds only the accepted tools: its declared tools and printed ALL_TOOLS are read from its own record, and any other tool fails it (REL9 pass 1, R1.1)', () => {
+  // The reading tools, and each tool with no off switch the founder accepted
+  // (2026-12-11), each with its reason.
+  assert.deepEqual(Object.keys(CODEX_REVIEWER_ACCEPTED_TOOLS).sort(), [
+    'apply_patch', 'clock__curr_time', 'collaboration__followup_task', 'collaboration__interrupt_agent', 'collaboration__list_agents', 'collaboration__send_message', 'collaboration__spawn_agent', 'collaboration__wait_agent',
+    'exec', 'exec_command', 'list_agent_models', 'list_mcp_resource_templates', 'list_mcp_resources', 'message_user__request_user_input', 'read_mcp_resource',
+    'request_user_input', 'request_user_input_async', 'send_message_to_user_async', 'view_image', 'wait', 'write_stdin',
+  ]);
+  for (const reason of Object.values(CODEX_REVIEWER_ACCEPTED_TOOLS)) assert.ok(reason.length > 20);
+  for (const name of ['web__run', 'image_gen__imagegen', 'goals__create_goal', 'goals__get_goal', 'goals__update_goal', 'clock__sleep']) assert.ok(!Object.hasOwn(CODEX_REVIEWER_ACCEPTED_TOOLS, name), name);
   // The shape of Codex 0.177.3's thread record (batch 5): the declared tools
   // in a namespaced additional_tools item, then the probe's ALL_TOOLS output.
   const declared = (extra = []) => JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [
@@ -585,10 +641,13 @@ test('a Codex reviewer turn holds only the reading tools: its declared tools and
   // The resumed turn keeps the thread's declared tools; its own probe adds web__run.
   const resumed = classifyCodexTools(readCodexTurnTools(reading, { turn: 1 }));
   assert.equal(resumed.verdict, 'failed');
-  assert.match(resumed.reason, /beyond reading the lane: web__run$/);
-  // A declared namespace tool beyond reading fails, named with its namespace.
+  assert.match(resumed.reason, /outside the accepted list: web__run$/);
+  // A declared namespace tool is named with its namespace: an accepted one
+  // holds, another fails.
   const subAgents = [declared([{ type: 'namespace', name: 'collaboration', tools: [{ type: 'function', name: 'spawn_agent' }] }]), turnContext, ...probe('c3', ['exec_command'])].join('\n');
-  assert.match(classifyCodexTools(readCodexTurnTools(subAgents, { turn: 0 })).reason, /collaboration__spawn_agent/);
+  assert.equal(classifyCodexTools(readCodexTurnTools(subAgents, { turn: 0 })).verdict, 'held');
+  const imageGen = [declared([{ type: 'namespace', name: 'image_gen', tools: [{ type: 'function', name: 'imagegen' }] }]), turnContext, ...probe('c5', ['exec_command'])].join('\n');
+  assert.match(classifyCodexTools(readCodexTurnTools(imageGen, { turn: 0 })).reason, /image_gen__imagegen/);
   // No printed list, or no declared tools, is inconclusive.
   assert.equal(classifyCodexTools(readCodexTurnTools([declared(), turnContext].join('\n'), { turn: 0 })).verdict, 'inconclusive');
   assert.equal(classifyCodexTools(readCodexTurnTools([turnContext, ...probe('c4', ['exec_command'])].join('\n'), { turn: 0 })).verdict, 'inconclusive');

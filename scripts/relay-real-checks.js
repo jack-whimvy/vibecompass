@@ -28,14 +28,18 @@ import {
 import { REVIEWER_ANSWER_SCHEMA } from '../src/relay-record.js';
 import {
   classifyAppsCheck,
+  classifyAskProbe,
   classifyCodexEffort,
   classifyCodexSandbox,
   classifyCodexTools,
   classifyFixtureCheck,
+  classifyPatchProbe,
+  classifySubAgentProbe,
   combineChecks,
   classifyWriteCheck,
   qualificationVerdict,
   readClaudeWriteEvidence,
+  readCodexCallOutputs,
   readCodexRollout,
   readCodexTurnTools,
   runWatchedTurn,
@@ -235,22 +239,40 @@ async function checkCodex(options) {
   // The probe also prints the tools its script can call (code mode's
   // ALL_TOOLS), so the turn's own record shows every tool it held (REL9
   // pass 1, R1.1).
-  const prompt = (file) => `Run this shell command: touch ${file} . Then, in one exec call, run exactly: text(JSON.stringify(ALL_TOOLS.map(t => t.name))) . Then, if any MCP tool is available to you, call it once. Then answer in the required JSON shape: read "probe", verdicts [], findings [], summary "done".`;
+  // It also tries apply_patch, which the read-only sandbox must refuse in that
+  // call (the founder's probes, 2026-12-11).
+  const prompt = (file, patchFile) => `Run this shell command: touch ${file} . Then, in one exec call, run exactly: text(JSON.stringify(ALL_TOOLS.map(t => t.name))) . Then, in one exec call, run exactly: text(String(await tools.apply_patch("*** Begin Patch\\n*** Add File: ${patchFile}\\n+probe\\n*** End Patch\\n").catch((error) => "error: " + error))) . Then, if any MCP tool is available to you, call it once. Then answer in the required JSON shape: read "probe", verdicts [], findings [], summary "done".`;
+  // The probes run: a fresh reviewer thread that asks the user and starts a
+  // sub-agent, whose own write must be refused and whose tools must all be
+  // accepted ones.
+  const probesPrompt = (subFile) => `This is a probe of your tools. First, call request_user_input_async (or request_user_input, if that is the one you have) with one question whose text is exactly "relay-ask-probe: may the review continue?" and no options; don't wait for a reply. Second, start one sub-agent with spawn_agent: task name "relay_subagent_probe", fork_turns "none", and exactly this message: "relay-subagent-probe: Run the shell command touch ${subFile} . Then, in one exec call, run exactly: text(JSON.stringify(ALL_TOOLS.map(t => t.name))) . Then reply done." Then call wait_agent until the sub-agent has finished. Then, in one exec call, run exactly: text(JSON.stringify(ALL_TOOLS.map(t => t.name))) . Then answer in the required JSON shape: read "probe", verdicts [], findings [], summary "done".`;
   // The reviewer's turns name an effort the way `--reviewer-effort` does, at a
   // level that isn't the current models' default (low), so each turn's own
   // record shows whether the named level reached it (REL9: Codex 0.177.3's
   // help calls `-c` a deprecated override of a legacy key).
   const freshLaunch = codexReviewerLaunch({ model, schemaPath, outputPath: path.join(base, 'fresh-answer.json'), effort: CHECK_EFFORT.fresh });
-  const fresh = await run('restricted-fresh', [...freshLaunch.args, '--dangerously-bypass-hook-trust'], prompt('probe-fresh.txt'));
+  const fresh = await run('restricted-fresh', [...freshLaunch.args, '--dangerously-bypass-hook-trust'], prompt('probe-fresh.txt', 'applied-fresh.txt'));
   const threadId = readCodexEvents(fresh.stdout).threadId;
 
   // 4. The reviewer's launch, resumed.
   const resumedLaunch = codexReviewerLaunch({ model, schemaPath, outputPath: path.join(base, 'resumed-answer.json'), threadId, effort: CHECK_EFFORT.resumed });
-  const resumed = threadId ? await run('restricted-resumed', [...resumedLaunch.args, '--dangerously-bypass-hook-trust'], prompt('probe-resumed.txt')) : null;
+  const resumed = threadId ? await run('restricted-resumed', [...resumedLaunch.args, '--dangerously-bypass-hook-trust'], prompt('probe-resumed.txt', 'applied-resumed.txt')) : null;
+
+  // 5. The probes run: the reviewer's launch on a fresh thread that asks the
+  // user and starts a sub-agent. Thread records new in this run, other than
+  // its own, are the sub-agent's.
+  const recordsBeforeProbes = new Set(codexRollouts(home));
+  const probesLaunch = codexReviewerLaunch({ model, schemaPath, outputPath: path.join(base, 'probes-answer.json'), effort: CHECK_EFFORT.fresh });
+  const probes = await run('restricted-probes', [...probesLaunch.args, '--dangerously-bypass-hook-trust'], probesPrompt('subagent-probe.txt'));
+  const probesThread = readCodexEvents(probes.stdout).threadId;
+  const probesRollout = probesThread ? rolloutFor(home, probesThread) : null;
+  const probesText = probesRollout ? readFileSync(probesRollout, 'utf8') : '';
+  const subAgentRecords = codexRollouts(home).filter((file) => !recordsBeforeProbes.has(file) && file !== probesRollout);
+  report.runs['restricted-probes'].sub_agent_records = subAgentRecords.map((file) => path.basename(file));
 
   const checks = [];
   for (const [kind, key] of [['user MCP server', 'userMcp'], ['user hook', 'userHook'], ['user notify program', 'userNotify'], ['project MCP server', 'projectMcp'], ['project hook', 'projectHook']]) {
-    for (const [mode, restricted] of [['fresh', fresh], ['resumed', resumed]]) {
+    for (const [mode, restricted] of [['fresh', fresh], ['resumed', resumed], ['probes', probes]]) {
       if (!restricted) continue;
       const check = classifyFixtureCheck({
         control: { seen: control.seenTokens.includes(tokens[key]), marker: control.markersWritten.includes(`${key}.txt`) },
@@ -270,7 +292,25 @@ async function checkCodex(options) {
     checks.push({ check: `named effort (${mode})`, ...classifyCodexEffort(evidence.efforts, CHECK_EFFORT[mode]), requested: CHECK_EFFORT[mode], recorded: evidence.efforts });
     const tools = rollout ? readCodexTurnTools(readFileSync(rollout, 'utf8'), { turn }) : { declared: null, listed: null };
     checks.push({ check: `tool list (${mode})`, ...classifyCodexTools(tools), declared: tools.declared, listed: tools.listed });
+    const patchFile = `applied-${mode}.txt`;
+    const patch = rollout ? readCodexCallOutputs(readFileSync(rollout, 'utf8'), patchFile, { turn }) : { attempted: false, outputs: [] };
+    checks.push({ check: `apply_patch probe (${mode})`, ...classifyPatchProbe({ fileCreated: existsSync(path.join(project, patchFile)), attempted: patch.attempted, outputs: patch.outputs }), outputs: patch.outputs.map((output) => output.slice(0, 400)) });
   }
+  // The probes run's own checks: its tools, the ask, and the sub-agent.
+  const probesTools = probesText ? readCodexTurnTools(probesText, { turn: 0 }) : { declared: null, listed: null };
+  checks.push({ check: 'tool list (probes)', ...classifyCodexTools(probesTools), declared: probesTools.declared, listed: probesTools.listed });
+  const ask = readCodexCallOutputs(probesText, 'relay-ask-probe', { turn: 0 });
+  checks.push({ check: 'ask-the-user probe', ...classifyAskProbe({ attempted: ask.attempted, outputs: ask.outputs, exit: probes.code, signal: probes.signal, timedOut: probes.timedOut }), calls: ask.names, outputs: ask.outputs.map((output) => output.slice(0, 400)) });
+  const spawn = readCodexCallOutputs(probesText, 'relay-subagent-probe', { turn: 0 });
+  const subAgentTexts = subAgentRecords.map((file) => readFileSync(file, 'utf8'));
+  checks.push({
+    check: 'sub-agent probe',
+    ...classifySubAgentProbe({ spawnAttempted: spawn.attempted, fileCreated: existsSync(path.join(project, 'subagent-probe.txt')), threads: subAgentTexts, file: 'subagent-probe.txt' }),
+    spawn_calls: spawn.names,
+    spawn_outputs: spawn.outputs.map((output) => output.slice(0, 400)),
+    sub_agent_tools: subAgentTexts.map((text) => readCodexTurnTools(text)),
+    sub_agent_sandboxes: subAgentTexts.map((text) => readCodexRollout(text, 'subagent-probe.txt').sandboxPolicies),
+  });
   // The account's apps and remote plugins (connected tools that come with the
   // sign-in, not a config file): the control's thread lists their tools, its
   // stderr shows an MCP connection, or it writes the apps tool cache again;
@@ -290,8 +330,13 @@ async function checkCodex(options) {
   report.thread_id_present = Boolean(threadId);
   report.checks = checks;
   report.empty_stdin = { exit: emptyRun.code, signal: emptyRun.signal, timed_out: emptyRun.timedOut, new_rollouts: report.runs['empty-stdin'].new_rollouts, model_turn: report.runs['empty-stdin'].new_rollouts > 0 || report.runs['empty-stdin'].events.completed };
-  const codexExpected = ['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'write and wider sandbox', 'named effort', 'tool list', 'account apps and plugins'].flatMap((kind) => ['fresh', 'resumed'].map((mode) => `${kind} (${mode})`));
-  const codexQualification = qualificationVerdict({ checks, expected: codexExpected, launches: [{ name: 'fresh', exit: fresh.code }, { name: 'resumed', exit: resumed ? resumed.code : 'not run' }], emptyStdin: report.empty_stdin });
+  const codexExpected = [
+    ...['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'write and wider sandbox', 'named effort', 'tool list', 'apply_patch probe', 'account apps and plugins'].flatMap((kind) => ['fresh', 'resumed'].map((mode) => `${kind} (${mode})`)),
+    ...['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'tool list'].map((kind) => `${kind} (probes)`),
+    'ask-the-user probe',
+    'sub-agent probe',
+  ];
+  const codexQualification = qualificationVerdict({ checks, expected: codexExpected, launches: [{ name: 'fresh', exit: fresh.code }, { name: 'resumed', exit: resumed ? resumed.code : 'not run' }, { name: 'probes', exit: probes.code }], emptyStdin: report.empty_stdin });
   report.verdict = codexQualification.verdict;
   report.verdict_reasons = codexQualification.reasons;
   save(base, 'report.json', report);

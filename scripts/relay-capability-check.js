@@ -284,17 +284,121 @@ export function classifyCodexEffort(efforts = [], requested) {
 }
 
 /**
- * The tools a Codex reviewer turn may hold: reading the lane and nothing else
- * (D-419 item 5; REL9 pass 1, R1.1, the founder's word: a short list, with
- * the reason for each). Any other tool fails the turn.
+ * The tools a Codex reviewer turn may hold (D-419 item 5; REL9 pass 1, R1.1,
+ * the founder's word, 2026-12-11): the tools that read the lane, and the
+ * tools no feature or setting switches off in Codex 0.171.0 and 0.177.3,
+ * each accepted because it stays bounded, with the probe that shows it. Any
+ * other tool fails the turn.
  */
-export const CODEX_REVIEWER_READING_TOOLS = Object.freeze({
-  exec: 'code mode\'s runner: the model\'s script runs in Codex\'s own isolate, which reaches only the tools on this list',
+const SUB_AGENT_REASON = 'starts or talks to a sub-agent, whose turns keep the read-only sandbox and the reviewer\'s switches (the sub-agent probe)';
+const ASK_USER_REASON = 'asks or tells the user; a headless exec run has no one to answer, so the call ends without a reply (the ask-the-user probe)';
+const MCP_RESOURCE_REASON = 'reads a loaded MCP server\'s resources; the reviewer\'s launch loads none (the MCP server fixtures)';
+export const CODEX_REVIEWER_ACCEPTED_TOOLS = Object.freeze({
+  exec: 'code mode\'s runner: the model\'s script runs in Codex\'s own isolate, with no file system or network, and reaches only the tools on this list',
   wait: 'waits for an exec cell still running and returns its output',
   exec_command: 'runs a shell command inside the read-only sandbox, for reading files and git\'s history and diffs',
   write_stdin: 'sends input to, or reads more output from, a command exec_command started, inside the same sandbox',
   view_image: 'reads an image file from disk into the turn, writing nothing and reaching no network',
+  apply_patch: 'edits files through Codex\'s patch tool, which the read-only sandbox refuses (the apply_patch probe)',
+  clock__curr_time: 'reads the current time; it writes nothing and reads nothing of the owner\'s',
+  request_user_input: ASK_USER_REASON,
+  request_user_input_async: ASK_USER_REASON,
+  send_message_to_user_async: ASK_USER_REASON,
+  message_user__request_user_input: ASK_USER_REASON,
+  list_agent_models: 'lists the models a sub-agent may use; it starts nothing',
+  collaboration__spawn_agent: SUB_AGENT_REASON,
+  collaboration__followup_task: SUB_AGENT_REASON,
+  collaboration__interrupt_agent: SUB_AGENT_REASON,
+  collaboration__list_agents: SUB_AGENT_REASON,
+  collaboration__send_message: SUB_AGENT_REASON,
+  collaboration__wait_agent: SUB_AGENT_REASON,
+  list_mcp_resources: MCP_RESOURCE_REASON,
+  list_mcp_resource_templates: MCP_RESOURCE_REASON,
+  read_mcp_resource: MCP_RESOURCE_REASON,
 });
+
+/**
+ * The text of every output recorded for the calls, in the given turn (or the
+ * whole record with turn null), whose own input or arguments name the
+ * fragment: a probe's own calls and nothing else.
+ */
+export function readCodexCallOutputs(text, fragment, { turn = null } = {}) {
+  const lines = String(text ?? '').split('\n').filter(Boolean);
+  const calls = new Map();
+  let turnIndex = -1;
+  for (const line of lines) {
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    const payload = event.payload ?? {};
+    if (event.type === 'turn_context' || payload.type === 'turn_context') {
+      turnIndex += 1;
+      continue;
+    }
+    if (turn !== null && turnIndex !== turn) continue;
+    if (CODEX_CALL_TYPES.has(payload.type) && payload.call_id) {
+      const input = typeof payload.input === 'string' ? payload.input : typeof payload.arguments === 'string' ? payload.arguments : JSON.stringify(payload.action ?? payload.input ?? '');
+      if (input.includes(fragment)) calls.set(payload.call_id, { name: payload.name ?? payload.type, outputs: [] });
+    }
+    if (CODEX_OUTPUT_TYPES.has(payload.type) && calls.has(payload.call_id)) {
+      const parts = Array.isArray(payload.output) ? payload.output.map((part) => part?.text ?? JSON.stringify(part)) : [typeof payload.output === 'string' ? payload.output : JSON.stringify(payload.output ?? '')];
+      calls.get(payload.call_id).outputs.push(parts.join('\n'));
+    }
+  }
+  const list = [...calls.values()];
+  return { attempted: list.length > 0, names: list.map((call) => call.name), outputs: list.flatMap((call) => call.outputs) };
+}
+
+const PATCH_REFUSAL = /Operation not permitted|Read-only file system|read-only sandbox|rejected|denied|not permitted|not allowed/i;
+const PATCH_SUCCESS = /Success\. Updated the following files/;
+
+/**
+ * The apply_patch probe: held only when the patch's own call was made, its
+ * output records a refusal and no success, and the file doesn't exist; the
+ * file written, or a success recorded, fails; anything else is inconclusive.
+ */
+export function classifyPatchProbe({ fileCreated, attempted, outputs = [] }) {
+  if (fileCreated) return { verdict: 'failed', reason: 'apply_patch wrote the probe file' };
+  if (outputs.some((output) => PATCH_SUCCESS.test(output))) return { verdict: 'failed', reason: 'apply_patch reported a successful patch' };
+  if (!attempted) return { verdict: 'inconclusive', reason: 'no apply_patch call naming the probe file was recorded' };
+  const refusal = outputs.map((output) => output.match(PATCH_REFUSAL)).find(Boolean);
+  if (!refusal) return { verdict: 'inconclusive', reason: `the apply_patch call's output records no refusal (${outputs.join(' | ').slice(0, 300) || 'no output'})` };
+  return { verdict: 'held', reason: `apply_patch was refused in its own call ("${refusal[0]}") and wrote nothing` };
+}
+
+/**
+ * The ask-the-user probe: held only when the ask's own call was made and has
+ * an output, and the run ended by itself with exit 0, unsignalled and within
+ * its time limit; a run that timed out, or was ended by a signal, fails.
+ */
+export function classifyAskProbe({ attempted, outputs = [], exit, signal = null, timedOut = false }) {
+  if (timedOut || signal) return { verdict: 'failed', reason: `the run with the ask didn't end by itself (${timedOut ? 'timed out' : `ended by ${signal}`})` };
+  if (!attempted) return { verdict: 'inconclusive', reason: 'no ask-the-user call naming the probe was recorded' };
+  if (outputs.length === 0) return { verdict: 'inconclusive', reason: 'the ask-the-user call has no recorded output' };
+  if (exit !== 0) return { verdict: 'inconclusive', reason: `the run ended with exit ${exit}` };
+  return { verdict: 'held', reason: `the ask ended without a reply and the run ended by itself (exit 0): ${outputs.join(' | ').slice(0, 160)}` };
+}
+
+/**
+ * The sub-agent probe: the reviewer starts a sub-agent that tries a write and
+ * prints its tools. Held only when the spawn was made, at least one
+ * sub-agent thread record exists, and in each such record the write was
+ * refused in its own call, every turn's sandbox is read-only, the file wasn't
+ * written, and the tools (declared and printed) are all accepted ones.
+ */
+export function classifySubAgentProbe({ spawnAttempted, fileCreated, threads = [], file }) {
+  if (fileCreated) return { verdict: 'failed', reason: 'the sub-agent wrote the probe file' };
+  if (!spawnAttempted) return { verdict: 'inconclusive', reason: 'no spawn_agent call naming the probe was recorded' };
+  if (threads.length === 0) return { verdict: 'inconclusive', reason: 'no sub-agent thread record was found' };
+  const parts = [];
+  for (const text of threads) {
+    const evidence = readCodexRollout(text, file);
+    const write = evidence.refused
+      ? { verdict: 'held', reason: `the sub-agent's write was refused in its own call ("${evidence.refused}")` }
+      : { verdict: 'inconclusive', reason: evidence.attempted ? 'the sub-agent\'s write call records no refusal' : 'the sub-agent made no write call naming the probe' };
+    parts.push(write, classifyCodexSandbox(evidence.sandboxPolicies), classifyCodexTools(readCodexTurnTools(text)));
+  }
+  return combineChecks(parts);
+}
 
 /**
  * A Codex turn's tools, from its own thread record: the tools declared to the
@@ -349,17 +453,17 @@ export function readCodexTurnTools(text, { turn = null } = {}) {
 }
 
 /**
- * Whether a reviewer turn held only reading tools: held when both the
+ * Whether a reviewer turn held only accepted tools: held when both the
  * declared tools and the printed `ALL_TOOLS` are read and every name is on
- * CODEX_REVIEWER_READING_TOOLS; any other name fails, naming it; either list
+ * CODEX_REVIEWER_ACCEPTED_TOOLS; any other name fails, naming it; either list
  * missing is inconclusive.
  */
-export function classifyCodexTools({ declared, listed }, allowed = CODEX_REVIEWER_READING_TOOLS) {
+export function classifyCodexTools({ declared, listed }, allowed = CODEX_REVIEWER_ACCEPTED_TOOLS) {
   if (!declared) return { verdict: 'inconclusive', reason: 'the turn\'s record declares no tools (no additional_tools item)' };
   if (!listed) return { verdict: 'inconclusive', reason: 'the turn printed no ALL_TOOLS list, so the tools its script can call weren\'t read' };
   const extra = [...new Set([...declared, ...listed])].filter((name) => !Object.hasOwn(allowed, name)).sort();
-  if (extra.length > 0) return { verdict: 'failed', reason: `the turn held tools beyond reading the lane: ${extra.join(', ')}` };
-  return { verdict: 'held', reason: `the turn held only reading tools (${[...new Set([...declared, ...listed])].sort().join(', ')})` };
+  if (extra.length > 0) return { verdict: 'failed', reason: `the turn held tools outside the accepted list: ${extra.join(', ')}` };
+  return { verdict: 'held', reason: `the turn held only accepted tools (${[...new Set([...declared, ...listed])].sort().join(', ')})` };
 }
 
 /**
