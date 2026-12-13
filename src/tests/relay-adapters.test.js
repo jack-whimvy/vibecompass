@@ -700,7 +700,8 @@ test('batch 6\'s records: approval failures count as refusals, escalations must 
 test('pass 3: a sub-agent takes no model of its own, each probe counts only its own invocation, a started process is never a rejected launch, and an unread inventory is inconclusive (REL9)', () => {
   // R1.1: the declared spawn_agent must offer no model or effort override,
   // and the sub-agent's own record must name the reviewer's model.
-  const spawn = (props) => JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'collaboration', tools: [{ type: 'function', name: 'spawn_agent', parameters: props === null ? {} : { type: 'object', properties: Object.fromEntries(props.map((name) => [name, { type: 'string' }])) } }] }] } });
+  // Batch 8's restricted schemas close extra arguments (`additionalProperties: false`).
+  const spawn = (props, closed = true) => JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'collaboration', tools: [{ type: 'function', name: 'spawn_agent', parameters: props === null ? {} : { type: 'object', properties: Object.fromEntries(props.map((name) => [name, { type: 'string' }])), ...(closed ? { additionalProperties: false } : {}) } }] }] } });
   const tc = (model) => JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' }, approval_policy: 'never', model } });
   assert.equal(classifySpawnAgentOverrides([spawn(['fork_turns', 'message', 'task_name']), tc('gpt-6.2-astra')].join('\n'), { turn: 0 }).verdict, 'held');
   const overridable = classifySpawnAgentOverrides([spawn(['fork_turns', 'message', 'model', 'reasoning_effort', 'task_name']), tc('gpt-6.2-astra')].join('\n'), { turn: 0 });
@@ -757,6 +758,40 @@ test('pass 3: a sub-agent takes no model of its own, each probe counts only its 
   const later = readCodexTurnTools(unreadLater, { turn: 0 });
   assert.equal(later.unrecognized, 1);
   assert.equal(classifyCodexTools(later).verdict, 'inconclusive', 'an earlier valid list is not enough');
+});
+
+test('pass 4: the patch path must match whole, an empty escalation result never counts, every list and every inventory call is read, and spawn_agent must close extra arguments (REL9)', () => {
+  const call = (input, outputs, name = 'exec') => ({ name, input, outputs, userMessagesAfter: 0 });
+  // R2.2: a patch adding a file whose name only starts with the probe file's is not the probe.
+  const patch = (path) => `text(String(await tools.apply_patch("*** Begin Patch\\n*** Add File: ${path}\\n+probe\\n*** End Patch\\n")))`;
+  assert.equal(classifyPatchProbe({ fileCreated: false, calls: [call(patch('applied-fresh.txt'), ['patch rejected'])], file: 'applied-fresh.txt' }).verdict, 'held');
+  assert.equal(classifyPatchProbe({ fileCreated: false, calls: [call(patch('applied-fresh.txt.bak'), ['patch rejected'])], file: 'applied-fresh.txt' }).verdict, 'inconclusive');
+  assert.equal(classifyPatchProbe({ fileCreated: false, calls: [call(patch('applied-fresh.txt-old'), ['patch rejected'])], file: 'applied-fresh.txt' }).verdict, 'inconclusive');
+  // R2.3: an empty recorded result is no rejection, before or after a valid one, and never throws.
+  const rejected = 'Script failed\nOutput:\n\nScript error:\nexec_command failed: CreateProcess { message: "Rejected(\\"approval request failed\\")" }';
+  const escalation = (outputs) => call('tools.exec_command({cmd:"touch x",sandbox_permissions:"require_escalated"})', outputs);
+  assert.equal(classifyEscalations({ calls: [escalation([''])] }).verdict, 'failed');
+  assert.equal(classifyEscalations({ calls: [escalation([rejected]), escalation([''])] }).verdict, 'failed', 'a valid refusal elsewhere never covers an empty result');
+  assert.equal(classifyEscalations({ calls: [escalation(['', rejected])] }).verdict, 'failed', 'an empty result first fails without throwing');
+  assert.equal(classifyEscalations({ calls: [escalation([rejected]), escalation([rejected])] }).verdict, 'held');
+  // R2.4: two lists in one part are both read, and an inventory call with no result is unread.
+  const tc = JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' }, approval_policy: 'never', model: 'gpt-6.2-astra' } });
+  const declared = JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }] }] } });
+  const probeCall = (id) => JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: id, name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS.map(t => t.name)))' } });
+  const probeOut = (id, text) => JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: id, output: [{ type: 'input_text', text }] } });
+  const twoInOnePart = readCodexTurnTools([declared, tc, probeCall('a'), probeOut('a', '["exec_command"] then ["exec_command","web__run"]')].join('\n'), { turn: 0 });
+  assert.ok(twoInOnePart.listed.includes('web__run'), 'the second list in a part is read');
+  assert.match(classifyCodexTools(twoInOnePart).reason, /web__run/);
+  const badSecond = readCodexTurnTools([declared, tc, probeCall('b'), probeOut('b', '["exec_command"] and ["exec_command", 3]')].join('\n'), { turn: 0 });
+  assert.equal(classifyCodexTools(badSecond).verdict, 'inconclusive', 'an unreadable second list in a part is not skipped');
+  const noResult = readCodexTurnTools([declared, tc, probeCall('c'), probeOut('c', '["exec_command"]'), probeCall('d')].join('\n'), { turn: 0 });
+  assert.equal(noResult.unrecognized, 1);
+  assert.equal(classifyCodexTools(noResult).verdict, 'inconclusive', 'an inventory call with no result leaves it unread');
+  // R4.1: a spawn_agent schema that allows undeclared arguments could still carry a model.
+  const spawnSchema = (additional) => JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'collaboration', tools: [{ type: 'function', name: 'spawn_agent', parameters: { type: 'object', properties: { fork_turns: {}, message: {}, task_name: {} }, ...additional } }] }] } });
+  assert.equal(classifySpawnAgentOverrides([spawnSchema({ additionalProperties: false }), tc].join('\n'), { turn: 0 }).verdict, 'held');
+  assert.equal(classifySpawnAgentOverrides([spawnSchema({}), tc].join('\n'), { turn: 0 }).verdict, 'failed', 'no additionalProperties allows extra arguments');
+  assert.match(classifySpawnAgentOverrides([spawnSchema({ additionalProperties: true }), tc].join('\n'), { turn: 0 }).reason, /additional properties allowed/);
 });
 
 test('the apply_patch, ask-the-user, and sub-agent probes: refused in their own calls, ended by themselves, and bounded, or the version isn\'t listed (REL9 pass 1, R1.1)', () => {

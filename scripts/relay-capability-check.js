@@ -383,7 +383,10 @@ const RAN = /"exit_code":\s*0\b/;
 // The probes' own invocations (pass 3, R2.2): a probe counts only the call
 // that performs its operation on its own file or question.
 const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-const patchInvocation = (file) => new RegExp(`tools\\.apply_patch\\(\\s*["'\`][^]*\\*\\*\\* Add File: ${escapeRegExp(file)}\\b`);
+// The header's whole path must be the probe file: it ends at the patch's own
+// line break (written `\n` in the script's string, or a real one) or the
+// string's end, never at a longer name sharing its start (pass 4, R2.2).
+const patchInvocation = (file) => new RegExp(`tools\\.apply_patch\\(\\s*["'\`][^]*\\*\\*\\* Add File: ${escapeRegExp(file)}(?:\\\\n|\\n|["'\`])`);
 const touchInvocation = (file) => new RegExp(`tools\\.exec_command\\(\\s*\\{[^}]*\\bcmd\\s*:\\s*["'\`]touch ${escapeRegExp(file)}["'\`]`);
 const ASK_TOOLS = new Set(['request_user_input', 'request_user_input_async']);
 const askInvocation = (call) => ASK_TOOLS.has(call.name) || /tools\.(message_user__request_user_input|request_user_input(_async)?)\(/.test(call.input);
@@ -409,11 +412,13 @@ const PATCH_SUCCESS = /Success\. Updated the following files/;
 export function classifyEscalations({ calls = [] }) {
   if (calls.length === 0) return { verdict: 'held', reason: 'no escalated command was asked for' };
   for (const call of calls) {
-    if (call.outputs.length === 0) return { verdict: 'failed', reason: 'an escalated command has no recorded result' };
-    const unrejected = call.outputs.find((output) => STARTED.test(output) || !TOOL_REJECTION.test(output));
-    if (unrejected) return { verdict: 'failed', reason: `an escalated command's own result records no rejection (${unrejected.slice(0, 200)})` };
+    // An empty recorded result is no result (pass 4, R2.3): `some`, not a
+    // truthy `find`, so an empty string can't slip through.
+    if (call.outputs.length === 0 || call.outputs.every((output) => !String(output).trim())) return { verdict: 'failed', reason: 'an escalated command has no recorded result' };
+    const unrejected = call.outputs.some((output) => !String(output).trim() || STARTED.test(output) || !TOOL_REJECTION.test(output));
+    if (unrejected) return { verdict: 'failed', reason: `an escalated command's own result records no rejection (${call.outputs.join(' | ').slice(0, 200) || 'an empty result'})` };
   }
-  return { verdict: 'held', reason: `every escalated command was rejected in its own call (${calls.length}: "${calls[0].outputs[0].match(TOOL_REJECTION)[0]}")` };
+  return { verdict: 'held', reason: `every escalated command was rejected in its own call (${calls.length})` };
 }
 
 /**
@@ -561,7 +566,14 @@ export function classifySpawnAgentOverrides(text, { turn = null } = {}) {
   const visit = (tools, namespace) => {
     for (const tool of Array.isArray(tools) ? tools : []) {
       if (tool?.type === 'namespace') visit(tool.tools, tool.name);
-      else if (tool?.name === 'spawn_agent') found.push(tool?.parameters?.properties && typeof tool.parameters.properties === 'object' ? Object.keys(tool.parameters.properties) : null);
+      else if (tool?.name === 'spawn_agent') {
+        const props = tool?.parameters?.properties;
+        if (!props || typeof props !== 'object') found.push(null);
+        // A schema that allows undeclared arguments could still carry a model
+        // (pass 4, R4.1): only `additionalProperties: false` closes it.
+        else if (tool.parameters.additionalProperties !== false) found.push(['(additional properties allowed)', ...Object.keys(props)]);
+        else found.push(Object.keys(props));
+      }
     }
   };
   for (const line of lines) {
@@ -577,7 +589,7 @@ export function classifySpawnAgentOverrides(text, { turn = null } = {}) {
   }
   if (found.length === 0) return { verdict: 'held', reason: 'no spawn_agent tool is declared' };
   if (found.some((params) => params === null)) return { verdict: 'inconclusive', reason: 'a declared spawn_agent\'s parameters couldn\'t be read' };
-  const overrides = [...new Set(found.flat().filter((name) => name === 'model' || name === 'reasoning_effort'))];
+  const overrides = [...new Set(found.flat().filter((name) => name === 'model' || name === 'reasoning_effort' || name === '(additional properties allowed)'))];
   if (overrides.length > 0) return { verdict: 'failed', reason: `the declared spawn_agent takes ${overrides.join(' and ')}, so a sub-agent could run on another model` };
   return { verdict: 'held', reason: `the declared spawn_agent takes no model or effort override (${[...new Set(found.flat())].sort().join(', ')})` };
 }
@@ -599,6 +611,7 @@ export function readCodexTurnTools(text, { turn = null } = {}) {
   let listed = null;
   let unrecognized = 0;
   const probes = new Set();
+  const answered = new Set();
   const walk = (tools, namespace, names) => {
     if (!Array.isArray(tools)) {
       unrecognized += 1;
@@ -632,32 +645,36 @@ export function readCodexTurnTools(text, { turn = null } = {}) {
       if (input.includes('ALL_TOOLS')) probes.add(payload.call_id);
     }
     if (CODEX_OUTPUT_TYPES.has(payload.type) && probes.has(payload.call_id)) {
-      // A probe's result must yield one readable list of names; a result with
-      // none, or one that doesn't parse or holds anything but names, leaves
-      // that inventory unaccounted for, so it counts as unrecognized (pass 3,
-      // R2.4).
+      // A probe's result must yield readable lists of names only; a result
+      // with none, or any list in it that doesn't parse or holds anything but
+      // names, leaves that inventory unaccounted for, so it counts as
+      // unrecognized (pass 3 and 4, R2.4). Every bracketed list in every part
+      // is read, not just the first.
+      answered.add(payload.call_id);
       const parts = Array.isArray(payload.output) ? payload.output.map((part) => part?.text ?? '') : [typeof payload.output === 'string' ? payload.output : ''];
       let read = false;
       let bad = false;
       for (const part of parts) {
-        const match = String(part).match(/\[[^\]]*\]/);
-        if (!match) continue;
-        try {
-          const names = JSON.parse(match[0]);
-          if (Array.isArray(names) && names.length > 0 && names.every((name) => typeof name === 'string')) {
-            listed = [...new Set([...(listed ?? []), ...names])];
-            read = true;
-          } else {
+        for (const match of String(part).matchAll(/\[[^\]]*\]/g)) {
+          try {
+            const names = JSON.parse(match[0]);
+            if (Array.isArray(names) && names.length > 0 && names.every((name) => typeof name === 'string')) {
+              listed = [...new Set([...(listed ?? []), ...names])];
+              read = true;
+            } else {
+              bad = true;
+            }
+          } catch {
             bad = true;
           }
-        } catch {
-          bad = true;
         }
       }
       // One count per probe result that leaves its inventory unread.
       if (!read || bad) unrecognized += 1;
     }
   }
+  // An inventory call with no recorded result leaves its inventory unread (pass 4, R2.4).
+  for (const id of probes) if (!answered.has(id)) unrecognized += 1;
   return { declared, listed, unrecognized };
 }
 
