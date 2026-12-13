@@ -424,8 +424,10 @@ vibecompass review-relay --session auth-flow --reviewer codex --reviewer-model <
   `--version`), and the fix: put the folder of a listed version first on PATH,
   or install one there. The Codex reviewer runs with goals, image generation,
   the sleep tool, the sub-agent feature, and web search turned off, and with
-  approval `never`, so it can't ask to escalate; the tools no setting turns
-  off (sub-agents, asking the user, `apply_patch`, the clock, and MCP
+  approval `never`, so it can't ask to escalate, and a sub-agent it starts
+  can't choose a model or effort of its own, so it runs on the reviewer's
+  model; the tools no setting turns off (sub-agents, asking the user,
+  `apply_patch`, the clock, and MCP
   resources) stay bounded by the read-only sandbox, a headless run, and no MCP
   server, and the checks that list a version probe each. A reviewer thread
   resumes only under the Codex version and the core's launch that started it,

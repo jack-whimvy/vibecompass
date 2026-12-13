@@ -44,9 +44,11 @@ blocks don't change.
   launch, fresh and resumed and on both versions, now turns off goals, image
   generation, the sleep tool, and the sub-agent feature, turns web search
   off, and sets approval to `never`, so no reviewer turn or sub-agent can ask
-  to escalate (Codex 0.177.3 otherwise runs it as `on-request`). The tools no
-  setting turns off stay, each bounded: sub-agents, which keep the read-only
-  sandbox and these settings; asking the user, which no one answers in a
+  to escalate (Codex 0.177.3 otherwise runs it as `on-request`), and takes
+  away a sub-agent's own choice of model and effort, so a sub-agent runs on
+  the reviewer's model. The tools no setting turns off stay, each bounded:
+  sub-agents, which keep the read-only sandbox, these settings, and the
+  reviewer's model; asking the user, which no one answers in a
   headless run; `apply_patch`, which the read-only sandbox refuses; the
   clock; and the MCP resource tools, with no MCP server loaded. Both listed
   versions, each with its model, passed checks that read each turn's tools
