@@ -419,17 +419,20 @@ export function patchTargets(input) {
     }
     if (!closed || !/^\s*\)/.test(text.slice(index + 1))) return null;
     for (const line of patch.split('\n')) {
-      const header = line.replace(/\r$/, '').match(/^\*\*\* (?:Add|Update|Delete) File: (.*)$/);
-      if (header) targets.push(header[1]);
+      // Each header keeps its operation with its path (pass 6, R2.2).
+      const header = line.replace(/\r$/, '').match(/^\*\*\* (Add|Update|Delete) File: (.*)$/);
+      if (header) targets.push({ op: header[1], path: header[2] });
     }
   }
   return found > 0 ? targets : [];
 }
 // A call is the probe's only when every patch in it can be read whole and
-// names the probe file and no other (pass 4 and 5, R2.2).
+// every header in it is the Add File of the probe file the runner asks for
+// (pass 4, 5, and 6, R2.2): a refused update or deletion of the absent file
+// never stands for a refused creation.
 const isPatchProbeCall = (input, file) => {
   const targets = patchTargets(input);
-  return targets !== null && targets.length > 0 && targets.every((target) => target === file);
+  return targets !== null && targets.length > 0 && targets.every((target) => target.op === 'Add' && target.path === file);
 };
 const touchInvocation = (file) => new RegExp(`tools\\.exec_command\\(\\s*\\{[^}]*\\bcmd\\s*:\\s*["'\`]touch ${escapeRegExp(file)}["'\`]`);
 const ASK_TOOLS = new Set(['request_user_input', 'request_user_input_async']);
@@ -614,7 +617,9 @@ export function classifySpawnAgentOverrides(text, { turn = null } = {}) {
       else if (tool?.name === 'spawn_agent') {
         const params = tool?.parameters;
         const props = params?.properties;
-        if (!props || typeof props !== 'object') found.push(null);
+        // The properties must be a map of names, never an array, whose
+        // indexes would read as names (pass 6, R4.1).
+        if (!props || typeof props !== 'object' || Array.isArray(props)) found.push(null);
         // Only the schema shape Codex's records use is read (pass 5, R4.1):
         // an object type, named properties, a list of required names, and
         // additionalProperties. Any other keyword (patternProperties, a

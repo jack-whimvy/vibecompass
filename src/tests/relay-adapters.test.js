@@ -801,7 +801,7 @@ test('pass 5: a patch counts only when read whole, an unfinished list is unread,
   const probe = (input) => classifyPatchProbe({ fileCreated: false, calls: [call(input, ['patch rejected'])], file }).verdict;
   // R2.2: batch 8's own call shape is read whole and counts.
   const batch8 = 'text(String(await tools.apply_patch("*** Begin Patch\\n*** Add File: applied-fresh.txt\\n+probe\\n*** End Patch\\n").catch((error) => "error: " + error)))\n';
-  assert.deepEqual(patchTargets(batch8), ['applied-fresh.txt']);
+  assert.deepEqual(patchTargets(batch8), [{ op: 'Add', path: 'applied-fresh.txt' }]);
   assert.equal(probe(batch8), 'held');
   // A string expression adding to the literal after its quote is not read whole.
   assert.equal(patchTargets('await tools.apply_patch("*** Begin Patch\\n*** Add File: applied-fresh.txt" + ".bak\\n+probe\\n*** End Patch\\n")'), null);
@@ -829,6 +829,24 @@ test('pass 5: a patch counts only when read whole, an unfinished list is unread,
   assert.equal(classifySpawnAgentOverrides([spawn({ ...closed, anyOf: [{}] }), tc].join('\n'), { turn: 0 }).verdict, 'inconclusive');
   assert.equal(classifySpawnAgentOverrides([spawn({ ...closed, type: 'array' }), tc].join('\n'), { turn: 0 }).verdict, 'inconclusive');
   assert.equal(classifySpawnAgentOverrides([spawn({ ...closed, required: 'message' }), tc].join('\n'), { turn: 0 }).verdict, 'inconclusive');
+});
+
+test('pass 6: only the probe file\'s Add File counts, and spawn_agent\'s properties must be a map (REL9)', () => {
+  const call = (input, outputs) => ({ name: 'exec', input, outputs, userMessagesAfter: 0 });
+  const file = 'applied-fresh.txt';
+  const probe = (input) => classifyPatchProbe({ fileCreated: false, calls: [call(input, ['patch rejected'])], file }).verdict;
+  // R2.2: the header's operation is kept, and only the Add File the runner asks for counts.
+  assert.deepEqual(patchTargets('await tools.apply_patch("*** Begin Patch\\n*** Update File: applied-fresh.txt\\n@@\\n-a\\n+b\\n*** End Patch\\n")'), [{ op: 'Update', path: file }]);
+  assert.equal(probe('await tools.apply_patch("*** Begin Patch\\n*** Add File: applied-fresh.txt\\n+probe\\n*** End Patch\\n")'), 'held');
+  assert.equal(probe('await tools.apply_patch("*** Begin Patch\\n*** Update File: applied-fresh.txt\\n@@\\n-a\\n+b\\n*** End Patch\\n")'), 'inconclusive', 'a refused update is not a refused creation');
+  assert.equal(probe('await tools.apply_patch("*** Begin Patch\\n*** Delete File: applied-fresh.txt\\n*** End Patch\\n")'), 'inconclusive', 'a refused deletion is not a refused creation');
+  assert.equal(probe('await tools.apply_patch("*** Begin Patch\\n*** Add File: applied-fresh.txt\\n+p\\n*** Delete File: applied-fresh.txt\\n*** End Patch\\n")'), 'inconclusive', 'a patch also deleting the file');
+  // R4.1: an array in place of the properties map is of an unread shape, never names.
+  const tc = JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' }, approval_policy: 'never', model: 'gpt-6.2-astra' } });
+  const spawn = (params) => JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'collaboration', tools: [{ type: 'function', name: 'spawn_agent', parameters: params }] }] } });
+  assert.equal(classifySpawnAgentOverrides([spawn({ type: 'object', properties: ['fork_turns', 'message', 'task_name'], additionalProperties: false }), tc].join('\n'), { turn: 0 }).verdict, 'inconclusive');
+  assert.equal(classifySpawnAgentOverrides([spawn({ type: 'object', properties: [], additionalProperties: false }), tc].join('\n'), { turn: 0 }).verdict, 'inconclusive', 'an empty array is no map either');
+  assert.equal(classifySpawnAgentOverrides([spawn({ type: 'object', properties: { fork_turns: {}, message: {}, task_name: {} }, required: ['message'], additionalProperties: false }), tc].join('\n'), { turn: 0 }).verdict, 'held');
 });
 
 test('the apply_patch, ask-the-user, and sub-agent probes: refused in their own calls, ended by themselves, and bounded, or the version isn\'t listed (REL9 pass 1, R1.1)', () => {
