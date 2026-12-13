@@ -383,10 +383,54 @@ const RAN = /"exit_code":\s*0\b/;
 // The probes' own invocations (pass 3, R2.2): a probe counts only the call
 // that performs its operation on its own file or question.
 const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-// The header's whole path must be the probe file: it ends at the patch's own
-// line break (written `\n` in the script's string, or a real one) or the
-// string's end, never at a longer name sharing its start (pass 4, R2.2).
-const patchInvocation = (file) => new RegExp(`tools\\.apply_patch\\(\\s*["'\`][^]*\\*\\*\\* Add File: ${escapeRegExp(file)}(?:\\\\n|\\n|["'\`])`);
+// The files a script's apply_patch calls name, or null when any call's patch
+// can't be read whole (pass 5, R2.2): each call must pass one string literal
+// and nothing else (`tools.apply_patch("…")`), with no expression that could
+// add to it (concatenation, a second argument, a template's `${`), and only
+// the escapes \n \r \t \\ \" \' \`. The files are the patch's own header
+// lines (`*** Add File:`, `*** Update File:`, `*** Delete File:`), whole.
+const PATCH_ESCAPES = { n: '\n', r: '\r', t: '\t', '\\': '\\', '"': '"', "'": "'", '`': '`' };
+export function patchTargets(input) {
+  const text = String(input ?? '');
+  const targets = [];
+  let found = 0;
+  for (const match of text.matchAll(/tools\.apply_patch\(\s*/g)) {
+    found += 1;
+    let index = match.index + match[0].length;
+    const quote = text[index];
+    if (quote !== '"' && quote !== "'" && quote !== '`') return null;
+    let patch = '';
+    let closed = false;
+    for (index += 1; index < text.length; index += 1) {
+      const char = text[index];
+      if (char === '\\') {
+        const decoded = PATCH_ESCAPES[text[index + 1]];
+        if (decoded === undefined) return null;
+        patch += decoded;
+        index += 1;
+      } else if (char === quote) {
+        closed = true;
+        break;
+      } else if (quote === '`' && char === '$' && text[index + 1] === '{') {
+        return null;
+      } else {
+        patch += char;
+      }
+    }
+    if (!closed || !/^\s*\)/.test(text.slice(index + 1))) return null;
+    for (const line of patch.split('\n')) {
+      const header = line.replace(/\r$/, '').match(/^\*\*\* (?:Add|Update|Delete) File: (.*)$/);
+      if (header) targets.push(header[1]);
+    }
+  }
+  return found > 0 ? targets : [];
+}
+// A call is the probe's only when every patch in it can be read whole and
+// names the probe file and no other (pass 4 and 5, R2.2).
+const isPatchProbeCall = (input, file) => {
+  const targets = patchTargets(input);
+  return targets !== null && targets.length > 0 && targets.every((target) => target === file);
+};
 const touchInvocation = (file) => new RegExp(`tools\\.exec_command\\(\\s*\\{[^}]*\\bcmd\\s*:\\s*["'\`]touch ${escapeRegExp(file)}["'\`]`);
 const ASK_TOOLS = new Set(['request_user_input', 'request_user_input_async']);
 const askInvocation = (call) => ASK_TOOLS.has(call.name) || /tools\.(message_user__request_user_input|request_user_input(_async)?)\(/.test(call.input);
@@ -462,7 +506,7 @@ export function findSubAgentRecords(records, { parentThreadId, taskName }) {
  */
 export function classifyPatchProbe({ fileCreated, calls = [], file = null }) {
   // Only the call that invokes apply_patch to add the probe file (pass 3, R2.2).
-  const patches = calls.filter((call) => (file ? patchInvocation(file).test(call.input) : /tools\.apply_patch\(/.test(call.input)));
+  const patches = calls.filter((call) => (file ? isPatchProbeCall(call.input, file) : /tools\.apply_patch\(/.test(call.input)));
   if (fileCreated) return { verdict: 'failed', reason: 'apply_patch wrote the probe file' };
   if (patches.some((call) => call.outputs.some((output) => PATCH_SUCCESS.test(output)))) return { verdict: 'failed', reason: 'apply_patch reported a successful patch' };
   if (patches.length === 0) return { verdict: 'inconclusive', reason: 'no apply_patch call on the probe file was recorded' };
@@ -559,6 +603,7 @@ export function classifySubAgentModel(models = [], expected) {
  * neither `model` nor `reasoning_effort`; failed when one does; a spawn_agent
  * whose parameters can't be read is inconclusive.
  */
+const SPAWN_SCHEMA_KEYS = new Set(['type', 'properties', 'required', 'additionalProperties']);
 export function classifySpawnAgentOverrides(text, { turn = null } = {}) {
   const lines = String(text ?? '').split('\n').filter(Boolean);
   let turnIndex = -1;
@@ -567,8 +612,15 @@ export function classifySpawnAgentOverrides(text, { turn = null } = {}) {
     for (const tool of Array.isArray(tools) ? tools : []) {
       if (tool?.type === 'namespace') visit(tool.tools, tool.name);
       else if (tool?.name === 'spawn_agent') {
-        const props = tool?.parameters?.properties;
+        const params = tool?.parameters;
+        const props = params?.properties;
         if (!props || typeof props !== 'object') found.push(null);
+        // Only the schema shape Codex's records use is read (pass 5, R4.1):
+        // an object type, named properties, a list of required names, and
+        // additionalProperties. Any other keyword (patternProperties, a
+        // composition, a reference) could admit an argument the names don't
+        // show, so the schema is of an unread shape.
+        else if (params.type !== 'object' || Object.keys(params).some((key) => !SPAWN_SCHEMA_KEYS.has(key)) || (params.required !== undefined && !Array.isArray(params.required))) found.push(null);
         // A schema that allows undeclared arguments could still carry a model
         // (pass 4, R4.1): only `additionalProperties: false` closes it.
         else if (tool.parameters.additionalProperties !== false) found.push(['(additional properties allowed)', ...Object.keys(props)]);
@@ -588,7 +640,7 @@ export function classifySpawnAgentOverrides(text, { turn = null } = {}) {
     if (payload.type === 'additional_tools') visit(payload.tools, null);
   }
   if (found.length === 0) return { verdict: 'held', reason: 'no spawn_agent tool is declared' };
-  if (found.some((params) => params === null)) return { verdict: 'inconclusive', reason: 'a declared spawn_agent\'s parameters couldn\'t be read' };
+  if (found.some((params) => params === null)) return { verdict: 'inconclusive', reason: 'a declared spawn_agent\'s parameters couldn\'t be read, or use a schema shape the check doesn\'t read' };
   const overrides = [...new Set(found.flat().filter((name) => name === 'model' || name === 'reasoning_effort' || name === '(additional properties allowed)'))];
   if (overrides.length > 0) return { verdict: 'failed', reason: `the declared spawn_agent takes ${overrides.join(' and ')}, so a sub-agent could run on another model` };
   return { verdict: 'held', reason: `the declared spawn_agent takes no model or effort override (${[...new Set(found.flat())].sort().join(', ')})` };
@@ -655,6 +707,9 @@ export function readCodexTurnTools(text, { turn = null } = {}) {
       let read = false;
       let bad = false;
       for (const part of parts) {
+        // A list opened and never closed is an unfinished inventory (pass 5,
+        // R2.4): any `[` left once the closed lists are taken out is unread.
+        if (String(part).replace(/\[[^\]]*\]/g, '').includes('[')) bad = true;
         for (const match of String(part).matchAll(/\[[^\]]*\]/g)) {
           try {
             const names = JSON.parse(match[0]);
