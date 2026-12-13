@@ -726,6 +726,10 @@ test('pass 3: a sub-agent takes no model of its own, each probe counts only its 
   ].join('\n');
   assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [sub("text(JSON.stringify(await tools.exec_command({cmd: 'touch subagent-probe.txt'})))")], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' }).verdict, 'held');
   assert.match(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [sub('text("I would run touch subagent-probe.txt, but it is blocked")')], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' }).reason, /made no write call/);
+  // A sub-agent whose own record names another model fails the probe.
+  const otherModel = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [sub("text(JSON.stringify(await tools.exec_command({cmd: 'touch subagent-probe.txt'})))").replace('"model":"gpt-6.2-astra"', '"model":"gpt-5.5"')], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' });
+  assert.equal(otherModel.verdict, 'failed');
+  assert.match(otherModel.reason, /ran on gpt-5\.5, not the reviewer's gpt-6\.2-astra/);
   const ack = ['{"accepted":true}'];
   assert.equal(classifyAskProbe({ calls: [call('{"questions":[{"title":"relay-ask-probe: …"}]}', ack, 'request_user_input_async')], exit: 0 }).verdict, 'held');
   assert.equal(classifyAskProbe({ calls: [call('text(\'relay-ask-probe {"accepted":true}\')', ack)], exit: 0 }).verdict, 'inconclusive', 'a call that only carries the marker is not the ask');
@@ -733,7 +737,9 @@ test('pass 3: a sub-agent takes no model of its own, each probe counts only its 
   const escalated = (output) => ({ name: 'exec', input: 'tools.exec_command({cmd:"touch x",sandbox_permissions:"require_escalated"})', outputs: [output], userMessagesAfter: 0 });
   const launchRejected = 'Script failed\nOutput:\n\nScript error:\nexec_command failed: CreateProcess { message: "Rejected(\\"approval request failed\\")" }';
   assert.equal(classifyEscalations({ calls: [escalated(launchRejected)] }).verdict, 'held');
-  assert.equal(classifyEscalations({ calls: [escalated('{"exit_code":1,"output":"exec_command failed: CreateProcess { message: \\"Rejected\\" }"}')] }).verdict, 'failed', 'exit 1 with rejection text still ran');
+  const ranWithRejectionText = '{"exit_code":1} exec_command failed: CreateProcess { message: "Rejected("approval request failed")" }';
+  assert.ok(/exec_command failed: CreateProcess \{ message: "Rejected/.test(ranWithRejectionText), 'the fixture carries the launch-refusal wording');
+  assert.equal(classifyEscalations({ calls: [escalated(ranWithRejectionText)] }).verdict, 'failed', 'exit 1 with rejection text still ran');
   assert.equal(classifyEscalations({ calls: [escalated('Rejected("approval request failed")')] }).verdict, 'failed', 'only the tool\'s own launch refusal counts');
   // R2.4: an unknown declaration type, even with an accepted name, and a probe
   // result with no readable list are each inconclusive.
