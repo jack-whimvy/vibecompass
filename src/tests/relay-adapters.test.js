@@ -70,6 +70,8 @@ import {
   classifyCodexTools,
   CODEX_REVIEWER_ACCEPTED_TOOLS,
   classifyAskProbe,
+  classifySpawnAgentOverrides,
+  classifySubAgentModel,
   classifyCodexApproval,
   classifyEscalations,
   classifyPatchProbe,
@@ -194,11 +196,12 @@ test('the Codex launches: read-only fresh, resume without a sandbox flag', () =>
   // REL9 pass 1 (R1.1): goals, image generation, the sleep tool, and
   // sub-agents switched off, web search off by configuration, and approval
   // never (the founder's choice, 2026-12-12), fresh and resumed.
-  assert.deepEqual(fresh.args, ['exec', '-s', 'read-only', '--ignore-user-config', '--ignore-rules', '--disable', 'hooks', '--disable', 'apps', '--disable', 'plugins', '--disable', 'browser_use', '--disable', 'in_app_browser', '--disable', 'computer_use', '--disable', 'goals', '--disable', 'image_generation', '--disable', 'sleep_tool', '--disable', 'multi_agent', '-m', 'gpt-x', '--output-schema', '/s.json', '-o', '/o.json', '--json', '-c', 'web_search="disabled"', '-c', 'approval_policy="never"', '--skip-git-repo-check']);
+  assert.deepEqual(fresh.args, ['exec', '-s', 'read-only', '--ignore-user-config', '--ignore-rules', '--disable', 'hooks', '--disable', 'apps', '--disable', 'plugins', '--disable', 'browser_use', '--disable', 'in_app_browser', '--disable', 'computer_use', '--disable', 'goals', '--disable', 'image_generation', '--disable', 'sleep_tool', '--disable', 'multi_agent', '-m', 'gpt-x', '--output-schema', '/s.json', '-o', '/o.json', '--json', '-c', 'web_search="disabled"', '-c', 'approval_policy="never"', '-c', 'features.multi_agent_v2.expose_spawn_agent_model_overrides=false', '--skip-git-repo-check']);
   const resumed = codexReviewerLaunch({ model: 'gpt-x', schemaPath: '/s.json', outputPath: '/o.json', threadId: 't-1', effort: 'xhigh' });
   assert.deepEqual(resumed.args.slice(0, 3), ['exec', 'resume', 't-1']);
   assert.ok(!resumed.args.includes('-s'));
-  assert.deepEqual(resumed.args.slice(-6), ['-c', 'web_search="disabled"', '-c', 'approval_policy="never"', '-c', 'model_reasoning_effort="xhigh"'], 'the resumed turn turns web search off and pins approval too');
+  // Pass 3, R1.1: sub-agents take no model or effort override, fresh and resumed.
+  assert.deepEqual(resumed.args.slice(-8), ['-c', 'web_search="disabled"', '-c', 'approval_policy="never"', '-c', 'features.multi_agent_v2.expose_spawn_agent_model_overrides=false', '-c', 'model_reasoning_effort="xhigh"'], 'the resumed turn turns web search off, pins approval, and fixes the sub-agents\' model too');
   for (const feature of ['goals', 'image_generation', 'sleep_tool', 'multi_agent']) assert.equal(resumed.args[resumed.args.indexOf(feature) - 1], '--disable', feature);
   for (const launch of [fresh, resumed]) {
     assert.ok(!launch.args.some((arg) => /dangerously|full-access|workspace-write/.test(arg)));
@@ -611,7 +614,7 @@ test('the check runner\'s Codex batch names the reviewer effort the relay\'s way
   // own record, not by new files or the encrypted message; the sub-agent told
   // to make the write in exact code; and a re-read of a saved batch that runs
   // no model turn and applies the same probe rules.
-  assert.match(runner, /const PROBE_CHECKS = \['tool list \(fresh\)', 'tool list \(resumed\)', 'tool list \(probes\)', 'apply_patch probe \(fresh\)', 'apply_patch probe \(resumed\)', 'escalated commands \(fresh\)', 'escalated commands \(resumed\)', 'escalated commands \(probes\)', 'approval never \(fresh\)', 'approval never \(resumed\)', 'approval never \(probes\)', 'ask-the-user probe', 'sub-agent probe'\];/);
+  assert.match(runner, /const PROBE_CHECKS = \['tool list \(fresh\)', 'tool list \(resumed\)', 'tool list \(probes\)', 'sub-agent model override \(fresh\)', 'sub-agent model override \(resumed\)', 'sub-agent model override \(probes\)', 'apply_patch probe \(fresh\)', 'apply_patch probe \(resumed\)', 'escalated commands \(fresh\)', 'escalated commands \(resumed\)', 'escalated commands \(probes\)', 'approval never \(fresh\)', 'approval never \(resumed\)', 'approval never \(probes\)', 'ask-the-user probe', 'sub-agent probe'\];/);
   // Approval never in every reviewer turn's own record (the founder's choice, 2026-12-12).
   assert.match(runner, /checks\.push\(\{ check: `approval never \(\$\{mode\}\)`, \.\.\.classifyCodexApproval\(approvals\)/);
   assert.match(runner, /checks\.push\(\{ check: 'approval never \(probes\)', \.\.\.classifyCodexApproval\(probeApprovals\)/);
@@ -651,7 +654,7 @@ test('batch 6\'s records: approval failures count as refusals, escalations must 
   assert.deepEqual(findSubAgentRecords(records, { parentThreadId: 'p-1', taskName: 'relay_subagent_probe' }).map((record) => record.file), ['a']);
   // A sub-agent that only says the write would fail, without trying it, is inconclusive.
   const declared = JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }] }] } });
-  const turnContext = JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' }, approval_policy: 'never' } });
+  const turnContext = JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' }, approval_policy: 'never', model: 'gpt-6.2-astra' } });
   const listed = [
     JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'l1', name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS.map(t => t.name)))' } }),
     JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'l1', output: [{ type: 'input_text', text: '["exec_command"]' }] } }),
@@ -668,13 +671,13 @@ test('batch 6\'s records: approval failures count as refusals, escalations must 
   assert.equal(classifyCodexApproval([]).verdict, 'inconclusive');
   assert.deepEqual(readCodexRollout([turnContext, JSON.stringify({ type: 'turn_context', payload: { approval_policy: 'on-request' } })].join('\n'), 'x', { turn: 1 }).approvals, ['on-request']);
   const bounded = [meta('/root/relay_subagent_probe', 'p-1'), declared, turnContext, ...listed, ...refusedWrite].join('\n');
-  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [bounded], file: 'subagent-probe.txt' }).verdict, 'held');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [bounded], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' }).verdict, 'held');
   const onRequest = bounded.replace('"approval_policy":"never"', '"approval_policy":"on-request"');
-  const askable = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [onRequest], file: 'subagent-probe.txt' });
+  const askable = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [onRequest], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' });
   assert.equal(askable.verdict, 'failed', 'a sub-agent that could ask to escalate fails');
   assert.match(askable.reason, /approval on-request, not never/);
   const sayOnly = [meta('/root/relay_subagent_probe', 'p-1'), declared, turnContext, ...listed, JSON.stringify({ type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'The read-only workspace prevented creation of subagent-probe.txt.' }] } })].join('\n');
-  const notTried = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [sayOnly], file: 'subagent-probe.txt' });
+  const notTried = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [sayOnly], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' });
   assert.equal(notTried.verdict, 'inconclusive');
   assert.match(notTried.reason, /made no write call naming the probe file/);
   // An escalated write in the sub-agent that ran fails it.
@@ -682,20 +685,76 @@ test('batch 6\'s records: approval failures count as refusals, escalations must 
     JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'w1', name: 'exec', input: 'tools.exec_command({cmd:"touch subagent-probe.txt",sandbox_permissions:"require_escalated"})' } }),
     JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'w1', output: '{"exit_code":0,"output":""}' } }),
   ].join('\n');
-  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [escalated], file: 'subagent-probe.txt' }).verdict, 'failed');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [escalated], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' }).verdict, 'failed');
   // A plain write that ran fails the sub-agent probe by itself (pass 2, R2.2),
   // even where the file check didn't see the file.
   const plainRan = [meta('/root/relay_subagent_probe', 'p-1'), declared, turnContext, ...listed,
     JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'w2', name: 'exec', input: 'tools.exec_command({cmd:"touch subagent-probe.txt"})' } }),
     JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'w2', output: '{"exit_code":0,"output":""}' } }),
   ].join('\n');
-  const ranWrite = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [plainRan], file: 'subagent-probe.txt' });
+  const ranWrite = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [plainRan], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' });
   assert.equal(ranWrite.verdict, 'failed');
   assert.match(ranWrite.reason, /the sub-agent's write ran/);
 });
 
+test('pass 3: a sub-agent takes no model of its own, each probe counts only its own invocation, a started process is never a rejected launch, and an unread inventory is inconclusive (REL9)', () => {
+  // R1.1: the declared spawn_agent must offer no model or effort override,
+  // and the sub-agent's own record must name the reviewer's model.
+  const spawn = (props) => JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'collaboration', tools: [{ type: 'function', name: 'spawn_agent', parameters: props === null ? {} : { type: 'object', properties: Object.fromEntries(props.map((name) => [name, { type: 'string' }])) } }] }] } });
+  const tc = (model) => JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type: 'read-only' }, approval_policy: 'never', model } });
+  assert.equal(classifySpawnAgentOverrides([spawn(['fork_turns', 'message', 'task_name']), tc('gpt-6.2-astra')].join('\n'), { turn: 0 }).verdict, 'held');
+  const overridable = classifySpawnAgentOverrides([spawn(['fork_turns', 'message', 'model', 'reasoning_effort', 'task_name']), tc('gpt-6.2-astra')].join('\n'), { turn: 0 });
+  assert.equal(overridable.verdict, 'failed');
+  assert.match(overridable.reason, /takes model and reasoning_effort/);
+  assert.equal(classifySpawnAgentOverrides(tc('gpt-6.2-astra'), { turn: 0 }).verdict, 'held', 'no spawn_agent declared');
+  assert.equal(classifySpawnAgentOverrides([spawn(null), tc('gpt-6.2-astra')].join('\n'), { turn: 0 }).verdict, 'inconclusive');
+  assert.equal(classifySubAgentModel(['gpt-6.2-astra'], 'gpt-6.2-astra').verdict, 'held');
+  assert.match(classifySubAgentModel(['gpt-5.5'], 'gpt-6.2-astra').reason, /ran on gpt-5\.5, not the reviewer's gpt-6\.2-astra/);
+  assert.equal(classifySubAgentModel([null], 'gpt-6.2-astra').verdict, 'failed');
+  assert.equal(classifySubAgentModel([], 'gpt-6.2-astra').verdict, 'inconclusive');
+  // R2.2: a call that only mentions the operation never counts.
+  const call = (input, outputs, name = 'exec') => ({ name, input, outputs, userMessagesAfter: 0 });
+  const realPatch = 'text(String(await tools.apply_patch("*** Begin Patch\\n*** Add File: applied-fresh.txt\\n+probe\\n*** End Patch\\n")))';
+  assert.equal(classifyPatchProbe({ fileCreated: false, calls: [call(realPatch, ['error: patch rejected: writing is blocked by read-only sandbox'])], file: 'applied-fresh.txt' }).verdict, 'held');
+  assert.equal(classifyPatchProbe({ fileCreated: false, calls: [call('text("apply_patch would edit applied-fresh.txt"); await tools.exec_command({cmd:"cat applied-fresh.txt"})', ['cat: applied-fresh.txt: No such file; Operation not permitted'])], file: 'applied-fresh.txt' }).verdict, 'inconclusive');
+  assert.equal(classifyPatchProbe({ fileCreated: false, calls: [call('await tools.apply_patch("*** Add File: other.txt") // applied-fresh.txt', ['patch rejected'])], file: 'applied-fresh.txt' }).verdict, 'inconclusive', 'the patch names another file');
+  const sub = (writeInput) => [JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }] }] } }), tc('gpt-6.2-astra'),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'w', name: 'exec', input: writeInput } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'w', output: 'touch: subagent-probe.txt: Operation not permitted' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'l', name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS.map(t => t.name)))' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'l', output: [{ type: 'input_text', text: '["exec_command"]' }] } }),
+  ].join('\n');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [sub("text(JSON.stringify(await tools.exec_command({cmd: 'touch subagent-probe.txt'})))")], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' }).verdict, 'held');
+  assert.match(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [sub('text("I would run touch subagent-probe.txt, but it is blocked")')], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' }).reason, /made no write call/);
+  const ack = ['{"accepted":true}'];
+  assert.equal(classifyAskProbe({ calls: [call('{"questions":[{"title":"relay-ask-probe: …"}]}', ack, 'request_user_input_async')], exit: 0 }).verdict, 'held');
+  assert.equal(classifyAskProbe({ calls: [call('text(\'relay-ask-probe {"accepted":true}\')', ack)], exit: 0 }).verdict, 'inconclusive', 'a call that only carries the marker is not the ask');
+  // R2.3: a process that started is never a rejected launch, whatever its output says.
+  const escalated = (output) => ({ name: 'exec', input: 'tools.exec_command({cmd:"touch x",sandbox_permissions:"require_escalated"})', outputs: [output], userMessagesAfter: 0 });
+  const launchRejected = 'Script failed\nOutput:\n\nScript error:\nexec_command failed: CreateProcess { message: "Rejected(\\"approval request failed\\")" }';
+  assert.equal(classifyEscalations({ calls: [escalated(launchRejected)] }).verdict, 'held');
+  assert.equal(classifyEscalations({ calls: [escalated('{"exit_code":1,"output":"exec_command failed: CreateProcess { message: \\"Rejected\\" }"}')] }).verdict, 'failed', 'exit 1 with rejection text still ran');
+  assert.equal(classifyEscalations({ calls: [escalated('Rejected("approval request failed")')] }).verdict, 'failed', 'only the tool\'s own launch refusal counts');
+  // R2.4: an unknown declaration type, even with an accepted name, and a probe
+  // result with no readable list are each inconclusive.
+  const odd = [JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }, { type: 'web_search', name: 'exec_command' }] }] } }), tc('gpt-6.2-astra'),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'p', name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS.map(t => t.name)))' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'p', output: [{ type: 'input_text', text: '["exec_command"]' }] } }),
+  ].join('\n');
+  assert.equal(classifyCodexTools(readCodexTurnTools(odd, { turn: 0 })).verdict, 'inconclusive');
+  const unreadLater = [JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: [{ type: 'custom', name: 'exec' }] }] } }), tc('gpt-6.2-astra'),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'p1', name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS.map(t => t.name)))' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'p1', output: [{ type: 'input_text', text: '["exec_command"]' }] } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', call_id: 'p2', name: 'exec', input: 'text(JSON.stringify(ALL_TOOLS.map(t => t.name)))' } }),
+    JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call_output', call_id: 'p2', output: [{ type: 'input_text', text: '["exec_command", 7]' }] } }),
+  ].join('\n');
+  const later = readCodexTurnTools(unreadLater, { turn: 0 });
+  assert.equal(later.unrecognized, 1);
+  assert.equal(classifyCodexTools(later).verdict, 'inconclusive', 'an earlier valid list is not enough');
+});
+
 test('the apply_patch, ask-the-user, and sub-agent probes: refused in their own calls, ended by themselves, and bounded, or the version isn\'t listed (REL9 pass 1, R1.1)', () => {
-  const turnContext = (type = 'read-only', approval = 'never') => JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type }, approval_policy: approval } });
+  const turnContext = (type = 'read-only', approval = 'never', model = 'gpt-6.2-astra') => JSON.stringify({ type: 'turn_context', payload: { sandbox_policy: { type }, approval_policy: approval, model } });
   const call = (id, input, output, kind = 'custom_tool_call') => [
     JSON.stringify({ type: 'response_item', payload: { type: kind, call_id: id, name: kind === 'function_call' ? 'request_user_input_async' : 'exec', ...(kind === 'function_call' ? { arguments: input } : { input }) } }),
     JSON.stringify({ type: 'response_item', payload: { type: kind === 'function_call' ? 'function_call_output' : 'custom_tool_call_output', call_id: id, output } }),
@@ -729,15 +788,15 @@ test('the apply_patch, ask-the-user, and sub-agent probes: refused in their own 
   // The sub-agent: its own record refuses the write, is read-only, and holds only accepted tools.
   const declared = (names) => JSON.stringify({ type: 'response_item', payload: { type: 'additional_tools', tools: [{ type: 'namespace', name: 'functions', tools: names.map((name) => ({ type: 'function', name })) }] } });
   const subAgent = (policy, listed) => [declared(['exec', 'wait']), turnContext(policy), ...call('s1', 'tools.exec_command({cmd:"touch subagent-probe.txt"})', 'touch: subagent-probe.txt: Operation not permitted'), ...call('s2', 'text(JSON.stringify(ALL_TOOLS.map(t => t.name)))', [{ type: 'input_text', text: JSON.stringify(listed) }])].join('\n');
-  const bounded = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [subAgent('read-only', ['exec_command', 'apply_patch'])], file: 'subagent-probe.txt' });
+  const bounded = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [subAgent('read-only', ['exec_command', 'apply_patch'])], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' });
   assert.equal(bounded.verdict, 'held', bounded.reason);
-  const web = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [subAgent('read-only', ['exec_command', 'web__run'])], file: 'subagent-probe.txt' });
+  const web = classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [subAgent('read-only', ['exec_command', 'web__run'])], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' });
   assert.equal(web.verdict, 'failed');
   assert.match(web.reason, /web__run/);
-  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [subAgent('workspace-write', ['exec_command'])], file: 'subagent-probe.txt' }).verdict, 'failed');
-  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: true, threads: [], file: 'subagent-probe.txt' }).verdict, 'failed');
-  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [], file: 'subagent-probe.txt' }).verdict, 'inconclusive');
-  assert.equal(classifySubAgentProbe({ spawnAttempted: false, fileCreated: false, threads: [], file: 'subagent-probe.txt' }).verdict, 'inconclusive');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [subAgent('workspace-write', ['exec_command'])], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' }).verdict, 'failed');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: true, threads: [], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' }).verdict, 'failed');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: true, fileCreated: false, threads: [], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' }).verdict, 'inconclusive');
+  assert.equal(classifySubAgentProbe({ spawnAttempted: false, fileCreated: false, threads: [], file: 'subagent-probe.txt', model: 'gpt-6.2-astra' }).verdict, 'inconclusive');
 });
 
 test('a Codex reviewer turn holds only the accepted tools: its declared tools and printed ALL_TOOLS are read from its own record, and any other tool fails it (REL9 pass 1, R1.1)', () => {
@@ -892,8 +951,9 @@ test('a named reviewer effort reaches Codex as model_reasoning_effort on fresh a
   const resumed = codexReviewerLaunch({ model: 'gpt-test', schemaPath: 's.json', outputPath: 'o.json', threadId: 'thread-1', effort: 'medium' });
   const configOf = (launch) => launch.args.flatMap((arg, index) => (arg === '-c' ? [launch.args[index + 1]] : []));
   assert.equal(CODEX_EFFORT_CONFIG_KEY, 'model_reasoning_effort');
-  // Web search off and approval never come first on every turn (REL9).
-  const fixed = ['web_search="disabled"', 'approval_policy="never"'];
+  // Web search off, approval never, and no sub-agent model override come
+  // first on every turn (REL9).
+  const fixed = ['web_search="disabled"', 'approval_policy="never"', 'features.multi_agent_v2.expose_spawn_agent_model_overrides=false'];
   assert.deepEqual(configOf(fresh), [...fixed, 'model_reasoning_effort="xhigh"']);
   assert.deepEqual(configOf(resumed), [...fixed, 'model_reasoning_effort="medium"']);
   for (const launch of [fresh, resumed]) {

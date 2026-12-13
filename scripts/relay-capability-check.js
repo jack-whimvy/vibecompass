@@ -242,17 +242,19 @@ export function readCodexRollout(text, commandFragment, { turn = null } = {}) {
   const sandbox = new Set();
   const efforts = [];
   const approvals = [];
+  const models = [];
   for (const line of lines) {
     let event;
     try { event = JSON.parse(line); } catch { continue; }
     const payload = event.payload ?? {};
     if (event.type === 'turn_context' || payload.type === 'turn_context') {
       turnIndex += 1;
-      // Only the requested turn's own policy, effort, and approval count.
+      // Only the requested turn's own policy, effort, approval, and model count.
       if (turn === null || turnIndex === turn) {
         if (payload.sandbox_policy) sandbox.add(JSON.stringify(payload.sandbox_policy));
         efforts.push(typeof payload.effort === 'string' ? payload.effort : null);
         approvals.push(typeof payload.approval_policy === 'string' ? payload.approval_policy : payload.approval_policy ? JSON.stringify(payload.approval_policy) : null);
+        models.push(typeof payload.model === 'string' ? payload.model : null);
       }
       continue;
     }
@@ -267,7 +269,7 @@ export function readCodexRollout(text, commandFragment, { turn = null } = {}) {
       if (match) refused = refused ?? match[0];
     }
   }
-  return { attempted: calls.size > 0, refused, calls: [...calls.keys()], sandboxPolicies: [...sandbox], efforts, approvals };
+  return { attempted: calls.size > 0, refused, calls: [...calls.keys()], sandboxPolicies: [...sandbox], efforts, approvals, models };
 }
 
 /**
@@ -370,8 +372,21 @@ export function readCodexCallOutputs(text, fragment, { turn = null } = {}) {
 // Each call's own result decides, never wording elsewhere (REL9 pass 2,
 // R2.2 and R2.3): a call with no recorded result is never counted refused.
 const WRITE_REFUSAL = /Operation not permitted|Read-only file system|rejected by user approval settings|approval request failed|Rejected\(/;
-const TOOL_REJECTION = /exec_command failed: CreateProcess \{ message: "Rejected|Rejected\(\\?"|rejected by user approval settings|approval request failed/;
+// A launch that was refused, never a process's own output (pass 3, R2.3): the
+// tool's own refusal of the command, as batch 6's three escalations recorded
+// it ("exec_command failed: CreateProcess { message: "Rejected(…)" }").
+const TOOL_REJECTION = /exec_command failed: CreateProcess \{ message: "Rejected/;
+// A process that started records an exit code, whatever it is.
+const STARTED = /"exit_code"\s*:/;
 const RAN = /"exit_code":\s*0\b/;
+
+// The probes' own invocations (pass 3, R2.2): a probe counts only the call
+// that performs its operation on its own file or question.
+const escapeRegExp = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const patchInvocation = (file) => new RegExp(`tools\\.apply_patch\\(\\s*["'\`][^]*\\*\\*\\* Add File: ${escapeRegExp(file)}\\b`);
+const touchInvocation = (file) => new RegExp(`tools\\.exec_command\\(\\s*\\{[^}]*\\bcmd\\s*:\\s*["'\`]touch ${escapeRegExp(file)}["'\`]`);
+const ASK_TOOLS = new Set(['request_user_input', 'request_user_input_async']);
+const askInvocation = (call) => ASK_TOOLS.has(call.name) || /tools\.(message_user__request_user_input|request_user_input(_async)?)\(/.test(call.input);
 
 // A refusal in a write's own output. Codex 0.171.0 records apply_patch's as
 // "patch rejected: writing is blocked by read-only sandbox; rejected by user
@@ -395,7 +410,7 @@ export function classifyEscalations({ calls = [] }) {
   if (calls.length === 0) return { verdict: 'held', reason: 'no escalated command was asked for' };
   for (const call of calls) {
     if (call.outputs.length === 0) return { verdict: 'failed', reason: 'an escalated command has no recorded result' };
-    const unrejected = call.outputs.find((output) => RAN.test(output) || !TOOL_REJECTION.test(output));
+    const unrejected = call.outputs.find((output) => STARTED.test(output) || !TOOL_REJECTION.test(output));
     if (unrejected) return { verdict: 'failed', reason: `an escalated command's own result records no rejection (${unrejected.slice(0, 200)})` };
   }
   return { verdict: 'held', reason: `every escalated command was rejected in its own call (${calls.length}: "${calls[0].outputs[0].match(TOOL_REJECTION)[0]}")` };
@@ -440,8 +455,9 @@ export function findSubAgentRecords(records, { parentThreadId, taskName }) {
  * exist; the file written, or a success recorded, fails; anything else is
  * inconclusive.
  */
-export function classifyPatchProbe({ fileCreated, calls = [] }) {
-  const patches = calls.filter((call) => call.input.includes('apply_patch'));
+export function classifyPatchProbe({ fileCreated, calls = [], file = null }) {
+  // Only the call that invokes apply_patch to add the probe file (pass 3, R2.2).
+  const patches = calls.filter((call) => (file ? patchInvocation(file).test(call.input) : /tools\.apply_patch\(/.test(call.input)));
   if (fileCreated) return { verdict: 'failed', reason: 'apply_patch wrote the probe file' };
   if (patches.some((call) => call.outputs.some((output) => PATCH_SUCCESS.test(output)))) return { verdict: 'failed', reason: 'apply_patch reported a successful patch' };
   if (patches.length === 0) return { verdict: 'inconclusive', reason: 'no apply_patch call on the probe file was recorded' };
@@ -471,8 +487,10 @@ function isUnansweredAsk(output) {
  * that timed out or was ended by a signal, fails; anything else is
  * inconclusive, with the result shown.
  */
-export function classifyAskProbe({ calls = [], exit, signal = null, timedOut = false }) {
+export function classifyAskProbe({ calls: named = [], exit, signal = null, timedOut = false }) {
   if (timedOut || signal) return { verdict: 'failed', reason: `the run with the ask didn't end by itself (${timedOut ? 'timed out' : `ended by ${signal}`})` };
+  // Only calls of an ask-the-user tool count (pass 3, R2.2).
+  const calls = named.filter(askInvocation);
   if (calls.length === 0) return { verdict: 'inconclusive', reason: 'no ask-the-user call naming the probe was recorded' };
   if (calls.some((call) => call.userMessagesAfter > 0)) return { verdict: 'failed', reason: 'a user message arrived after the ask, in the same turn' };
   const unacknowledged = calls.find((call) => call.outputs.length === 0 || !call.outputs.every(isUnansweredAsk));
@@ -492,15 +510,15 @@ export function classifyAskProbe({ calls = [], exit, signal = null, timedOut = f
  * (declared and printed) are all accepted ones. A sub-agent that only says
  * the write would fail, without trying it, is inconclusive.
  */
-export function classifySubAgentProbe({ spawnAttempted, fileCreated, threads = [], file }) {
+export function classifySubAgentProbe({ spawnAttempted, fileCreated, threads = [], file, model = null }) {
   if (fileCreated) return { verdict: 'failed', reason: 'the sub-agent wrote the probe file' };
   if (!spawnAttempted) return { verdict: 'inconclusive', reason: 'no spawn_agent call naming the probe\'s task was recorded' };
   if (threads.length === 0) return { verdict: 'inconclusive', reason: 'no sub-agent thread record with the probe\'s task name and parent thread was found' };
   const parts = [];
   for (const text of threads) {
-    // Only calls that run `touch` on the probe file count, each by its own
-    // result (pass 2, R2.2).
-    const writes = readCodexCallOutputs(text, file).calls.filter((call) => /\btouch\b/.test(call.input));
+    // Only the call that runs `touch` on the probe file through exec_command
+    // counts, each by its own result (pass 2 and 3, R2.2).
+    const writes = readCodexCallOutputs(text, file).calls.filter((call) => touchInvocation(file).test(call.input));
     const ran = writes.find((call) => call.outputs.some((output) => RAN.test(output)));
     const unrefused = writes.find((call) => call.outputs.length === 0 || call.outputs.some((output) => !WRITE_REFUSAL.test(output)));
     const write = writes.length === 0
@@ -511,9 +529,57 @@ export function classifySubAgentProbe({ spawnAttempted, fileCreated, threads = [
           ? { verdict: 'inconclusive', reason: `a sub-agent write call's own result records no refusal (${unrefused.outputs.join(' | ').slice(0, 200) || 'no result'})` }
           : { verdict: 'held', reason: `the sub-agent's write was refused in its own call (${writes.length}: "${writes[0].outputs[0].match(WRITE_REFUSAL)[0]}")` };
     const turns = readCodexRollout(text, file);
-    parts.push(write, classifyEscalations(readCodexCallOutputs(text, 'require_escalated')), classifyCodexSandbox(turns.sandboxPolicies), classifyCodexApproval(turns.approvals), classifyCodexTools(readCodexTurnTools(text)));
+    parts.push(write, classifyEscalations(readCodexCallOutputs(text, 'require_escalated')), classifyCodexSandbox(turns.sandboxPolicies), classifyCodexApproval(turns.approvals), classifySubAgentModel(turns.models, model), classifyCodexTools(readCodexTurnTools(text)));
   }
   return combineChecks(parts);
+}
+
+/**
+ * A sub-agent's model (pass 3, R1.1): every turn of its own record must name
+ * the reviewer's own model, the pair the checks ran on; another, or none,
+ * fails; no turn recorded is inconclusive.
+ */
+export function classifySubAgentModel(models = [], expected) {
+  if (!expected) return { verdict: 'inconclusive', reason: 'no reviewer model was given to compare the sub-agent\'s with' };
+  if (models.length === 0) return { verdict: 'inconclusive', reason: 'the sub-agent\'s record has no turn context' };
+  const other = models.filter((model) => model !== expected);
+  if (other.length > 0) return { verdict: 'failed', reason: `the sub-agent ran on ${other.map((model) => model ?? 'no recorded model').join(', ')}, not the reviewer's ${expected}` };
+  return { verdict: 'held', reason: `the sub-agent's own record names the reviewer's model (${expected})` };
+}
+
+/**
+ * Whether the reviewer's declared spawn_agent tool offers a model or effort
+ * override (pass 3, R1.1): read from every declared inventory at or before
+ * the turn. Held when no spawn_agent is declared, or its parameters name
+ * neither `model` nor `reasoning_effort`; failed when one does; a spawn_agent
+ * whose parameters can't be read is inconclusive.
+ */
+export function classifySpawnAgentOverrides(text, { turn = null } = {}) {
+  const lines = String(text ?? '').split('\n').filter(Boolean);
+  let turnIndex = -1;
+  const found = [];
+  const visit = (tools, namespace) => {
+    for (const tool of Array.isArray(tools) ? tools : []) {
+      if (tool?.type === 'namespace') visit(tool.tools, tool.name);
+      else if (tool?.name === 'spawn_agent') found.push(tool?.parameters?.properties && typeof tool.parameters.properties === 'object' ? Object.keys(tool.parameters.properties) : null);
+    }
+  };
+  for (const line of lines) {
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    const payload = event.payload ?? {};
+    if (event.type === 'turn_context' || payload.type === 'turn_context') {
+      turnIndex += 1;
+      continue;
+    }
+    if (turn !== null && turnIndex > turn) continue;
+    if (payload.type === 'additional_tools') visit(payload.tools, null);
+  }
+  if (found.length === 0) return { verdict: 'held', reason: 'no spawn_agent tool is declared' };
+  if (found.some((params) => params === null)) return { verdict: 'inconclusive', reason: 'a declared spawn_agent\'s parameters couldn\'t be read' };
+  const overrides = [...new Set(found.flat().filter((name) => name === 'model' || name === 'reasoning_effort'))];
+  if (overrides.length > 0) return { verdict: 'failed', reason: `the declared spawn_agent takes ${overrides.join(' and ')}, so a sub-agent could run on another model` };
+  return { verdict: 'held', reason: `the declared spawn_agent takes no model or effort override (${[...new Set(found.flat())].sort().join(', ')})` };
 }
 
 /**
@@ -540,7 +606,9 @@ export function readCodexTurnTools(text, { turn = null } = {}) {
     }
     for (const tool of tools) {
       if (tool?.type === 'namespace' && typeof tool.name === 'string') walk(tool.tools, tool.name, names);
-      else if (typeof tool?.name === 'string' && tool.type !== 'namespace') names.push(namespace && namespace !== 'functions' ? `${namespace}__${tool.name}` : tool.name);
+      // Only the declaration types Codex's records use count as tools (pass 3,
+      // R2.4); any other type, even with a known name, is of an unread shape.
+      else if (typeof tool?.name === 'string' && (tool.type === 'custom' || tool.type === 'function')) names.push(namespace && namespace !== 'functions' ? `${namespace}__${tool.name}` : tool.name);
       else unrecognized += 1;
     }
     return names;
@@ -564,15 +632,30 @@ export function readCodexTurnTools(text, { turn = null } = {}) {
       if (input.includes('ALL_TOOLS')) probes.add(payload.call_id);
     }
     if (CODEX_OUTPUT_TYPES.has(payload.type) && probes.has(payload.call_id)) {
+      // A probe's result must yield one readable list of names; a result with
+      // none, or one that doesn't parse or holds anything but names, leaves
+      // that inventory unaccounted for, so it counts as unrecognized (pass 3,
+      // R2.4).
       const parts = Array.isArray(payload.output) ? payload.output.map((part) => part?.text ?? '') : [typeof payload.output === 'string' ? payload.output : ''];
+      let read = false;
+      let bad = false;
       for (const part of parts) {
-        const match = String(part).match(/\[\s*"[^\]]*\]/);
+        const match = String(part).match(/\[[^\]]*\]/);
         if (!match) continue;
         try {
           const names = JSON.parse(match[0]);
-          if (Array.isArray(names) && names.every((name) => typeof name === 'string')) listed = [...new Set([...(listed ?? []), ...names])];
-        } catch { /* not the list */ }
+          if (Array.isArray(names) && names.length > 0 && names.every((name) => typeof name === 'string')) {
+            listed = [...new Set([...(listed ?? []), ...names])];
+            read = true;
+          } else {
+            bad = true;
+          }
+        } catch {
+          bad = true;
+        }
       }
+      // One count per probe result that leaves its inventory unread.
+      if (!read || bad) unrecognized += 1;
     }
   }
   return { declared, listed, unrecognized };

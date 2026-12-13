@@ -21,6 +21,7 @@ import {
   checkDispatchBuilderVersion,
   checkReviewerEffort,
   checkReviewerModel,
+  describeReviewerModels,
   claudeUsageLimit,
   cliSpelling,
   denialMatchesDenyList,
@@ -361,7 +362,7 @@ export async function runDispatchGo(options, deps = {}) {
   if (pastCap && action === 'start') throw new Error('dispatch start takes no --past-cap: a lane start opens a new lane, which has run no pass. Nothing was recorded or started.');
   if (pastCap && close) throw new Error('--past-cap and --close go in different gos: a close go runs no pass. Nothing was recorded or started.');
   if (pastCap && !reviewer) throw new Error('--past-cap needs a reviewer in the same go: name --reviewer-model (and --reviewer) with it, since the go is for one more reviewer pass. Nothing was recorded or started.');
-  if (reviewer === 'codex' && !options.reviewerModel) throw new Error('The Codex reviewer needs --reviewer-model <model>: Codex reports no model, and the relay ignores the model your Codex settings name.');
+  if (reviewer === 'codex' && !options.reviewerModel) throw new Error(`The Codex reviewer needs --reviewer-model <model>: Codex reports no model, and the relay ignores the model your Codex settings name. Name the model listed with your Codex version; listed on ${platform}: ${describeReviewerModels('codex', platform, deps.supportedReviewerModels ?? SUPPORTED_REVIEWER_MODELS)}.`); // REL9 pass 3, R3.1
   const builderTimeout = parseMinutes(options.builderTimeout, '--builder-timeout', DEFAULT_OWNER_TURN_TIMEOUT_MINUTES);
   const reviewerTimeout = options.reviewerTimeout === undefined ? null : parseMinutes(options.reviewerTimeout, '--reviewer-timeout', null);
   const relayBuilderTimeout = options.relayBuilderTimeout === undefined ? null : parseMinutes(options.relayBuilderTimeout, '--relay-builder-timeout', null);

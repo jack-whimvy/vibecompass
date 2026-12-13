@@ -815,8 +815,12 @@ export const CODEX_REVIEWER_DISABLED_FEATURES = Object.freeze(['hooks', 'apps', 
 // can ask to escalate: Codex 0.177.3's exec records `on-request` without it,
 // where 0.171.0's records `never` (batch 6; the founder's choice, 2026-12-12).
 // exec has no flag for the approval policy; both versions read this key and
-// refuse an unknown value.
-export const CODEX_REVIEWER_CONFIG = Object.freeze(['web_search="disabled"', 'approval_policy="never"']);
+// refuse an unknown value. And sub-agents take no model or effort of their
+// own: spawn_agent loses its `model` and `reasoning_effort` parameters (and
+// 0.177.3 its list_agent_models tool), so a sub-agent runs on the reviewer's
+// own model, the pair the checks ran on (pass 3, R1.1). Both versions read
+// this key and refuse a value that isn't a boolean.
+export const CODEX_REVIEWER_CONFIG = Object.freeze(['web_search="disabled"', 'approval_policy="never"', 'features.multi_agent_v2.expose_spawn_agent_model_overrides=false']);
 
 /**
  * What the Codex reviewer's launch restricts, as one string saved with the

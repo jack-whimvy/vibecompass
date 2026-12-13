@@ -18,6 +18,7 @@ import {
   denialMatchesDenyList,
   checkReviewerEffort,
   checkReviewerModel,
+  describeReviewerModels,
   gateReviewerVersion,
   claudeAnswer,
   cliSpelling,
@@ -338,7 +339,7 @@ export async function runReviewRelay(options = {}, deps = {}) {
   const reviewerTimeoutMs = parseMinutes(options.reviewerTimeout, '--reviewer-timeout', DEFAULT_REVIEWER_TIMEOUT_MINUTES) * 60_000;
   const builderTimeoutMs = parseMinutes(options.builderTimeout, '--builder-timeout', DEFAULT_BUILDER_TIMEOUT_MINUTES) * 60_000;
   if (!options.recover && reviewerTool === 'codex' && !options.reviewerModel) {
-    throw new Error('The Codex reviewer needs --reviewer-model <model>: Codex reports no model, and the relay ignores the model your Codex settings name.'); // D-419 item 5
+    throw new Error(`The Codex reviewer needs --reviewer-model <model>: Codex reports no model, and the relay ignores the model your Codex settings name. Name the model listed with your Codex version; listed on ${platform}: ${describeReviewerModels('codex', platform, supportedModels)}.`); // D-419 item 5; REL9 pass 3, R3.1
   }
   if (options.pastCap && options.recover) {
     throw new Error('--recover starts no agent, so it takes no --past-cap.');

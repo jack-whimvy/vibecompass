@@ -753,6 +753,10 @@ test('a go naming a model its installed Codex wasn\'t checked with is refused, n
   assert.match(result.error?.message ?? '', /dispatch start is refused: Codex 0\.171\.0 wasn't checked with gpt-6\.3-astra, so the relay doesn't start it as the reviewer: .*Listed on darwin: 0\.171\.0 with gpt-6\.2-astra; 0\.177\.3 with gpt-6\.3-astra\..* Nothing was recorded or started\./);
   assert.equal(existsSync(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId)), false, 'nothing recorded');
   assert.equal((await s.standin.calls()).filter((call) => call.kind === 'builder' || call.kind === 'review').length, 0, 'no turn ran');
+  // Pass 3, R3.1: a go with the Codex reviewer and no model names the pairs too.
+  const none = await s.start(['--reviewer', 'codex']);
+  assert.match(none.error?.message ?? '', /The Codex reviewer needs --reviewer-model .*listed on darwin: 0\.171\.0 with gpt-6\.2-astra; 0\.177\.3 with gpt-6\.3-astra\./);
+  assert.equal(existsSync(path.join(s.ws.rootDir, 'state', 'dispatch', s.laneId)), false, 'nothing recorded');
 });
 
 test('an answer whose reviewer model doesn\'t take the lane start\'s level is refused before it is recorded', async (t) => {

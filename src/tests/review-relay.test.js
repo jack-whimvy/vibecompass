@@ -820,7 +820,8 @@ test('the relay names its lane every time, runs only on builder lanes, refuses b
   await assert.rejects(runCli(['review-relay', '--root', s.ws.rootDir, ...codexArgs], captureIo().io, { cwd: s.ws.tempDir, env: s.standin.env, platform: 'darwin', supportedReviewerVersions: SUPPORTED, signals: new EventEmitter() }), /Name the lane to relay a review for with --session <lane-id>, even when it is the only active lane\./);
   await assert.rejects(s.relay([...codexArgs, '--builder-mode', 'bypassPermissions']), /--builder-mode bypassPermissions is refused/);
   await assert.rejects(s.relay([...codexArgs, '--dangerously-skip-permissions']), /refused: the review relay never passes a bypass flag/);
-  await assert.rejects(s.relay([]), /The Codex reviewer needs --reviewer-model/);
+  // Pass 3, R3.1: the refusal of a launch with no model names the listed pairs.
+  await assert.rejects(s.relay([]), /The Codex reviewer needs --reviewer-model .*listed on darwin: 0\.171\.0 with gpt-6\.2-astra; 0\.177\.3 with gpt-6\.3-astra\./);
   await assert.rejects(s.relay(codexArgs, { platform: 'linux' }), /review-relay doesn't run on Linux yet: it runs there once an acceptance run on that platform is recorded/);
   await assert.rejects(s.relay(codexArgs, { platform: 'win32' }), /review-relay isn't supported on Windows/);
   const pm = await openLane(s.ws, 'pm-lane');

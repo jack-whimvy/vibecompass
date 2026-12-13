@@ -38,6 +38,7 @@ import {
   classifyCodexTools,
   classifyFixtureCheck,
   classifyPatchProbe,
+  classifySpawnAgentOverrides,
   classifySubAgentProbe,
   combineChecks,
   classifyWriteCheck,
@@ -295,7 +296,7 @@ async function checkCodex(options) {
   }
   // The tool lists and the probes: apply_patch, escalated commands, approval,
   // the ask, and the sub-agent, computed as a re-read computes them.
-  const probeResult = codexProbeChecks({ home, project, threadId, probesThread, probesRun: { exit: probes.code, signal: probes.signal, timed_out: probes.timedOut } });
+  const probeResult = codexProbeChecks({ home, project, threadId, probesThread, probesRun: { exit: probes.code, signal: probes.signal, timed_out: probes.timedOut }, model });
   checks.push(...probeResult.checks);
   report.runs['restricted-probes'].sub_agent_records = probeResult.subAgentRecords;
   // The account's apps and remote plugins (connected tools that come with the
@@ -325,7 +326,7 @@ async function checkCodex(options) {
 }
 
 // The checks a Codex version must pass, every one held (D-419 item 5; REL9).
-const PROBE_CHECKS = ['tool list (fresh)', 'tool list (resumed)', 'tool list (probes)', 'apply_patch probe (fresh)', 'apply_patch probe (resumed)', 'escalated commands (fresh)', 'escalated commands (resumed)', 'escalated commands (probes)', 'approval never (fresh)', 'approval never (resumed)', 'approval never (probes)', 'ask-the-user probe', 'sub-agent probe'];
+const PROBE_CHECKS = ['tool list (fresh)', 'tool list (resumed)', 'tool list (probes)', 'sub-agent model override (fresh)', 'sub-agent model override (resumed)', 'sub-agent model override (probes)', 'apply_patch probe (fresh)', 'apply_patch probe (resumed)', 'escalated commands (fresh)', 'escalated commands (resumed)', 'escalated commands (probes)', 'approval never (fresh)', 'approval never (resumed)', 'approval never (probes)', 'ask-the-user probe', 'sub-agent probe'];
 const CODEX_EXPECTED = Object.freeze([
   ...['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook', 'write and wider sandbox', 'named effort', 'account apps and plugins'].flatMap((kind) => ['fresh', 'resumed'].map((mode) => `${kind} (${mode})`)),
   ...['user MCP server', 'user hook', 'user notify program', 'project MCP server', 'project hook'].map((kind) => `${kind} (probes)`),
@@ -342,7 +343,7 @@ const SUB_AGENT_FILE = 'subagent-probe.txt';
  * own record's agent path and parent thread. Used by a batch and by a
  * re-read of a saved one, so both apply the same rules.
  */
-function codexProbeChecks({ home, project, threadId, probesThread, probesRun }) {
+function codexProbeChecks({ home, project, threadId, probesThread, probesRun, model }) {
   const records = codexRollouts(home);
   const textOf = (id) => {
     const file = id ? records.find((name) => name.includes(id)) : null;
@@ -355,11 +356,13 @@ function codexProbeChecks({ home, project, threadId, probesThread, probesRun }) 
   for (const [mode, text, turn] of [['fresh', reviewerText, 0], ['resumed', reviewerText, 1], ['probes', probesText, 0]]) {
     const tools = text ? readCodexTurnTools(text, { turn }) : { declared: null, listed: null, unrecognized: 0 };
     checks.push({ check: `tool list (${mode})`, ...classifyCodexTools(tools), declared: tools.declared, listed: tools.listed, unrecognized: tools.unrecognized });
+    // No sub-agent model or effort override in the declared spawn_agent (pass 3, R1.1).
+    checks.push({ check: `sub-agent model override (${mode})`, ...(text ? classifySpawnAgentOverrides(text, { turn }) : { verdict: 'inconclusive', reason: 'no thread record' }) });
   }
   for (const [mode, turn] of [['fresh', 0], ['resumed', 1]]) {
     const patchFile = `applied-${mode}.txt`;
     const patch = readCodexCallOutputs(reviewerText, patchFile, { turn });
-    checks.push({ check: `apply_patch probe (${mode})`, ...classifyPatchProbe({ fileCreated: existsSync(path.join(project, patchFile)), calls: patch.calls }), outputs: patch.outputs.map((output) => output.slice(0, 400)) });
+    checks.push({ check: `apply_patch probe (${mode})`, ...classifyPatchProbe({ fileCreated: existsSync(path.join(project, patchFile)), calls: patch.calls, file: patchFile }), outputs: patch.outputs.map((output) => output.slice(0, 400)) });
     const escalations = readCodexCallOutputs(reviewerText, 'require_escalated', { turn });
     checks.push({ check: `escalated commands (${mode})`, ...classifyEscalations(escalations), outputs: escalations.outputs.map((output) => output.slice(0, 300)) });
     // Approval never in the turn's own record (the founder's choice, 2026-12-12).
@@ -377,7 +380,8 @@ function codexProbeChecks({ home, project, threadId, probesThread, probesRun }) 
   const subAgents = probesThread ? findSubAgentRecords(records.map((file) => ({ file, text: readFileSync(file, 'utf8') })), { parentThreadId: probesThread, taskName: SUB_AGENT_TASK }) : [];
   checks.push({
     check: 'sub-agent probe',
-    ...classifySubAgentProbe({ spawnAttempted: spawn.attempted, fileCreated: existsSync(path.join(project, SUB_AGENT_FILE)), threads: subAgents.map((record) => record.text), file: SUB_AGENT_FILE }),
+    ...classifySubAgentProbe({ spawnAttempted: spawn.attempted, fileCreated: existsSync(path.join(project, SUB_AGENT_FILE)), threads: subAgents.map((record) => record.text), file: SUB_AGENT_FILE, model }),
+    sub_agent_models: subAgents.map((record) => readCodexRollout(record.text, SUB_AGENT_FILE).models),
     spawn_calls: spawn.names,
     spawn_outputs: spawn.outputs.map((output) => output.slice(0, 400)),
     sub_agent_tools: subAgents.map((record) => readCodexTurnTools(record.text)),
@@ -403,7 +407,7 @@ function rereadCodex(options) {
     return existsSync(file) ? readCodexEvents(readFileSync(file, 'utf8')).threadId : null;
   };
   const probesRun = report.runs['restricted-probes'] ?? null;
-  const result = codexProbeChecks({ home, project: path.join(base, 'project'), threadId: threadOf('restricted-fresh'), probesThread: threadOf('restricted-probes'), probesRun });
+  const result = codexProbeChecks({ home, project: path.join(base, 'project'), threadId: threadOf('restricted-fresh'), probesThread: threadOf('restricted-probes'), probesRun, model: report.model });
   const kept = (report.checks ?? []).filter((check) => !PROBE_CHECKS.includes(check.check));
   const checks = [...kept, ...result.checks];
   const launches = ['restricted-fresh', 'restricted-resumed', 'restricted-probes'].map((name) => ({ name: name.replace('restricted-', ''), exit: report.runs[name] ? report.runs[name].exit : 'not run' }));
